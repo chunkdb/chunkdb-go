@@ -246,7 +246,11 @@ func (c *Client) Aggregate(ctx context.Context, table string, selector ChunkSele
 // AggregateWhere is [Client.Aggregate] over only the present blocks for which
 // where is true; nil aggregates every present block.
 func (c *Client) AggregateWhere(ctx context.Context, table string, selector ChunkSelector, where *Condition, functions ...AggregateFunction) (AggregateResult, error) {
-	reply, err := aggregate(ctx, c, table, selector, functions, where, false)
+	return aggregateSummary(ctx, c, table, selector, where, functions)
+}
+
+func aggregateSummary(ctx context.Context, s session, table string, selector ChunkSelector, where *Condition, functions []AggregateFunction) (AggregateResult, error) {
+	reply, err := aggregate(ctx, s, table, selector, functions, where, false)
 	if err != nil {
 		return AggregateResult{}, err
 	}
@@ -262,16 +266,44 @@ func (c *Client) AggregateByChunk(ctx context.Context, table string, selector Ch
 // AggregateByChunkWhere is [Client.AggregateByChunk] over only the present
 // blocks for which where is true: a chunk without a matching block has no row.
 func (c *Client) AggregateByChunkWhere(ctx context.Context, table string, selector ChunkSelector, where *Condition, functions ...AggregateFunction) ([]AggregateRow, error) {
-	reply, err := aggregate(ctx, c, table, selector, functions, where, true)
+	return aggregateChunks(ctx, c, table, selector, where, functions)
+}
+
+func aggregateChunks(ctx context.Context, s session, table string, selector ChunkSelector, where *Condition, functions []AggregateFunction) ([]AggregateRow, error) {
+	reply, err := aggregate(ctx, s, table, selector, functions, where, true)
 	if err != nil {
 		return nil, err
 	}
 	return parseAggregateRows(reply, selector.dims(), len(functions))
 }
 
-func aggregate(ctx context.Context, c *Client, table string, selector ChunkSelector, functions []AggregateFunction, where *Condition, byChunk bool) (Reply, error) {
+// Aggregate summarizes a transaction's snapshot and its own staged writes.
+func (tx *Tx) Aggregate(ctx context.Context, table string, selector ChunkSelector, functions ...AggregateFunction) (AggregateResult, error) {
+	return tx.AggregateWhere(ctx, table, selector, nil, functions...)
+}
+
+// AggregateWhere summarizes matching blocks in the transaction's view.
+func (tx *Tx) AggregateWhere(ctx context.Context, table string, selector ChunkSelector, where *Condition, functions ...AggregateFunction) (AggregateResult, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return aggregateSummary(ctx, tx, table, selector, where, functions)
+}
+
+// AggregateByChunk summarizes the transaction's view one row per chunk.
+func (tx *Tx) AggregateByChunk(ctx context.Context, table string, selector ChunkSelector, functions ...AggregateFunction) ([]AggregateRow, error) {
+	return tx.AggregateByChunkWhere(ctx, table, selector, nil, functions...)
+}
+
+// AggregateByChunkWhere summarizes matching blocks for each chunk in the transaction's view.
+func (tx *Tx) AggregateByChunkWhere(ctx context.Context, table string, selector ChunkSelector, where *Condition, functions ...AggregateFunction) ([]AggregateRow, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return aggregateChunks(ctx, tx, table, selector, where, functions)
+}
+
+func aggregate(ctx context.Context, s session, table string, selector ChunkSelector, functions []AggregateFunction, where *Condition, byChunk bool) (Reply, error) {
 	const command = "AGGREGATE"
-	name, err := c.tableName(command, table)
+	name, err := s.tableName(command, table)
 	if err != nil {
 		return Reply{}, err
 	}
@@ -281,14 +313,14 @@ func aggregate(ctx context.Context, c *Client, table string, selector ChunkSelec
 	}
 	args := conditionArgs(where)
 	if len(args) == 0 {
-		return c.call(ctx, statement, nil)
+		return s.call(ctx, statement, nil)
 	}
-	reply, err := withSchema(ctx, c, name, func(schema *Schema) (Reply, error) {
+	reply, err := withSchema(ctx, s, name, func(schema *Schema) (Reply, error) {
 		params, err := encodeArgs(command, schema, args)
 		if err != nil {
 			return Reply{}, err
 		}
-		reply, err := c.call(ctx, statement, params)
+		reply, err := s.call(ctx, statement, params)
 		if isStaleInvalidArgument(err) {
 			return Reply{}, &staleSchemaError{err: err}
 		}

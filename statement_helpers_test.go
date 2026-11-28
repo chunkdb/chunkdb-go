@@ -67,8 +67,8 @@ func TestAggregateStatement(t *testing.T) {
 func TestParseAggregate(t *testing.T) {
 	huge, _ := new(big.Int).SetString("36893488147419103230", 10)
 	functions := []AggregateFunction{CountAll(), SumOf("u"), MinOf("h"), AvgOf("d"), MaxOf("d")}
-	reply := mapReply("count(*)", intReply(3), "sum(u)", Reply{Kind: ReplyBigNumber, BigNumber: huge},
-		"min(h)", intReply(-3), "avg(d)", Reply{Kind: ReplyDouble, Double: 1}, "max(d)", Reply{Kind: ReplyNull})
+	reply := readOne(t, respMap("count(*)", respInt(3), "sum(u)", "(36893488147419103230\r\n",
+		"min(h)", respInt(-3), "avg(d)", ",1\r\n", "max(d)", respNull))
 	result, err := parseAggregate(reply, functions)
 	if err != nil {
 		t.Fatal(err)
@@ -98,8 +98,8 @@ func TestParseAggregate(t *testing.T) {
 func TestParseAggregateRows(t *testing.T) {
 	huge, _ := new(big.Int).SetString("-9223372036854775809", 10)
 	row := func(values ...Reply) Reply { return Reply{Kind: ReplyArray, Array: values} }
-	reply := row(row(intReply(0), intReply(-1), intReply(2), Reply{Kind: ReplyBigNumber, BigNumber: huge}),
-		row(intReply(1), intReply(0), intReply(1), Reply{Kind: ReplyNull}))
+	reply := readOne(t, respArray(respArray(respInt(0), respInt(-1), respInt(2), "(-9223372036854775809\r\n"),
+		respArray(respInt(1), respInt(0), respInt(1), respNull)))
 	rows, err := parseAggregateRows(reply, 2, 2)
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +108,7 @@ func TestParseAggregateRows(t *testing.T) {
 	if !reflect.DeepEqual(rows, want) {
 		t.Fatalf("%+v", rows)
 	}
-	rows, err = parseAggregateRows(row(row(intReply(1), intReply(2), intReply(3), intReply(4))), 3, 1)
+	rows, err = parseAggregateRows(readOne(t, respArray(respArray(respInt(1), respInt(2), respInt(3), respInt(4)))), 3, 1)
 	if err != nil || rows[0].CX != 1 || rows[0].CY != 2 || rows[0].CZ != 3 || rows[0].Values[0] != int64(4) {
 		t.Fatalf("%+v %v", rows, err)
 	}
@@ -121,11 +121,15 @@ func TestParseAggregateRows(t *testing.T) {
 
 func TestParseTableAdminReplies(t *testing.T) {
 	epoch := "7675c5a0be0425d049073e695f8f7614"
-	stats, err := parseTableStats(mapReply("epoch", bulkReply(epoch), "revision", intReply(3), "dims", intReply(2), "tombstones", intReply(1), "retained_deletion_floor", intReply(0)))
-	if err != nil || stats.Epoch != epoch || stats.Revision == nil || *stats.Revision != 3 || stats.Dims != 2 || stats.Tombstones != 1 {
+	stats, err := parseTableStats(readOne(t, respMap("epoch", respBulk(epoch), "revision", respInt(3), "dims", respInt(2),
+		"chunks", respInt(4), "tombstones", respInt(1), "retained_deletion_floor", respInt(0),
+		"loaded_chunks", respInt(5), "files", respInt(6), "disk_bytes", "(18446744073709551615\r\n", "slots", respInt(7), "watches", respInt(8))))
+	if err != nil || stats.Epoch != epoch || stats.Revision == nil || *stats.Revision != 3 || stats.Dims != 2 || stats.Tombstones != 1 ||
+		stats.Chunks != 4 || stats.LoadedChunks != 5 || stats.Files != 6 || stats.DiskBytes != 1<<64-1 || stats.Slots != 7 || stats.Watches != 8 {
 		t.Fatalf("%+v %v", stats, err)
 	}
-	stats, err = parseTableStats(mapReply("epoch", bulkReply(epoch), "revision", Reply{Kind: ReplyNull}, "dims", intReply(3), "tombstones", intReply(0), "retained_deletion_floor", intReply(2)))
+	stats, err = parseTableStats(readOne(t, respMap("epoch", respBulk(epoch), "revision", respNull, "dims", respInt(3),
+		"tombstones", respInt(0), "retained_deletion_floor", respInt(2))))
 	if err != nil || stats.Revision != nil || stats.RetainedDeletionFloor != 2 {
 		t.Fatalf("%+v %v", stats, err)
 	}
@@ -133,18 +137,21 @@ func TestParseTableAdminReplies(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	migrations, err := parseMigrations(Reply{Kind: ReplyArray, Array: []Reply{
-		mapReply("name", bulkReply("m1"), "applied_ms", intReply(5), "user", Reply{Kind: ReplyNull}, "statement", bulkReply("DROP TABLE t")),
-	}})
-	if err != nil || !reflect.DeepEqual(migrations, []MigrationRecord{{Name: "m1", AppliedMS: 5, Statement: "DROP TABLE t"}}) {
+	migrations, err := parseMigrations(readOne(t, respArray(
+		respMap("name", respBulk("m1"), "applied_ms", respInt(5), "user", respNull, "statement", respBulk("DROP TABLE t")),
+		respMap("name", respBulk("m2"), "applied_ms", respInt(6), "user", respBulk("admin"), "statement", respBulk("GRANT READ ON t TO bot")))))
+	if err != nil || !reflect.DeepEqual(migrations, []MigrationRecord{
+		{Name: "m1", AppliedMS: 5, Statement: "DROP TABLE t"},
+		{Name: "m2", AppliedMS: 6, User: "admin", Statement: "GRANT READ ON t TO bot"},
+	}) {
 		t.Fatalf("%+v %v", migrations, err)
 	}
 	if _, err := parseMigrations(Reply{Kind: ReplyArray, Array: []Reply{mapReply("name", intReply(1))}}); !errors.Is(err, ErrProtocol) {
 		t.Fatal(err)
 	}
 
-	backup, err := parseBackup(mapReply("tables", intReply(1), "files", intReply(2), "bytes", intReply(3), "cuts",
-		Reply{Kind: ReplyArray, Array: []Reply{mapReply("table", bulkReply("a"), "epoch", bulkReply(epoch), "revision", intReply(7))}}))
+	backup, err := parseBackup(readOne(t, respMap("tables", respInt(1), "files", respInt(2), "bytes", respInt(3), "cuts",
+		respArray(respMap("table", respBulk("a"), "epoch", respBulk(epoch), "revision", respInt(7))))))
 	if err != nil || backup.Tables != 1 || backup.Bytes != 3 || !reflect.DeepEqual(backup.Cuts, []BackupCut{{"a", Position{epoch, 7}}}) {
 		t.Fatalf("%+v %v", backup, err)
 	}
@@ -152,8 +159,8 @@ func TestParseTableAdminReplies(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	restore, err := parseRestore(mapReply("table", bulkReply("a2"), "epoch", bulkReply(epoch), "parent_epoch", bulkReply(epoch),
-		"fork_revision", intReply(9), "files", intReply(4), "bytes", intReply(8)))
+	restore, err := parseRestore(readOne(t, respMap("table", respBulk("a2"), "epoch", respBulk(epoch), "parent_epoch", respBulk(epoch),
+		"fork_revision", respInt(9), "files", respInt(4), "bytes", respInt(8))))
 	if err != nil || restore.Table != "a2" || restore.Parent != (Position{epoch, 9}) || restore.Files != 4 {
 		t.Fatalf("%+v %v", restore, err)
 	}

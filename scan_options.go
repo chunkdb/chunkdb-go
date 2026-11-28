@@ -85,11 +85,15 @@ type ScanPage3D struct {
 // ScanChunksWithOptions reads a two-dimensional page with retained versions.
 // WITH DATA keeps complete chunk metadata even with a block-column projection.
 func (c *Client) ScanChunksWithOptions(ctx context.Context, table string, opts ScanOptions) (ChunkScanPage, error) {
+	return scanChunks2D(ctx, c, table, opts)
+}
+
+func scanChunks2D(ctx context.Context, s session, table string, opts ScanOptions) (ChunkScanPage, error) {
 	var after []int64
 	if opts.After != nil {
 		after = []int64{opts.After.CX, opts.After.CY}
 	}
-	page, err := scanChunksChecked(ctx, c, table, 2, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where)
+	page, err := scanChunksChecked(ctx, s, table, 2, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where)
 	if err != nil {
 		return ChunkScanPage{}, err
 	}
@@ -103,11 +107,31 @@ func (c *Client) ScanChunksWithOptions(ctx context.Context, table string, opts S
 
 // ScanChunks3DWithOptions reads a three-dimensional page with retained versions.
 func (c *Client) ScanChunks3DWithOptions(ctx context.Context, table string, opts ScanOptions3D) (ChunkScanPage3D, error) {
+	return scanChunks3D(ctx, c, table, opts)
+}
+
+func scanChunks3D(ctx context.Context, s session, table string, opts ScanOptions3D) (ChunkScanPage3D, error) {
 	var after []int64
 	if opts.After != nil {
 		after = []int64{opts.After.CX, opts.After.CY, opts.After.CZ}
 	}
-	return scanChunksChecked(ctx, c, table, 3, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where)
+	return scanChunksChecked(ctx, s, table, 3, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where)
+}
+
+// ScanChunksWithOptions reads one page from a read-only transaction's
+// two-dimensional snapshot. The server refuses Since inside a transaction.
+func (tx *Tx) ScanChunksWithOptions(ctx context.Context, table string, opts ScanOptions) (ChunkScanPage, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return scanChunks2D(ctx, tx, table, opts)
+}
+
+// ScanChunks3DWithOptions reads one page from a read-only transaction's
+// three-dimensional snapshot. The server refuses Since inside a transaction.
+func (tx *Tx) ScanChunks3DWithOptions(ctx context.Context, table string, opts ScanOptions3D) (ChunkScanPage3D, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return scanChunks3D(ctx, tx, table, opts)
 }
 
 // ScanChunks3D lists populated chunks in ascending x, then y, then z order.

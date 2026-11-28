@@ -3,6 +3,7 @@ package chunkdb
 import (
 	"context"
 	"strings"
+	"unicode/utf8"
 )
 
 // Slot is one durable consumer position returned by SHOW SLOTS.
@@ -22,14 +23,20 @@ type Slot struct {
 	// recorded owner, when the viewer is neither that user nor a user who
 	// manages users on a server that requires logins, or for servers that do
 	// not report owners.
+	Owner *string
 	// Revision is the durable revision recorded for the table's slots,
 	// LagRevisions how far Acked is below it, and Attached whether a watch
 	// holds the slot. They are zero for servers that do not report them.
 	Revision     uint64
 	LagRevisions uint64
 	Attached     bool
-	Owner        *string
-	Fields       map[string]Reply
+	// Peer is the attached watch's client endpoint, when visible to the caller.
+	// LastAckMS measures the time since that watch's last accepted ACK.
+	// Both are nil for an unattached slot or when the server omits them.
+	// LastAckMS is also nil before the watch acknowledges a revision.
+	Peer      *string
+	LastAckMS *uint64
+	Fields    map[string]Reply
 }
 
 func slotName(command, name string) error {
@@ -175,6 +182,20 @@ func (c *Client) SlotsWithPrefix(ctx context.Context, table, prefix string) ([]S
 			} else if owner.Kind != ReplyNull {
 				return nil, protocolErrorf(command, "invalid owner")
 			}
+		}
+		if peer, exists := item.Lookup("peer"); exists && peer.Kind != ReplyNull {
+			if peer.Kind != ReplyBulk || !utf8.Valid(peer.Bulk) {
+				return nil, protocolErrorf(command, "invalid peer")
+			}
+			name := string(peer.Bulk)
+			slot.Peer = &name
+		}
+		if lastAck, exists := item.Lookup("last_ack_ms"); exists && lastAck.Kind != ReplyNull {
+			elapsed, ok := lastAck.Uint64()
+			if !ok {
+				return nil, protocolErrorf(command, "invalid last_ack_ms")
+			}
+			slot.LastAckMS = &elapsed
 		}
 		slots = append(slots, slot)
 	}

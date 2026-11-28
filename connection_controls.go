@@ -26,7 +26,7 @@ type RestoreProgress struct {
 }
 
 // ShowConnections lists connections owned by the current user incarnation.
-// ADMIN on * permits listing other users' connections.
+// MONITOR or ADMIN on * permits listing other users' connections.
 func (c *Client) ShowConnections(ctx context.Context) ([]ConnectionInfo, error) {
 	reply, err := c.call(ctx, "SHOW CONNECTIONS", nil)
 	if err != nil {
