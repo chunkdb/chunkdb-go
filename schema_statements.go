@@ -7,13 +7,7 @@ import (
 
 func (c *Client) schemaStatement(ctx context.Context, statement string, params [][]byte, tables ...string) (Reply, error) {
 	if len(tables) != 0 {
-		defer func() {
-			c.schemaMu.Lock()
-			defer c.schemaMu.Unlock()
-			for _, table := range tables {
-				delete(c.schemas, table)
-			}
-		}()
+		defer c.forgetSchema(tables...)
 	}
 	return c.call(ctx, statement, params)
 }

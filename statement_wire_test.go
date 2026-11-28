@@ -117,7 +117,7 @@ func TestAreaReplyWireEnvelopes(t *testing.T) {
 	}
 	server := newFakeServer(t, func(_ *fakeServer, conn net.Conn, line string) {
 		if verbOf(line) == "HELLO" {
-			hello := strings.Replace(areaPageHello(64<<20), respArray(respBulk("area_paging")), respArray(respBulk("area_paging"), respBulk("area_scale")), 1)
+			hello := helloReplyWith(respNull, "area_paging", "area_scale")
 			writeRaw(conn, hello)
 		} else if frame, ok := frames[line]; ok {
 			writeRaw(conn, frame)

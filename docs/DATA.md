@@ -199,9 +199,11 @@ Standalone encoding uses the supplied schema's configured budget.
 
 ## Scans and schemas
 
+Typed scans send DESCRIBE before the first scan for a table with no cached schema. An unpinned scan refreshes stale schema metadata once if the table has been replaced. An iterator binds to the epoch of its first page.
+
 | Method | Result or behavior |
 |---|---|
-| `ScanChunks` | One two-dimensional page ordered by CX, then CY. Pass the last coordinate as `after`. |
+| `ScanChunks` | One two-dimensional page of populated chunks, including metadata-only chunks, ordered by CX, then CY. Pass the last coordinate as `after`. |
 | `AllChunks` | Iterates two-dimensional pages within one table epoch and stops if the table is recreated. Zero uses the server's maximum page size. |
 | `ScanChunks3D`, `AllChunks3D` | Preserve all three coordinates and reject a nonadvancing page. |
 | `ScanChunksWithOptions`, `ScanChunks3DWithOptions` | Retained versions, optional data, and table lifetime/frontier metadata. |

@@ -1732,23 +1732,38 @@ func TestClosingProtocolRefusalInvalidatesTheSchema(t *testing.T) {
 }
 
 func TestPipelinedReplySurvivesARejectedPublishWrite(t *testing.T) {
+	// With a raised unparsed-parameter budget, the server can drain an
+	// unknown column's frames and return a nonterminal INVALID_ARGUMENT
+	// even above the old client cutoff, including the PUBLISH allowance.
+	const oldPublishCutoff = 67117056 + maxFeedMessageBytes
+	message := []byte("event")
+	body := make([]byte, oldPublishCutoff+1-len(message))
 	published := make(chan struct{})
-	server := newFakeServer(t, withHello(func(_ *fakeServer, conn net.Conn, line string) {
+	server := newFakeServer(t, withHello(func(s *fakeServer, conn net.Conn, line string) {
 		switch commandOf(line) {
+		case "PING":
+			writeSimple(conn, "PONG")
 		case "SET BLOCK":
 			if strings.Contains(line, "PUBLISH") {
+				frames := s.paramsOf(conn)
+				if len(frames) != 2 || len(frames[0])+len(frames[1]) <= oldPublishCutoff {
+					t.Error("publish request did not cross the old cutoff")
+				}
 				close(published)
 				return
 			}
-			writeRaw(conn, "-ERR INVALID_ARGUMENT reason=invalid_argument publish rejected\r\n"+respInt(7))
+			writeRaw(conn, "-ERR INVALID_ARGUMENT reason=invalid_argument the table has no column missing; use DESCRIBE world to check column names\r\n"+respInt(7))
 		}
 	}))
-	c := newTestClient(t, server, func(opts *Options) { opts.PipelineDepth = 2 })
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	c := newTestClient(t, server, func(opts *Options) {
+		opts.PipelineDepth = 2
+		opts.CommandTimeout = -1
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	first := make(chan error, 1)
 	go func() {
-		_, err := c.Do(ctx, "SET BLOCK 0 0 IN world id = $1 PUBLISH 'world.updated' $2", []byte{1}, []byte("event"))
+		_, err := c.Do(ctx, "SET BLOCK 0 0 IN world missing = $1 PUBLISH 'world.updated' $2", body, message)
 		first <- err
 	}()
 	select {
@@ -1762,6 +1777,9 @@ func TestPipelinedReplySurvivesARejectedPublishWrite(t *testing.T) {
 	}
 	if err := <-first; !IsCode(err, CodeInvalidArgument) {
 		t.Fatalf("published write: %v", err)
+	}
+	if err := c.Ping(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if server.acceptedConns() != 1 {
 		t.Fatal("normal write rejection retired the connection")

@@ -241,11 +241,12 @@ func (tx *Tx) refetchSchema(ctx context.Context, table string, _ error) (*Schema
 }
 
 func (tx *Tx) fetchSchema(ctx context.Context, table string) (*Schema, error) {
+	generation := tx.client.beginSchemaFetch(table)
 	reply, err := tx.call(ctx, "DESCRIBE "+table, nil)
-	return tx.client.keepSchema(table, reply, err)
+	return tx.client.keepSchema(table, generation, reply, err)
 }
 
-func (tx *Tx) forgetSchema(table string) { tx.client.forgetSchema(table) }
+func (tx *Tx) forgetSchema(tables ...string) { tx.client.forgetSchema(tables...) }
 
 // commit sends COMMIT, whose reply closes the transaction in any case. When
 // COMMIT was not sent or got no reply, it drops the connection, which rolls

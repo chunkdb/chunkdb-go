@@ -168,6 +168,10 @@ func TestPermissionDeniedUsesStructuredScopeAndIgnoresCompoundLegacyText(t *test
 			"MANAGES USERS or (BACKUP and ADMIN)", "*", []string{"MANAGES USERS", "(BACKUP and ADMIN)"},
 		},
 		{
+			"-ERR PERMISSION_DENIED right=MANAGES%20USERS%20or%20ADMIN%20on%20*%20or%20%28BACKUP%20and%20ADMIN%20on%20table%29 table=land authorization syntax can change\r\n",
+			"MANAGES USERS or ADMIN on * or (BACKUP and ADMIN on table)", "land", []string{"MANAGES USERS", "ADMIN on *", "(BACKUP and ADMIN on table)"},
+		},
+		{
 			"-ERR PERMISSION_DENIED MONITOR or ADMIN on *, and MANAGES USERS for a watch that shows users; ask an administrator\r\n",
 			"", "", nil,
 		},
@@ -184,6 +188,27 @@ func TestPermissionDeniedUsesStructuredScopeAndIgnoresCompoundLegacyText(t *test
 		}
 		if tc.right == "" && !strings.Contains(err.Error(), "ask an administrator") {
 			t.Fatalf("lost server guidance: %v", err)
+		}
+	}
+}
+
+func TestMalformedPermissionScopeRetainsServerError(t *testing.T) {
+	const message = "permission refused; ask an administrator"
+	for _, keys := range []string{
+		"right=READ%20or%20or%20WRITE table=world",
+		"right=READ%20or%20%28WRITE table=world",
+		"right=READ%29 table=world",
+		"right=READ%20and%20%28%29 table=world",
+		"right=READ%20or%20 table=world",
+		"right=READ table=not%20a%20table",
+	} {
+		err := replyError(PhaseResponse, "GET BLOCK", readOne(t, "-ERR PERMISSION_DENIED "+keys+" "+message+"\r\n"))
+		var denied *PermissionDeniedError
+		var underlying *Error
+		if !errors.As(err, &denied) || !errors.As(err, &underlying) || !errors.Is(err, ErrPermissionDenied) ||
+			denied.Right != "" || denied.Table != "" || denied.Rights != nil ||
+			underlying.ServerMessage != message || len(underlying.ServerKeys) != 2 || err.Error() != underlying.Error() {
+			t.Fatalf("%s: got %+v", keys, err)
 		}
 	}
 }

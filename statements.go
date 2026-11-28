@@ -185,7 +185,7 @@ type session interface {
 	// refetchSchema returns a newer schema of table after fn reported stale,
 	// the error the stale schema caused, or fails.
 	refetchSchema(ctx context.Context, table string, stale error) (*Schema, error)
-	forgetSchema(table string)
+	forgetSchema(tables ...string)
 }
 
 func (c *Client) schemaOf(ctx context.Context, table string) (*Schema, bool, error) {
@@ -281,26 +281,55 @@ func (c *Client) Describe(ctx context.Context, table string) (*Schema, error) {
 }
 
 func (c *Client) fetchSchema(ctx context.Context, table string) (*Schema, error) {
+	generation := c.beginSchemaFetch(table)
 	reply, err := c.call(ctx, "DESCRIBE "+table, nil)
-	return c.keepSchema(table, reply, err)
+	return c.keepSchema(table, generation, reply, err)
 }
 
-// keepSchema parses the reply to DESCRIBE table and caches the schema.
-func (c *Client) keepSchema(table string, reply Reply, err error) (*Schema, error) {
-	if err != nil {
-		if IsCode(err, CodeNoTable) {
-			c.forgetSchema(table)
-		}
-		return nil, err
+// A generation stays live while any DESCRIBE for this table can still
+// complete. Invalidation need not retain entries for absent tables.
+type schemaFetchState struct {
+	generation uint64
+	active     int
+}
+
+func (c *Client) beginSchemaFetch(table string) uint64 {
+	c.schemaMu.Lock()
+	defer c.schemaMu.Unlock()
+	if c.schemaFetches == nil {
+		c.schemaFetches = make(map[string]schemaFetchState)
 	}
-	schema, err := parseSchema(reply)
-	if err != nil {
-		return nil, err
+	state := c.schemaFetches[table]
+	state.active++
+	c.schemaFetches[table] = state
+	return state.generation
+}
+
+// keepSchema only publishes a DESCRIBE result from the current generation.
+func (c *Client) keepSchema(table string, generation uint64, reply Reply, err error) (*Schema, error) {
+	missing := err != nil && IsCode(err, CodeNoTable)
+	var schema *Schema
+	if err == nil {
+		schema, err = parseSchema(reply)
 	}
 	c.schemaMu.Lock()
-	c.schemas[table] = schema
+	state := c.schemaFetches[table]
+	if state.generation == generation {
+		if err == nil {
+			c.schemas[table] = schema
+		} else if missing {
+			delete(c.schemas, table)
+			state.generation++
+		}
+	}
+	state.active--
+	if state.active == 0 {
+		delete(c.schemaFetches, table)
+	} else {
+		c.schemaFetches[table] = state
+	}
 	c.schemaMu.Unlock()
-	return schema, nil
+	return schema, err
 }
 
 func (c *Client) cachedSchema(table string) *Schema {
@@ -309,10 +338,16 @@ func (c *Client) cachedSchema(table string) *Schema {
 	return c.schemas[table]
 }
 
-func (c *Client) forgetSchema(table string) {
+func (c *Client) forgetSchema(tables ...string) {
 	c.schemaMu.Lock()
-	delete(c.schemas, table)
-	c.schemaMu.Unlock()
+	defer c.schemaMu.Unlock()
+	for _, table := range tables {
+		delete(c.schemas, table)
+		if state, ok := c.schemaFetches[table]; ok {
+			state.generation++
+			c.schemaFetches[table] = state
+		}
+	}
 }
 
 func columnNames(schema *Schema, indexes []int) []string {
@@ -793,20 +828,14 @@ func getAreaWithSchema(ctx context.Context, s session, table, area string, withM
 	return chunks, annotate(command, err)
 }
 
-// ScanChunks lists chunks of table ("" is the default table) that have a
-// present block, in ascending CX then CY: the first ones, or those after
-// after. limit 0 takes the server's default and maximum,
-// [ServerInfo.MaxScanLimit]. [Client.AllChunks] walks every page.
+// ScanChunks lists populated chunks, including metadata-only chunks, of a
+// two-dimensional table ("" is the default table). It orders them by CX then
+// CY. Pass after to resume a scan.
+// A cold schema cache requires DESCRIBE before the scan. Limit 0 takes the
+// server's default and maximum, [ServerInfo.MaxScanLimit].
 func (c *Client) ScanChunks(ctx context.Context, table string, after *ChunkCoord, limit int) (ScanPage, error) {
-	page, err := scanChunks2D(ctx, c, table, ScanOptions{After: after, Limit: limit})
-	if err != nil {
-		return ScanPage{}, err
-	}
-	result := ScanPage{More: page.More, Chunks: make([]ChunkCoord, 0, len(page.Chunks))}
-	for _, chunk := range page.Chunks {
-		result.Chunks = append(result.Chunks, ChunkCoord{CX: chunk.CX, CY: chunk.CY})
-	}
-	return result, nil
+	page, err := scanCoordinates2D(ctx, c, table, ScanOptions{After: after, Limit: limit})
+	return ScanPage{More: page.More, Chunks: page.Chunks}, err
 }
 
 // AllChunks walks the populated chunks of one two-dimensional table lifetime,
@@ -822,23 +851,24 @@ func (c *Client) ScanChunks(ctx context.Context, table string, after *ChunkCoord
 func (c *Client) AllChunks(ctx context.Context, table string, limit int) iter.Seq2[ChunkCoord, error] {
 	return func(yield func(ChunkCoord, error) bool) {
 		opts := ScanOptions{Limit: limit}
+		var cursor ChunkCoord
 		for {
-			page, err := scanChunks2D(ctx, c, table, opts)
+			page, err := scanCoordinates2D(ctx, c, table, opts)
 			if err != nil {
 				yield(ChunkCoord{}, err)
 				return
 			}
 			opts.Epoch = page.Epoch
 			for _, chunk := range page.Chunks {
-				point := ChunkCoord{CX: chunk.CX, CY: chunk.CY}
-				if !yield(point, nil) {
+				if !yield(chunk, nil) {
 					return
 				}
-				opts.After = &point
 			}
 			if !page.More {
 				return
 			}
+			cursor = page.Chunks[len(page.Chunks)-1]
+			opts.After = &cursor
 		}
 	}
 }

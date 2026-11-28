@@ -401,7 +401,11 @@ func replyError(phase Phase, command string, reply Reply) error {
 		if !hasRight && !hasTable {
 			right, table = legacyPermissionScope(reply.Message)
 		}
-		return &PermissionDeniedError{Right: right, Table: table, Rights: permissionAlternatives(right), Err: base}
+		rights := permissionAlternatives(right)
+		if rights == nil || (table != "" && table != "*" && !isName(table)) {
+			return &PermissionDeniedError{Err: base}
+		}
+		return &PermissionDeniedError{Right: right, Table: table, Rights: rights, Err: base}
 	}
 	if reply.Code == CodeConflict && command != "MIGRATE" {
 		// "<reason> <message>".
@@ -444,23 +448,57 @@ func legacyPermissionScope(message string) (string, string) {
 }
 
 func permissionAlternatives(right string) []string {
-	if right == "" {
-		return nil
-	}
 	var alternatives []string
 	start, depth := 0, 0
-	for i, ch := range right {
-		switch ch {
-		case '(':
-			depth++
-		case ')':
+	needGrant := true
+	upper := func(ch byte) bool { return ch >= 'A' && ch <= 'Z' }
+	for i := 0; i < len(right); {
+		if needGrant {
+			if right[i] == '(' {
+				depth++
+				i++
+				continue
+			}
+			if !upper(right[i]) {
+				return nil
+			}
+			i++
+			for i < len(right) && (upper(right[i]) || (right[i] == ' ' && i+1 < len(right) && upper(right[i+1]))) {
+				i++
+			}
+			if strings.HasPrefix(right[i:], " on ") {
+				i += len(" on ")
+				scope := i
+				for i < len(right) && right[i] != ' ' && right[i] != ')' {
+					i++
+				}
+				if name := right[scope:i]; name != "*" && !isName(name) {
+					return nil
+				}
+			}
+			needGrant = false
+			continue
+		}
+		switch {
+		case right[i] == ')' && depth > 0:
 			depth--
-		case ' ':
-			if depth == 0 && strings.HasPrefix(right[i:], " or ") {
+			i++
+		case strings.HasPrefix(right[i:], " or "):
+			if depth == 0 {
 				alternatives = append(alternatives, right[start:i])
 				start = i + len(" or ")
 			}
+			i += len(" or ")
+			needGrant = true
+		case strings.HasPrefix(right[i:], " and "):
+			i += len(" and ")
+			needGrant = true
+		default:
+			return nil
 		}
+	}
+	if needGrant || depth != 0 {
+		return nil
 	}
 	return append(alternatives, right[start:])
 }

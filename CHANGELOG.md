@@ -33,8 +33,9 @@ uses protocol 3 (CQL); see the engine's
 - `SlotOptions.Owner` creates a slot for a named user with `CREATE SLOT ... OWNER`, and `Slot.Owner` reports the owner from SHOW SLOTS when the server shows it.
 
 ### Changed
-- Recognize terminal replies by their protocol code and reason, preserving the original reply and reporting queued requests as unexecuted. Typed requests discard stale schemas after closing PROTOCOL replies, and permission errors expose the server's structured scope (chunkdb/chunkdb#353).
-- Check dimensions and page order in `ScanChunks`, pin the table epoch in `AllChunks`, and invalidate all affected table schemas after raw table changes and migrations (chunkdb/chunkdb#353).
+- Preserve terminal replies and known unexecuted outcomes across socket teardown and deadlines. Early handshake refusals retain their server code. Typed requests discard stale schemas after closing PROTOCOL replies, and malformed permission scope leaves the original server error available (chunkdb/chunkdb#353).
+- Refresh stale schema once for an unpinned scan, accept appended scan entry fields, and keep `AllChunks` in one table epoch. In-flight DESCRIBE replies cannot undo cache invalidation after table changes or migrations (chunkdb/chunkdb#353).
+- Report slot ACK quota refusals through `Watch.Next` and keep the watch open (chunkdb/chunkdb#353).
 - A SET BLOCK RETURNING projection starting with a column named `old` or `new` sends the explicit `NEW` selector (chunkdb/chunkdb#151).
 - A request whose connection is lost, or whose deadline or context ends, after it was sent fails with `RetryClass` `unknown_outcome`, since it may have applied; inside a transaction only COMMIT does. (#40)
 - An unkeyed PROTOCOL reply at login is reported as an older protocol. A typed request that receives an ordinary INVALID_ARGUMENT refetches the schema and runs again only if the schema changed. (#40)

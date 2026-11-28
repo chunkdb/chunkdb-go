@@ -436,3 +436,44 @@ func TestSlotOwner(t *testing.T) {
 		}
 	}
 }
+
+func TestSlotWatchContinuesAfterRateLimitedAck(t *testing.T) {
+	server := newFakeServer(t, withHello(func(_ *fakeServer, conn net.Conn, line string) {
+		switch verbOf(line) {
+		case "DESCRIBE":
+			writeRaw(conn, describeReply("world", 1, worldColumns))
+		case "WATCH":
+			writeRaw(conn, watchStartReply(watchEpoch, respInt(10)))
+		case "ACK":
+			writeRaw(conn, "-ERR RATE_LIMITED reason=statements_per_sec retry_after_ms=25 statement quota reached\r\n"+
+				push(respBulk("progress"), respBulk(watchEpoch), respInt(11)))
+		case "UNWATCH":
+			writeSimple(conn, "OK")
+		}
+	}))
+	c := newTestClient(t, server, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	w, err := c.Watch(ctx, "world", WatchOptions{Slot: "consumer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.Ack(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	event, err := w.Next(ctx)
+	var refused *Error
+	if event != nil || !errors.As(err, &refused) || !IsCode(err, CodeRateLimited) || refused.Command != "ACK" ||
+		refused.RetryClass != RetryBackoff || refused.Metadata.RetryAfterMS == nil || *refused.Metadata.RetryAfterMS != 25 {
+		t.Fatalf("ACK refusal: %v, %v", event, err)
+	}
+	event, err = w.Next(ctx)
+	progress, ok := event.(*ProgressEvent)
+	if err != nil || !ok || progress.Position != (Position{watchEpoch, 11}) {
+		t.Fatalf("progress after ACK refusal: %v, %v", event, err)
+	}
+	if err := w.Close(); err != nil || server.lastCommand(t) != "UNWATCH" {
+		t.Fatalf("failed to unwatch on the original socket: %v", err)
+	}
+}

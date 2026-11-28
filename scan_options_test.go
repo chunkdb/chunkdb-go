@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -39,8 +40,8 @@ func TestChunkModelScanRetainsZeroZAndTombstoneVersion(t *testing.T) {
 		}
 		switch mode.Load() {
 		case 0:
-			rows := respArray(respArray(respInt(math.MinInt64), respInt(0), respInt(0), respInt(41), respNull),
-				respArray(respInt(-1), respInt(2), respInt(0), respInt(42), respBulk(string(form))))
+			rows := respArray(respArray(respInt(math.MinInt64), respInt(0), respInt(0), respInt(41), respNull, respBool(true)),
+				respArray(respInt(-1), respInt(2), respInt(0), respInt(42), respBulk(string(form)), respBulk("extension")))
 			writeRaw(conn, scanReply(rows, false, respInt(43), 12))
 		case 1:
 			writeRaw(conn, scanReply(respArray(respArray(respInt(1), respInt(2), respInt(0), "(18446744073709551615\r\n")), false, respNull, 0))
@@ -111,7 +112,7 @@ func TestChunkModelScanRejectsBrokenPageProgressAndIdentity(t *testing.T) {
 			if test.name == "ordinary tombstone" {
 				selectedSince = nil
 			}
-			if _, err := decodeScanPage(schema, test.reply, 3, test.after, 1, selectedSince, test.data, nil, test.epoch, false); !errors.Is(err, ErrProtocol) {
+			if _, err := decodeScanPage(schema, test.reply, 3, test.after, 1, selectedSince, test.data, nil, test.epoch, false, scanEntry3D); !errors.Is(err, ErrProtocol) {
 				t.Fatalf("accepted broken page: %v", err)
 			}
 		})
@@ -138,7 +139,7 @@ func TestFilteredScanAfterValidation(t *testing.T) {
 		if tc.after != "" {
 			frame = withMapEntry(t, frame, "after", tc.after)
 		}
-		if _, err := decodeScanPage(schema, readOne(t, frame), 2, []int64{1, 0}, 2, nil, false, nil, "", true); !errors.Is(err, ErrProtocol) {
+		if _, err := decodeScanPage(schema, readOne(t, frame), 2, []int64{1, 0}, 2, nil, false, nil, "", true, scanEntry3D); !errors.Is(err, ErrProtocol) {
 			t.Errorf("more=%v after=%q: %v", tc.more, tc.after, err)
 		}
 	}
@@ -173,13 +174,20 @@ func TestAllChunksStopsOnReplacedTableOrRepeatedCursor(t *testing.T) {
 		{"repeated coordinate", strings.Repeat("a", 32), 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			initial := strings.Repeat("a", 32)
+			var advanced atomic.Bool
 			server := newFakeServer(t, withHello(func(_ *fakeServer, conn net.Conn, line string) {
 				switch line {
 				case "DESCRIBE space":
-					writeRaw(conn, modelDescription(2, false))
+					desc := modelDescription(2, false)
+					if advanced.Load() {
+						desc = strings.Replace(desc, initial, tc.nextEpoch, 1)
+					}
+					writeRaw(conn, desc)
 				case "SCAN CHUNKS FROM space LIMIT 1":
 					writeRaw(conn, scanReply(respArray(respArray(respInt(0), respInt(0), respInt(1))), true, respInt(1), 0))
 				case "SCAN CHUNKS FROM space AFTER 0 0 LIMIT 1":
+					advanced.Store(true)
 					rows := respArray(respArray(respInt(tc.nextX), respInt(0), respInt(2)))
 					writeRaw(conn, scanReplyAtEpoch(rows, false, respInt(2), 0, tc.nextEpoch))
 				default:
@@ -203,6 +211,55 @@ func TestAllChunksStopsOnReplacedTableOrRepeatedCursor(t *testing.T) {
 				}
 			} else if scanErr != nil || len(coords) != 2 || coords[0] != (ChunkCoord{}) || coords[1] != (ChunkCoord{CX: 1}) {
 				t.Fatalf("got %v, %v, want both coordinates", coords, scanErr)
+			}
+			want := []string{"HELLO 3", "DESCRIBE space", "SCAN CHUNKS FROM space LIMIT 1", "SCAN CHUNKS FROM space AFTER 0 0 LIMIT 1"}
+			if got := server.commands(); !slices.Equal(got, want) {
+				t.Fatalf("pinned scan issued extra requests: got %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestUnpinnedScanRefreshesReplacedTable(t *testing.T) {
+	for _, oldDims := range []int{2, 3} {
+		t.Run(map[int]string{2: "stale epoch", 3: "stale dimensions"}[oldDims], func(t *testing.T) {
+			var replaced atomic.Bool
+			oldEpoch := strings.Repeat("a", 32)
+			newEpoch := strings.Repeat("b", 32)
+			server := newFakeServer(t, withHello(func(_ *fakeServer, conn net.Conn, line string) {
+				switch line {
+				case "DESCRIBE space":
+					if replaced.Load() {
+						writeRaw(conn, strings.Replace(modelDescription(2, false), oldEpoch, newEpoch, 1))
+					} else {
+						writeRaw(conn, modelDescription(oldDims, false))
+					}
+				case "SCAN CHUNKS FROM space":
+					rows := respArray(respArray(respInt(4), respInt(5), respInt(7), respBulk("extension")))
+					writeRaw(conn, scanReplyAtEpoch(rows, false, respInt(7), 0, newEpoch))
+				default:
+					t.Errorf("unexpected request: %q", line)
+					writeServerError(conn, "ERR SYNTAX unexpected request")
+				}
+			}))
+			c := newTestClient(t, server, nil)
+			if schema, err := c.Schema(t.Context(), "space"); err != nil || schema.Dims != oldDims || schema.Epoch != oldEpoch {
+				t.Fatalf("old schema: %+v, %v", schema, err)
+			}
+			replaced.Store(true)
+			for range 2 {
+				page, err := c.ScanChunks(t.Context(), "space", nil, 0)
+				if err != nil || page.More || !slices.Equal(page.Chunks, []ChunkCoord{{CX: 4, CY: 5}}) {
+					t.Fatalf("scan after table replacement: %+v, %v", page, err)
+				}
+			}
+			want := []string{"HELLO 3", "DESCRIBE space"}
+			if oldDims == 2 {
+				want = append(want, "SCAN CHUNKS FROM space")
+			}
+			want = append(want, "DESCRIBE space", "SCAN CHUNKS FROM space", "SCAN CHUNKS FROM space")
+			if got := server.commands(); !slices.Equal(got, want) {
+				t.Fatalf("requests: got %q, want %q", got, want)
 			}
 		})
 	}

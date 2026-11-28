@@ -128,7 +128,8 @@ type AreaChunk struct {
 
 // ScanPage is one page of [Client.ScanChunks].
 type ScanPage struct {
-	// Chunks are the chunks with a present block, in ascending CX then CY.
+	// Chunks are populated chunks, including chunks with only metadata,
+	// in ascending CX then CY.
 	Chunks []ChunkCoord
 	// More reports whether chunks follow the last one; pass the last one as
 	// the next call's after.

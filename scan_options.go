@@ -80,6 +80,16 @@ type ChunkScanPage3D struct {
 	RetainedDeletionFloor uint64
 }
 
+// scanPage stores validated entries directly in the caller's result shape.
+type scanPage[T any] struct {
+	Chunks                []T
+	More                  bool
+	After                 *ChunkCoord3D
+	Epoch                 string
+	Position              *uint64
+	RetainedDeletionFloor uint64
+}
+
 // ScanPage3D is a page of populated three-dimensional chunk coordinates.
 type ScanPage3D struct {
 	Chunks []ChunkCoord3D
@@ -93,20 +103,28 @@ func (c *Client) ScanChunksWithOptions(ctx context.Context, table string, opts S
 }
 
 func scanChunks2D(ctx context.Context, s session, table string, opts ScanOptions) (ChunkScanPage, error) {
+	page, err := scanChunks2DAs(ctx, s, table, opts, func(chunk ScannedChunk3D) ScannedChunk {
+		return ScannedChunk{CX: chunk.CX, CY: chunk.CY, Version: chunk.Version, Chunk: chunk.Chunk, Deleted: chunk.Deleted}
+	})
+	if err != nil {
+		return ChunkScanPage{}, err
+	}
+	return ChunkScanPage{More: page.More, After: coord2D(page.After), Epoch: page.Epoch,
+		Position: page.Position, RetainedDeletionFloor: page.RetainedDeletionFloor, Chunks: page.Chunks}, nil
+}
+
+func scanCoordinates2D(ctx context.Context, c *Client, table string, opts ScanOptions) (scanPage[ChunkCoord], error) {
+	return scanChunks2DAs(ctx, c, table, opts, func(chunk ScannedChunk3D) ChunkCoord {
+		return ChunkCoord{CX: chunk.CX, CY: chunk.CY}
+	})
+}
+
+func scanChunks2DAs[T any](ctx context.Context, s session, table string, opts ScanOptions, project func(ScannedChunk3D) T) (scanPage[T], error) {
 	var after []int64
 	if opts.After != nil {
 		after = []int64{opts.After.CX, opts.After.CY}
 	}
-	page, err := scanChunksChecked(ctx, s, table, 2, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector)
-	if err != nil {
-		return ChunkScanPage{}, err
-	}
-	result := ChunkScanPage{More: page.More, After: coord2D(page.After), Epoch: page.Epoch, Position: page.Position, RetainedDeletionFloor: page.RetainedDeletionFloor,
-		Chunks: make([]ScannedChunk, 0, len(page.Chunks))}
-	for _, chunk := range page.Chunks {
-		result.Chunks = append(result.Chunks, ScannedChunk{CX: chunk.CX, CY: chunk.CY, Version: chunk.Version, Chunk: chunk.Chunk, Deleted: chunk.Deleted})
-	}
-	return result, nil
+	return scanChunksChecked(ctx, s, table, 2, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector, project)
 }
 
 // ScanChunks3DWithOptions reads a three-dimensional page with retained versions.
@@ -115,11 +133,18 @@ func (c *Client) ScanChunks3DWithOptions(ctx context.Context, table string, opts
 }
 
 func scanChunks3D(ctx context.Context, s session, table string, opts ScanOptions3D) (ChunkScanPage3D, error) {
+	page, err := scanChunks3DAs(ctx, s, table, opts, scanEntry3D)
+	return ChunkScanPage3D(page), err
+}
+
+func scanEntry3D(chunk ScannedChunk3D) ScannedChunk3D { return chunk }
+
+func scanChunks3DAs[T any](ctx context.Context, s session, table string, opts ScanOptions3D, project func(ScannedChunk3D) T) (scanPage[T], error) {
 	var after []int64
 	if opts.After != nil {
 		after = []int64{opts.After.CX, opts.After.CY, opts.After.CZ}
 	}
-	return scanChunksChecked(ctx, s, table, 3, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector)
+	return scanChunksChecked(ctx, s, table, 3, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector, project)
 }
 
 // ScanChunksWithOptions reads one page from a read-only transaction's
@@ -140,62 +165,61 @@ func (tx *Tx) ScanChunks3DWithOptions(ctx context.Context, table string, opts Sc
 
 // ScanChunks3D lists populated chunks in ascending x, then y, then z order.
 func (c *Client) ScanChunks3D(ctx context.Context, table string, after *ChunkCoord3D, limit int) (ScanPage3D, error) {
-	page, err := c.ScanChunks3DWithOptions(ctx, table, ScanOptions3D{After: after, Limit: limit})
-	if err != nil {
-		return ScanPage3D{}, err
-	}
-	result := ScanPage3D{More: page.More, Chunks: make([]ChunkCoord3D, 0, len(page.Chunks))}
-	for _, chunk := range page.Chunks {
-		result.Chunks = append(result.Chunks, ChunkCoord3D{CX: chunk.CX, CY: chunk.CY, CZ: chunk.CZ})
-	}
-	return result, nil
+	page, err := scanChunks3DAs(ctx, c, table, ScanOptions3D{After: after, Limit: limit}, func(chunk ScannedChunk3D) ChunkCoord3D {
+		return ChunkCoord3D{CX: chunk.CX, CY: chunk.CY, CZ: chunk.CZ}
+	})
+	return ScanPage3D{More: page.More, Chunks: page.Chunks}, err
 }
 
-func scanChunksChecked(ctx context.Context, s session, table string, dims int, after []int64, limit int, since *uint64, data bool, columns []string, expectedEpoch string, where *Condition, selector *ChunkSelector) (ChunkScanPage3D, error) {
+func scanChunksChecked[T any](ctx context.Context, s session, table string, dims int, after []int64, limit int, since *uint64, data bool, columns []string, expectedEpoch string, where *Condition, selector *ChunkSelector, project func(ScannedChunk3D) T) (scanPage[T], error) {
 	const command = "SCAN CHUNKS"
 	name, err := s.tableName(command, table)
 	if err != nil {
-		return ChunkScanPage3D{}, err
+		return scanPage[T]{}, err
 	}
 	if limit < 0 || (len(columns) != 0 && !data) {
-		return ChunkScanPage3D{}, requestErrorf(command, "use a nonnegative limit and WITH DATA for column projections")
+		return scanPage[T]{}, requestErrorf(command, "use a nonnegative limit and WITH DATA for column projections")
 	}
 	if err := checkNames(command, "column", columns...); err != nil {
-		return ChunkScanPage3D{}, err
+		return scanPage[T]{}, err
 	}
 	filter, err := conditionText(command, where)
 	if err != nil {
-		return ChunkScanPage3D{}, err
+		return scanPage[T]{}, err
 	}
 	var selection string
 	filtered := where != nil
 	if selector != nil {
 		if selector.Chunk != nil || selector.Chunk3D != nil || selector.dims() != dims {
-			return ChunkScanPage3D{}, requestErrorf(command, "select an area, ball or block range with the scan's dimensionality")
+			return scanPage[T]{}, requestErrorf(command, "select an area, ball or block range with the scan's dimensionality")
 		}
 		selection, err = selector.clause(command)
 		if err != nil {
-			return ChunkScanPage3D{}, err
+			return scanPage[T]{}, err
 		}
 		filtered = filtered || selector.Blocks != nil || selector.Blocks3D != nil
 		selection = " " + selection
 	}
 	if filtered && since != nil && !data {
-		return ChunkScanPage3D{}, requestErrorf(command, "WHERE or BLOCKS with SINCE needs WITH DATA")
+		return scanPage[T]{}, requestErrorf(command, "WHERE or BLOCKS with SINCE needs WITH DATA")
 	}
 	if expectedEpoch != "" && !validEpoch(expectedEpoch) {
-		return ChunkScanPage3D{}, requestErrorf(command, "invalid table epoch")
+		return scanPage[T]{}, requestErrorf(command, "invalid table epoch")
 	}
 	expectedEpoch = strings.ToLower(expectedEpoch)
-	page, err := withSchema(ctx, s, name, func(schema *Schema) (ChunkScanPage3D, error) {
+	page, err := withSchema(ctx, s, name, func(schema *Schema) (scanPage[T], error) {
 		if schema.Dims != dims {
-			return ChunkScanPage3D{}, requestErrorf(command, "table %s needs %d coordinates", name, schema.Dims)
+			err := requestErrorf(command, "table %s needs %d coordinates", name, schema.Dims)
+			if expectedEpoch == "" {
+				return scanPage[T]{}, &staleSchemaError{err: err, local: true}
+			}
+			return scanPage[T]{}, err
 		}
 		if expectedEpoch != "" && schema.Epoch != "" && strings.ToLower(schema.Epoch) != expectedEpoch {
-			return ChunkScanPage3D{}, requestErrorf(command, "scan position belongs to another table epoch")
+			return scanPage[T]{}, requestErrorf(command, "scan position belongs to another table epoch")
 		}
 		if _, err := formColumns(schema, columns); err != nil {
-			return ChunkScanPage3D{}, &staleSchemaError{err: err, local: true}
+			return scanPage[T]{}, &staleSchemaError{err: err, local: true}
 		}
 		statement := "SCAN CHUNKS FROM " + name + selection
 		if after != nil {
@@ -213,26 +237,26 @@ func scanChunksChecked(ctx context.Context, s session, table string, dims int, a
 		statement += filter
 		params, err := encodeArgs(command, schema, conditionArgs(where))
 		if err != nil {
-			return ChunkScanPage3D{}, err
+			return scanPage[T]{}, err
 		}
 		if data {
 			statement += " WITH DATA" + columnsClause(columns)
 		}
 		reply, err := s.call(ctx, statement, params)
 		if isStaleInvalidArgument(err) {
-			return ChunkScanPage3D{}, &staleSchemaError{err: err}
+			return scanPage[T]{}, &staleSchemaError{err: err}
 		}
 		if err != nil {
-			return ChunkScanPage3D{}, err
+			return scanPage[T]{}, err
 		}
-		return decodeScanPage(schema, reply, dims, after, limit, since, data, columns, expectedEpoch, filtered)
+		return decodeScanPage(schema, reply, dims, after, limit, since, data, columns, expectedEpoch, filtered, project)
 	})
 	return page, annotate(command, err)
 }
 
-func decodeScanPage(schema *Schema, reply Reply, dims int, after []int64, limit int, since *uint64, data bool, columns []string, expectedEpoch string, filtered bool) (ChunkScanPage3D, error) {
-	bad := func(what string) (ChunkScanPage3D, error) {
-		return ChunkScanPage3D{}, protocolErrorf("SCAN CHUNKS", "%s", what)
+func decodeScanPage[T any](schema *Schema, reply Reply, dims int, after []int64, limit int, since *uint64, data bool, columns []string, expectedEpoch string, filtered bool, project func(ScannedChunk3D) T) (scanPage[T], error) {
+	bad := func(what string) (scanPage[T], error) {
+		return scanPage[T]{}, protocolErrorf("SCAN CHUNKS", "%s", what)
 	}
 	chunks, haveChunks := reply.Lookup("chunks")
 	more, haveMore := reply.Lookup("more")
@@ -242,9 +266,16 @@ func decodeScanPage(schema *Schema, reply Reply, dims int, after []int64, limit 
 	if reply.Kind != ReplyMap || !haveChunks || chunks.Kind != ReplyArray || !haveMore || more.Kind != ReplyBoolean || !haveEpoch || epoch.Kind != ReplyBulk || !validEpoch(string(epoch.Bulk)) || !havePosition || !haveFloor {
 		return bad("expected chunks, more, epoch, position and retained_deletion_floor")
 	}
-	page := ChunkScanPage3D{More: more.Bool, Epoch: strings.ToLower(string(epoch.Bulk)), Chunks: make([]ScannedChunk3D, 0, len(chunks.Array))}
-	if (expectedEpoch != "" && page.Epoch != expectedEpoch) || (schema.Epoch != "" && page.Epoch != strings.ToLower(schema.Epoch)) {
+	page := scanPage[T]{More: more.Bool, Epoch: strings.ToLower(string(epoch.Bulk))}
+	if expectedEpoch != "" && page.Epoch != expectedEpoch {
 		return bad("table epoch changed during scan")
+	}
+	if schema.Epoch != "" && page.Epoch != strings.ToLower(schema.Epoch) {
+		_, err := bad("table epoch changed during scan")
+		if expectedEpoch == "" {
+			return scanPage[T]{}, &staleSchemaError{err: err}
+		}
+		return scanPage[T]{}, err
 	}
 	var ok bool
 	page.RetainedDeletionFloor, ok = floor.Uint64()
@@ -264,16 +295,19 @@ func decodeScanPage(schema *Schema, reply Reply, dims int, after []int64, limit 
 	if limit > 0 && len(chunks.Array) > limit {
 		return bad("scan page exceeds the requested limit")
 	}
+	page.Chunks = make([]T, 0, len(chunks.Array))
+	fields := dims + 1
+	if data {
+		fields++
+	}
 	previous := after
+	var lastPoint [3]int64
 	for _, item := range chunks.Array {
-		fields := dims + 1
-		if data {
-			fields++
-		}
-		if item.Kind != ReplyArray || len(item.Array) != fields {
+		if item.Kind != ReplyArray || len(item.Array) < fields {
 			return bad("invalid scan entry arity")
 		}
-		point := make([]int64, dims)
+		var axes [3]int64
+		point := axes[:dims]
 		for i := range point {
 			point[i], ok = item.Array[i].Int64()
 			if !ok {
@@ -283,7 +317,8 @@ func decodeScanPage(schema *Schema, reply Reply, dims int, after []int64, limit 
 		if previous != nil && !scanPointLess(previous, point) {
 			return bad("scan coordinates do not advance in order")
 		}
-		previous = point
+		copy(lastPoint[:], point)
+		previous = lastPoint[:dims]
 		version, valid := item.Array[dims].Uint64()
 		if !valid || version == 0 || (since != nil && version <= *since) {
 			return bad("invalid retained chunk version")
@@ -302,18 +337,18 @@ func decodeScanPage(schema *Schema, reply Reply, dims int, after []int64, limit 
 			} else {
 				form, err := expectBulk(item.Array[dims+1], "SCAN CHUNKS")
 				if err != nil {
-					return ChunkScanPage3D{}, err
+					return scanPage[T]{}, err
 				}
 				entry.Chunk, err = decodeSectionedChunk(schema, form, columns...)
 				if err != nil {
-					return ChunkScanPage3D{}, &staleSchemaError{err: err}
+					return scanPage[T]{}, &staleSchemaError{err: err}
 				}
 				if entry.Chunk.Version != version {
 					return bad("chunk form and scan version differ")
 				}
 			}
 		}
-		page.Chunks = append(page.Chunks, entry)
+		page.Chunks = append(page.Chunks, project(entry))
 	}
 	if filtered {
 		next, ok := reply.Lookup("after")

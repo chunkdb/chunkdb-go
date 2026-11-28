@@ -123,9 +123,7 @@ func (cn *conn) handOffBackupStream() {
 		_ = cn.shutdown(protocolErrorf(backupStreamCommand, "expected +BACKUP STREAM"))
 		return
 	}
-	if waiter := cn.popPending(); waiter != nil {
-		waiter.ch <- result{reply: Reply{Kind: ReplySimple, Text: backupStreamCommand}}
-	}
+	cn.deliverReply(Reply{Kind: ReplySimple, Text: backupStreamCommand})
 }
 
 // backupFrameReader removes RESP framing and exposes EOF only after the

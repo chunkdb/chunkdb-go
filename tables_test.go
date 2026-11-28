@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"sync/atomic"
 	"testing"
 )
 
@@ -55,21 +56,26 @@ func TestTableStatementTarget(t *testing.T) {
 }
 
 func TestDoInvalidatesEveryAffectedTableSchema(t *testing.T) {
+	restored := func(table string) string {
+		return respMap("table", respBulk(table), "epoch", respBulk(replacementWatchEpoch),
+			"parent_epoch", respBulk(watchEpoch), "fork_revision", respInt(10), "files", respInt(2), "bytes", respInt(4096))
+	}
 	for _, tc := range []struct {
 		statement string
+		reply     string
 		forgotten []string
 	}{
-		{"ALTER TABLE world RENAME TO land;", []string{"world", "land"}},
-		{"SWAP TABLES world,land", []string{"world", "land"}},
-		{"RESTORE TABLE world FROM 'backup AS unused''; path' AS land;", []string{"land"}},
-		{"RESTORE TABLE world FROM 'backup AS land'", []string{"world"}},
-		{"RECOVER TABLE world", []string{"world"}},
-		{"MIGRATE 'two_steps' GRANT WRITE ON world TO bob; ALTER TABLE world ADD COLUMN name text(64) DEFAULT 'a; DROP TABLE unused'", []string{"world"}},
+		{"ALTER TABLE world RENAME TO land", "+OK\r\n", []string{"world", "land"}},
+		{"SWAP TABLES world,land", "+OK\r\n", []string{"world", "land"}},
+		{"RESTORE TABLE world FROM 'backup AS unused''; path' AS land", restored("land"), []string{"land"}},
+		{"RESTORE TABLE world FROM 'backup AS land'", restored("world"), []string{"world"}},
+		{"RECOVER TABLE world", "+OK\r\n", []string{"world"}},
+		{"MIGRATE 'two_steps' GRANT WRITE ON world TO bob; ALTER TABLE world ADD COLUMN note text(64) DEFAULT 'a; DROP TABLE unused'", "+applied\r\n", []string{"world"}},
 	} {
 		t.Run(tc.statement, func(t *testing.T) {
 			server := newFakeServer(t, withHello(func(s *fakeServer, conn net.Conn, statement string) {
 				if statement == tc.statement {
-					writeSimple(conn, "OK")
+					writeRaw(conn, tc.reply)
 					return
 				}
 				genericHandler(s, conn, statement)
@@ -88,6 +94,57 @@ func TestDoInvalidatesEveryAffectedTableSchema(t *testing.T) {
 				if got, want := c.cachedSchema(table) == nil, slices.Contains(tc.forgotten, table); got != want {
 					t.Errorf("schema for %q forgotten = %t, want %t", table, got, want)
 				}
+			}
+		})
+	}
+}
+
+func TestSwapCannotBeUndoneByALateDescribe(t *testing.T) {
+	for _, staleMissing := range []bool{false, true} {
+		name := "old schema"
+		if staleMissing {
+			name = "old NO_TABLE"
+		}
+		t.Run(name, func(t *testing.T) {
+			var swapped atomic.Bool
+			server := newFakeServer(t, withHello(func(_ *fakeServer, conn net.Conn, command string) {
+				switch command {
+				case "DESCRIBE world":
+					switch {
+					case swapped.Load():
+						writeRaw(conn, epochDescription(replacementWatchEpoch, 1, "new"))
+					case staleMissing:
+						writeServerError(conn, "ERR NO_TABLE reason=no_table table does not exist")
+					default:
+						writeRaw(conn, epochDescription(watchEpoch, 1, "old"))
+					}
+				case "SWAP TABLES world, land":
+					swapped.Store(true)
+					writeSimple(conn, "OK")
+				}
+			}))
+			c := newTestClient(t, server, func(opts *Options) { opts.PipelineDepth = 2 })
+			ctx := t.Context()
+			generation := c.beginSchemaFetch("world")
+			reply, err := c.call(ctx, "DESCRIBE world", nil)
+			// Let SWAP and a new DESCRIBE finish before publishing the old response.
+			if _, swapErr := c.Do(ctx, "SWAP TABLES world, land"); swapErr != nil {
+				t.Fatal(swapErr)
+			}
+			fresh, freshErr := c.Schema(ctx, "world")
+			if freshErr != nil || fresh.Epoch != replacementWatchEpoch {
+				t.Fatalf("fresh schema: %+v, %v", fresh, freshErr)
+			}
+			stale, staleErr := c.keepSchema("world", generation, reply, err)
+			if staleMissing {
+				if !IsCode(staleErr, CodeNoTable) {
+					t.Fatal(staleErr)
+				}
+			} else if staleErr != nil || stale.Epoch != watchEpoch {
+				t.Fatalf("old reply: %+v, %v", stale, staleErr)
+			}
+			if schema := c.cachedSchema("world"); schema == nil || schema.Epoch != replacementWatchEpoch {
+				t.Fatalf("late DESCRIBE changed the current cache: %+v", schema)
 			}
 		})
 	}

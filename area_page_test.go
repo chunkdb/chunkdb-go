@@ -14,7 +14,7 @@ import (
 )
 
 func areaPageHello(maxBytes int64) string {
-	return strings.Replace(helloReplyWith(respNull, "area_paging"), respInt(64<<20), respInt(maxBytes), 1)
+	return helloReplyWithLimits(respNull, 256, maxBytes, "area_paging")
 }
 
 func areaPageWire(rows []string, more bool, after []int64) string {
@@ -207,6 +207,9 @@ func TestAreaPageMissingFeatureAndReadBudget(t *testing.T) {
 	if _, err := c.GetArea(t.Context(), "space", 0, 0, 0, 0); !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "negotiated") {
 		t.Fatal("did not refuse before body", err)
 	}
+	if got := limited.lastCommand(t); !strings.HasPrefix(got, "GET AREA ") {
+		t.Fatalf("did not read an area reply: last request was %q", got)
+	}
 	if err := c.Ping(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +232,7 @@ func TestRawAreaCardinalityAdmission(t *testing.T) {
 		t.Run(test.statement, func(t *testing.T) {
 			server := newFakeServer(t, func(_ *fakeServer, conn net.Conn, line string) {
 				if commandOf(line) == "HELLO" {
-					writeRaw(conn, strings.Replace(areaPageHello(64<<20), respBulk("max_area_chunks")+respInt(256), respBulk("max_area_chunks")+respInt(1), 1))
+					writeRaw(conn, helloReplyWithLimits(respNull, 1, 64<<20, "area_paging"))
 					return
 				}
 				if line == "BEGIN" {

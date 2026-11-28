@@ -180,8 +180,9 @@ type Client struct {
 	hello   *ServerInfo
 
 	// schemas caches DESCRIBE replies by table name.
-	schemaMu sync.Mutex
-	schemas  map[string]*Schema
+	schemaMu      sync.Mutex
+	schemas       map[string]*Schema
+	schemaFetches map[string]schemaFetchState
 
 	// loginMu guards opts.uri.Password, which RotatePassword replaces, and
 	// the salt and iterations of the verifier the most recent login used.
@@ -422,8 +423,6 @@ func (c *Client) dial(ctx context.Context, backupStream bool) (*conn, error) {
 		writeTurn:    make(chan struct{}, 1),
 		backupStream: backupStream,
 	}
-	go established.readLoop()
-
 	// A failed handshake closes the socket: the caller never gets the
 	// connection, so nothing else would.
 	if err := c.helloOn(ctx, established); err != nil {
@@ -758,12 +757,13 @@ type conn struct {
 	// BEGIN and COMMIT or ROLLBACK.
 	inTransaction atomic.Bool
 
-	mu           sync.Mutex
-	queue        []*pending
-	failed       bool
-	termErr      error
-	watch        *Watch
-	watchStarted bool
+	mu            sync.Mutex
+	queue         []*pending
+	readerStarted bool
+	failed        bool
+	termErr       error
+	watch         *Watch
+	watchStarted  bool
 
 	// backupStream is immutable and marks a dedicated backup connection.
 	backupStream bool
@@ -799,6 +799,11 @@ func (cn *conn) roundTrip(deadline callDeadline, wire []byte, limits ...*areaRep
 		return Reply{}, err
 	}
 	cn.queue = append(cn.queue, waiter)
+	if !cn.readerStarted {
+		// A server can refuse the handshake before reading HELLO.
+		cn.readerStarted = true
+		go cn.readLoop()
+	}
 	cn.mu.Unlock()
 
 	// A peer that stops reading blocks the write once the socket buffers are
@@ -820,21 +825,14 @@ func (cn *conn) roundTrip(deadline callDeadline, wire []byte, limits ...*areaRep
 	cn.unlockWrite()
 
 	if err != nil {
-		// Closing the socket can interrupt a write after the reader has
-		// already learned its outcome.
-		select {
-		case res := <-waiter.ch:
-			return res.reply, written(res.err)
-		default:
-		}
 		var wrapped error
 		if deadline.ctx.Err() != nil {
 			wrapped = deadline.err()
 		} else {
 			wrapped = newError(KindConnection, PhaseRequest, deadline.command, "write request: "+err.Error(), err)
 		}
-		_ = cn.shutdown(wrapped)
-		return Reply{}, written(wrapped)
+		res := cn.abandon(waiter, wrapped)
+		return res.reply, written(res.err)
 	}
 
 	select {
@@ -844,17 +842,27 @@ func (cn *conn) roundTrip(deadline callDeadline, wire []byte, limits ...*areaRep
 		}
 		return res.reply, nil
 	case <-deadline.ctx.Done():
-		select {
-		case res := <-waiter.ch:
-			return res.reply, written(res.err)
-		default:
-		}
 		// The response for this request may still arrive, and without request
 		// identifiers it cannot be skipped without desynchronizing every later
 		// response. Dropping the connection is the only safe recovery.
-		err := deadline.err()
-		_ = cn.shutdown(err)
-		return Reply{}, written(err)
+		res := cn.abandon(waiter, deadline.err())
+		return res.reply, written(res.err)
+	}
+}
+
+// abandon returns an outcome the reader has committed, or retires the
+// connection before a reply can be committed for the abandoned request.
+func (cn *conn) abandon(waiter *pending, cause error) result {
+	cn.mu.Lock()
+	select {
+	case res := <-waiter.ch:
+		cn.mu.Unlock()
+		return res
+	default:
+		cn.retireLocked(cause)
+		cn.mu.Unlock()
+		_ = cn.closeSocket()
+		return result{err: cause}
 	}
 }
 
@@ -908,10 +916,13 @@ func (cn *conn) readLoop() {
 		cn.mu.Lock()
 		watch := cn.watch
 		streaming := cn.watchStarted
-		areaControl := watch != nil && reply.Kind == ReplyError && len(cn.queue) > 0 &&
-			cn.queue[0].command == "WATCH AREA" && (reply.Code == CodeInvalidArgument || reply.Code == CodeRateLimited) &&
-			!terminalReply("WATCH AREA", reply)
+		var watchControl string
+		if watch != nil && reply.Kind == ReplyError && len(cn.queue) > 0 {
+			watchControl = cn.queue[0].command
+		}
 		cn.mu.Unlock()
+		areaControl := watchControl == "WATCH AREA" && (reply.Code == CodeInvalidArgument || reply.Code == CodeRateLimited) &&
+			!terminalReply("WATCH AREA", reply)
 		if reply.Kind == ReplyPush {
 			if len(reply.Array) == 0 || reply.Array[0].Kind != ReplyBulk {
 				_ = cn.shutdown(protocolErrorf("", "push has no string kind"))
@@ -928,10 +939,15 @@ func (cn *conn) readLoop() {
 			return
 		}
 		if watch != nil && (reply.Kind == ReplyPush || (reply.Kind == ReplyError && !areaControl)) {
-			if reply.Kind == ReplyError && !(streaming && watch.slot != "" && reply.Code == CodeInvalidArgument &&
-				!terminalReply("WATCH", reply)) {
-				_ = cn.shutdown(replyError(PhaseResponse, "WATCH", reply))
-				return
+			if reply.Kind == ReplyError {
+				// UNWATCH can itself be rate-limited. While it is pending,
+				// a quota refusal ends Close so it need not wait for +OK.
+				ackRefused := reply.Code == CodeInvalidArgument || (watchControl != "UNWATCH" &&
+					reply.Code == CodeRateLimited && reply.Keys["reason"] == "statements_per_sec")
+				if !streaming || watch.slot == "" || !ackRefused || terminalReply("WATCH", reply) {
+					_ = cn.shutdown(replyError(PhaseResponse, "WATCH", reply))
+					return
+				}
 			}
 			select {
 			case watch.pushes <- reply:
@@ -941,30 +957,9 @@ func (cn *conn) readLoop() {
 			}
 			continue
 		}
-		waiter := cn.popPending()
-		if waiter == nil {
-			_ = cn.shutdown(protocolErrorf("", "unsolicited response from server"))
+		if !cn.deliverReply(reply) {
 			return
 		}
-		if terminalReply(waiter.command, reply) {
-			// Retire the connection before delivering the reply or reading EOF.
-			// Only the head request receives the reply. The server did not
-			// execute any request behind it.
-			cause := reply.Code
-			if cause == "" {
-				cause = waiter.command
-			}
-			_ = cn.shutdown(connectionErrorf("", errNotExecuted,
-				"the server closed the connection after %s to an earlier request; this request was not executed", cause))
-			waiter.ch <- result{reply: reply}
-			return
-		}
-		if waiter.command == "WATCH" && reply.Kind == ReplyMap {
-			cn.mu.Lock()
-			cn.watchStarted = true
-			cn.mu.Unlock()
-		}
-		waiter.ch <- result{reply: reply}
 	}
 }
 
@@ -988,15 +983,39 @@ func (cn *conn) terminalError() error {
 	return cn.termErr
 }
 
-func (cn *conn) popPending() *pending {
+// deliverReply commits the head reply and any known unexecuted outcomes
+// under the same lock used by write failure and cancellation.
+func (cn *conn) deliverReply(reply Reply) bool {
 	cn.mu.Lock()
-	defer cn.mu.Unlock()
+	if cn.failed {
+		cn.mu.Unlock()
+		return false
+	}
 	if len(cn.queue) == 0 {
-		return nil
+		cn.retireLocked(protocolErrorf("", "unsolicited response from server"))
+		cn.mu.Unlock()
+		_ = cn.closeSocket()
+		return false
 	}
 	waiter := cn.queue[0]
 	cn.queue = cn.queue[1:]
-	return waiter
+	closes := terminalReply(waiter.command, reply)
+	if closes {
+		cause := reply.Code
+		if cause == "" {
+			cause = waiter.command
+		}
+		cn.retireLocked(connectionErrorf("", errNotExecuted,
+			"the server closed the connection after %s to an earlier request; this request was not executed", cause))
+	} else if waiter.command == "WATCH" && reply.Kind == ReplyMap {
+		cn.watchStarted = true
+	}
+	waiter.ch <- result{reply: reply}
+	cn.mu.Unlock()
+	if closes {
+		_ = cn.closeSocket()
+	}
+	return !closes
 }
 
 // shutdown tears the connection down exactly once: it records the cause,
@@ -1010,27 +1029,29 @@ func (cn *conn) shutdown(cause error) error {
 	cn.mu.Lock()
 	if cn.failed {
 		cn.mu.Unlock()
-		// Another teardown may still be closing the socket. Complete detaching
-		// before returning a closing error reply to the caller.
-		cn.client.detach(cn)
 		return nil
 	}
+	cn.retireLocked(cause)
+	cn.mu.Unlock()
+	return cn.closeSocket()
+}
+
+// retireLocked marks the connection failed and publishes every queued
+// outcome before releasing the lock. Each waiter owns a single buffered slot.
+func (cn *conn) retireLocked(cause error) {
 	cn.failed = true
-	if cn.termErr == nil {
-		cn.termErr = cause
+	cn.termErr = cause
+	for _, waiter := range cn.queue {
+		waiter.ch <- result{err: cause}
 	}
-	err := cn.termErr
-	queued := cn.queue
 	cn.queue = nil
 	if cn.watch != nil {
 		close(cn.watch.done)
 	}
-	cn.mu.Unlock()
+}
 
+func (cn *conn) closeSocket() error {
 	cn.client.detach(cn)
-	for _, waiter := range queued {
-		waiter.ch <- result{err: err}
-	}
 	closeErr := cn.netConn.Close()
 
 	if errors.Is(closeErr, net.ErrClosed) {
