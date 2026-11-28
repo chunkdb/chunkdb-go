@@ -8,8 +8,11 @@ import (
 // SlotOptions persists a consumer's fixed filters. Changing them requires a
 // new slot. Columns retain their declared order; nil selects every column.
 type SlotOptions struct {
-	Area        *Area
-	Area3D      *Area3D
+	Area   *Area
+	Area3D *Area3D
+	// Areas and Areas3D add same-dimensional areas to Area or Area3D.
+	Areas       []Area
+	Areas3D     []Area3D
 	Columns     []string
 	NoBefore    bool
 	Chunks      bool
@@ -22,6 +25,9 @@ type SlotOptions struct {
 
 func feedFilterClause(command string, areas []Area, areas3D []Area3D, columns []string, noBefore, chunks bool) (string, error) {
 	clause := ""
+	if len(areas)+len(areas3D) > 64 {
+		return "", requestErrorf(command, "at most 64 areas are allowed")
+	}
 	if len(areas) > 0 && len(areas3D) > 0 {
 		return "", requestErrorf(command, "AREA needs either two or three dimensions")
 	}
@@ -81,7 +87,7 @@ func (c *Client) CreateSlotWithOptions(ctx context.Context, table, name string, 
 	if err != nil {
 		return err
 	}
-	filters, err := feedFilterClause(command, optionalArea(opts.Area), optionalArea(opts.Area3D), opts.Columns, opts.NoBefore, opts.Chunks)
+	filters, err := feedFilterClause(command, append(optionalArea(opts.Area), opts.Areas...), append(optionalArea(opts.Area3D), opts.Areas3D...), opts.Columns, opts.NoBefore, opts.Chunks)
 	if err != nil {
 		return err
 	}

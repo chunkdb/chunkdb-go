@@ -142,6 +142,7 @@ Control an in-flight request from a separate client connection; pooled controls 
 `Error.ServerKeys` preserves structured keys, including unknown keys and opaque malformed escapes.
 `Error.Metadata` exposes checked numeric fields; `Error.RetryClass` depends only on ServerCode, except `unknown_outcome` on a lost reply.
 The classes are `reread`, `rerun`, `backoff`, `unknown_outcome`, and `fatal`.
+`CodeDiskFull` has class `backoff`. For `min_free_disk`, metadata reports `Available` and `Limit`. For `max_disk_bytes`, it reports `Table`, `Used` and `Limit`. Both limits refuse the request before changes. An OS disk-full error during a catalog change can follow publication, so check the catalog before retrying.
 Unknown codes are fatal; never replay a write blindly after `OUTCOME_UNKNOWN`.
 
 `Do` requires one parameter frame per lexical `$digits` occurrence outside quoted text.

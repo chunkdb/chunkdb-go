@@ -15,6 +15,9 @@ func (s *Schema) ChunkColumn(name string) (Column, bool) {
 // AddChunkColumn adds a field to the row attached to every chunk. With
 // [IfNotExists] an existing field of that name is left as it is.
 func (c *Client) AddChunkColumn(ctx context.Context, table string, column ColumnDef, guard ...Guard) error {
+	if column.DefaultCommitTime {
+		return requestErrorf("ALTER TABLE", "chunk columns cannot use DEFAULT COMMIT_TIME")
+	}
 	name, err := c.tableName("ALTER TABLE", table)
 	if err != nil {
 		return err

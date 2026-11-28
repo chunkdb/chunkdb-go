@@ -15,7 +15,8 @@ import (
 // Statements containing CR or LF are rejected before sending.
 // Server rejections return [Error] or a specialized permission, version, schema, or conflict error.
 //
-// BACKUP paths refer to the server's filesystem.
+// BACKUP TO paths refer to the server's filesystem. Use [Client.BackupStream]
+// for BACKUP STREAM.
 // CREATE, ALTER, and DROP TABLE, with or without IF NOT EXISTS or IF EXISTS, invalidate the table's cached schema, including inside MIGRATE.
 func (c *Client) Do(ctx context.Context, statement string, params ...[]byte) (Reply, error) {
 	if table, ok := tableStatementTarget(statement); ok {
@@ -106,8 +107,16 @@ func (c *Client) tableName(command, table string) (string, error) {
 	return table, nil
 }
 
-func writeClause(command string, opts []WriteOption, chunk bool) (string, error) {
+func writeClause(command string, opts []WriteOption, chunk bool) (blockClause, error) {
 	options := resolveWriteOptions(opts)
+	if err := validatePublish(command, options.publish); err != nil {
+		return blockClause{}, err
+	}
+	text, err := writeConditionClause(command, options, chunk)
+	return blockClause{text: text, publish: options.publish}, err
+}
+
+func writeConditionClause(command string, options writeOptions, chunk bool) (string, error) {
 	if chunk && (options.condition != nil || len(options.args) > 0) {
 		return "", requestErrorf(command, "an IF condition and parameters need a block write")
 	}
@@ -462,7 +471,7 @@ func setBlock(ctx context.Context, s session, table string, x, y int64, values R
 			statement.WriteString(columnName + " = $" + strconv.Itoa(len(params)))
 		}
 		statement.WriteString(clause.text)
-		reply, err := s.call(ctx, statement.String(), params)
+		reply, err := callPublished(ctx, s, statement.String(), params, clause.publish)
 		if err != nil {
 			if isStaleInvalidArgument(err) {
 				return Reply{}, &staleSchemaError{err: err}
@@ -502,14 +511,14 @@ func deleteBlock(ctx context.Context, s session, table string, x, y int64, claus
 	}
 	statement := "DELETE BLOCK " + coordinatePoint(x, y, z...) + " FROM " + name + clause.text
 	if len(clause.args) == 0 {
-		return s.call(ctx, statement, nil)
+		return callPublished(ctx, s, statement, nil, clause.publish)
 	}
 	reply, err := withSchema(ctx, s, name, func(schema *Schema) (Reply, error) {
 		params, err := encodeArgs(command, schema, clause.args)
 		if err != nil {
 			return Reply{}, err
 		}
-		reply, err := s.call(ctx, statement, params)
+		reply, err := callPublished(ctx, s, statement, params, clause.publish)
 		if isStaleInvalidArgument(err) {
 			return Reply{}, &staleSchemaError{err: err}
 		}
@@ -617,7 +626,7 @@ func (c *Client) SetChunk(ctx context.Context, table string, cx, cy int64, chunk
 	return versionOf(reply, "SET CHUNK")
 }
 
-func setChunk(ctx context.Context, s session, table string, cx, cy int64, chunk *Chunk, clause string, z ...int64) (Reply, error) {
+func setChunk(ctx context.Context, s session, table string, cx, cy int64, chunk *Chunk, clause blockClause, z ...int64) (Reply, error) {
 	const command = "SET CHUNK"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -660,7 +669,7 @@ func (c *Client) SetChunkRaw(ctx context.Context, table string, cx, cy int64, fo
 	return versionOf(reply, "SET CHUNK")
 }
 
-func setChunkRaw(ctx context.Context, s session, table string, cx, cy int64, form []byte, clause string, z ...int64) (Reply, error) {
+func setChunkRaw(ctx context.Context, s session, table string, cx, cy int64, form []byte, clause blockClause, z ...int64) (Reply, error) {
 	const command = "SET CHUNK"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -684,8 +693,8 @@ func setChunkRaw(ctx context.Context, s session, table string, cx, cy int64, for
 	})
 }
 
-func setChunkForm(ctx context.Context, s session, table string, cx, cy int64, form []byte, clause string, z ...int64) (Reply, error) {
-	return s.call(ctx, "SET CHUNK "+coordinatePoint(cx, cy, z...)+" IN "+table+" $1"+clause, [][]byte{form})
+func setChunkForm(ctx context.Context, s session, table string, cx, cy int64, form []byte, clause blockClause, z ...int64) (Reply, error) {
+	return callPublished(ctx, s, "SET CHUNK "+coordinatePoint(cx, cy, z...)+" IN "+table+" $1"+clause.text, [][]byte{form}, clause.publish)
 }
 
 // GetArea reads the chunks from (cx0, cy0) to (cx1, cy1) of table ("" is the

@@ -54,7 +54,13 @@ type Around struct{ CX, CY, Radius int64 }
 // Around3D is a three-dimensional ball of chunks.
 type Around3D struct{ CX, CY, CZ, Radius int64 }
 
-// ChunkSelector names the chunks of an AGGREGATE statement. Set exactly one field.
+// BlockRange is an inclusive rectangle in block coordinates.
+type BlockRange struct{ X0, Y0, X1, Y1 int64 }
+
+// BlockRange3D is an inclusive box in block coordinates.
+type BlockRange3D struct{ X0, Y0, Z0, X1, Y1, Z1 int64 }
+
+// ChunkSelector selects chunks or a clipped block range. Set exactly one field.
 type ChunkSelector struct {
 	Chunk    *ChunkCoord
 	Chunk3D  *ChunkCoord3D
@@ -62,6 +68,8 @@ type ChunkSelector struct {
 	Area3D   *Area3D
 	Around   *Around
 	Around3D *Around3D
+	Blocks   *BlockRange
+	Blocks3D *BlockRange3D
 }
 
 func (s ChunkSelector) clause(command string) (string, error) {
@@ -90,8 +98,20 @@ func (s ChunkSelector) clause(command string) (string, error) {
 		}
 		clauses = append(clauses, "AREA AROUND "+coord(a.CX)+" "+coord(a.CY)+" "+coord(a.CZ)+" RADIUS "+coord(a.Radius))
 	}
+	if b := s.Blocks; b != nil {
+		if b.X0 > b.X1 || b.Y0 > b.Y1 {
+			return "", requestErrorf(command, "inverted BLOCKS range")
+		}
+		clauses = append(clauses, "BLOCKS "+areaRange(b.X0, b.Y0, b.X1, b.Y1))
+	}
+	if b := s.Blocks3D; b != nil {
+		if b.X0 > b.X1 || b.Y0 > b.Y1 || b.Z0 > b.Z1 {
+			return "", requestErrorf(command, "inverted BLOCKS range")
+		}
+		clauses = append(clauses, "BLOCKS "+areaRange3D(b.X0, b.Y0, b.Z0, b.X1, b.Y1, b.Z1))
+	}
 	if len(clauses) != 1 {
-		return "", requestErrorf(command, "select exactly one chunk, area or ball")
+		return "", requestErrorf(command, "select exactly one chunk, area, ball or block range")
 	}
 	return clauses[0], nil
 }
@@ -231,7 +251,7 @@ func parseAggregateRows(reply Reply, dims, functions int) ([]AggregateRow, error
 }
 
 func (s ChunkSelector) dims() int {
-	if s.Chunk3D != nil || s.Area3D != nil || s.Around3D != nil {
+	if s.Chunk3D != nil || s.Area3D != nil || s.Around3D != nil || s.Blocks3D != nil {
 		return 3
 	}
 	return 2

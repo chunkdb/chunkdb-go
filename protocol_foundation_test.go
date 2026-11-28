@@ -150,7 +150,7 @@ func foundationHelloReply() string {
 		"connection_id", "(18446744073709551615\r\n", "features", respArray(respBulk("protocol_foundation"), respBulk("read_metadata")),
 		"options", respMap("client_name", respBulk("worker"), "future", respArray(respBulk("opaque"))),
 		"not_applied", respMap("statement_timeout_ms", respMap("reason", respBulk("implementation_pending"), "extra", respInt(1)), "default_tag", respMap("reason", respBulk("implementation_pending")), "future", respMap("reason", respBulk("unknown_option"))),
-		"idle_timeout_ms", respInt(60000), "limits", respMap("max_area_chunks", respInt(256), "max_area_response_bytes", respInt(67108864), "txn_max_written_chunks", respInt(64), "txn_max_read_chunks", respInt(1024), "max_watches", respInt(64), "max_returning_rows", respInt(65536), "max_expression_nodes", respInt(256), "future", respNull))
+		"idle_timeout_ms", respInt(60000), "limits", respMap("max_area_chunks", respInt(256), "max_area_response_bytes", respInt(67108864), "txn_max_written_chunks", respInt(64), "txn_max_read_chunks", respInt(1024), "max_watches", respInt(64), "max_returning_rows", respInt(65536), "max_expression_nodes", respInt(256), "max_message_bytes", respInt(16384), "future", respNull))
 }
 
 func TestFoundationHelloOptions(t *testing.T) {
@@ -178,7 +178,7 @@ func TestFoundationHelloOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	info := c.ServerInfo()
-	if info.ConnectionID != math.MaxUint64 || !info.Supports("read_metadata") || info.Supports("returning") || info.NotApplied["default_tag"] != "implementation_pending" || info.Limits.MaxExpressionNodes != 256 {
+	if info.ConnectionID != math.MaxUint64 || !info.Supports("read_metadata") || info.Supports("returning") || info.NotApplied["default_tag"] != "implementation_pending" || info.Limits.MaxExpressionNodes != 256 || info.Limits.MaxMessageBytes != 16384 {
 		t.Fatal(info)
 	}
 	info.Features[0] = "changed"

@@ -352,18 +352,36 @@ func (tx *Tx) GetChunkRaw(ctx context.Context, table string, cx, cy int64, colum
 // SetChunk replaces chunk (cx, cy) like [Client.SetChunk]; the write applies
 // at COMMIT.
 func (tx *Tx) SetChunk(ctx context.Context, table string, cx, cy int64, chunk *Chunk) error {
+	return tx.SetChunkWithOptions(ctx, table, cx, cy, chunk)
+}
+
+// SetChunkWithOptions stages the write with an optional [WithPublish] message.
+func (tx *Tx) SetChunkWithOptions(ctx context.Context, table string, cx, cy int64, chunk *Chunk, opts ...WriteOption) error {
+	clause, err := txChunkClause(opts)
+	if err != nil {
+		return err
+	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	reply, err := setChunk(ctx, tx, table, cx, cy, chunk, "")
+	reply, err := setChunk(ctx, tx, table, cx, cy, chunk, clause)
 	return expectNoVersion(reply, err, "SET CHUNK")
 }
 
 // SetChunkRaw replaces chunk (cx, cy) with a chunk form like
 // [Client.SetChunkRaw]; the write applies at COMMIT.
 func (tx *Tx) SetChunkRaw(ctx context.Context, table string, cx, cy int64, form []byte) error {
+	return tx.SetChunkRawWithOptions(ctx, table, cx, cy, form)
+}
+
+// SetChunkRawWithOptions stages the write with an optional [WithPublish] message.
+func (tx *Tx) SetChunkRawWithOptions(ctx context.Context, table string, cx, cy int64, form []byte, opts ...WriteOption) error {
+	clause, err := txChunkClause(opts)
+	if err != nil {
+		return err
+	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	reply, err := setChunkRaw(ctx, tx, table, cx, cy, form, "")
+	reply, err := setChunkRaw(ctx, tx, table, cx, cy, form, clause)
 	return expectNoVersion(reply, err, "SET CHUNK")
 }
 

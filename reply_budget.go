@@ -8,7 +8,7 @@ import (
 	"unsafe"
 )
 
-var areaReadPrefix = regexp.MustCompile(`(?i)^[ \t]*GET[ \t]+AREA\b`)
+var areaReadPrefix = regexp.MustCompile(`(?i)^[ \t]*GET[ \t]+(?:AREA|BLOCKS)\b`)
 
 func isAreaReadStatement(statement string) bool { return areaReadPrefix.MatchString(statement) }
 

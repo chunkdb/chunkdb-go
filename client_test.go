@@ -1528,9 +1528,17 @@ func TestFoundationClosingReplies(t *testing.T) {
 		{reply(CodeSyntax, "syntax"), "SET BLOCK", 1, false},
 	}
 	for _, tc := range cases {
-		if got := foundationCloses(tc.reply, tc.command, tc.bytes); got != tc.closes {
+		if got := foundationCloses(tc.reply, tc.command, tc.bytes, ""); got != tc.closes {
 			t.Errorf("%s %s to %s: got %v, want %v", tc.reply.Code, tc.reply.Keys["reason"], tc.command, got, tc.closes)
 		}
+	}
+	statement := "SET BLOCK 0 0 IN world data = $1 PUBLISH 'world.updated' $2"
+	limit := maxBlockParameterBytes + maxFeedMessageBytes
+	if foundationCloses(reply(CodeInvalidArgument, "invalid_argument"), "SET BLOCK", limit, statement) {
+		t.Fatal("closed on an application error within the publish parameter budget")
+	}
+	if !foundationCloses(reply(CodeInvalidArgument, "invalid_argument"), "SET BLOCK", limit+1, statement) {
+		t.Fatal("kept the connection after the server refused the aggregate input size")
 	}
 }
 

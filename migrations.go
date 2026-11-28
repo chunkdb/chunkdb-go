@@ -6,9 +6,9 @@ import (
 	"strings"
 )
 
-// Migration is one named schema statement. Name is [a-z_][a-z0-9_]*, at most
-// 63 bytes. Statement is a single CQL CREATE/ALTER/DROP TABLE, GRANT/REVOKE,
-// or CREATE/DROP SLOT statement without parameters.
+// Migration is one named schema or rights change. Name is [a-z_][a-z0-9_]*, at most
+// 63 bytes. Statement is CQL without parameters. Use [Client.MigrateUnit]
+// to assemble multiple steps under one name.
 type Migration struct {
 	Name, Statement string
 }
@@ -54,6 +54,37 @@ func (c *Client) Migrate(ctx context.Context, steps []Migration) ([]MigrationRes
 		results = append(results, MigrationResult{Name: step.Name, Status: status})
 	}
 	return results, nil
+}
+
+// MigrateUnit applies up to 64 CQL statements as one named and durable
+// migration. Each step must target the same table or grant target and follow
+// the server's migration rules. Retry with the same steps in the same order.
+func (c *Client) MigrateUnit(ctx context.Context, name string, statements ...string) (MigrationResult, error) {
+	if len(statements) == 0 || len(statements) > 64 {
+		return MigrationResult{}, requestErrorf("MIGRATE", "a unit needs 1 to 64 statements")
+	}
+	steps := make([]string, len(statements))
+	for i, statement := range statements {
+		steps[i] = strings.Trim(statement, " 	")
+		if steps[i] == "" || strings.ContainsAny(steps[i], "\r\n\x00") {
+			return MigrationResult{}, requestErrorf("MIGRATE", "statement %d must be a nonempty single line without NUL", i+1)
+		}
+		if table, ok := tableStatementTarget(steps[i]); ok {
+			defer c.forgetSchema(table)
+		}
+	}
+	status, err := c.migrateStep(ctx, Migration{Name: name, Statement: strings.Join(steps, "; ")})
+	if err != nil {
+		return MigrationResult{}, err
+	}
+	return MigrationResult{Name: name, Status: status}, nil
+}
+
+// MigrateUnit runs [Client.MigrateUnit] on a leased client.
+func (p *Pool) MigrateUnit(ctx context.Context, name string, statements ...string) (MigrationResult, error) {
+	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (MigrationResult, error) {
+		return c.MigrateUnit(ctx, name, statements...)
+	})
 }
 
 func (c *Client) migrateStep(ctx context.Context, step Migration) (string, error) {

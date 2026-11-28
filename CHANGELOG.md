@@ -9,6 +9,9 @@ uses protocol 3 (CQL); see the engine's
 ## Unreleased
 
 ### Added
+- Decode frozen table status, extended table stats, multi-area slot filters, commit-time defaults, follower and expiry options, and structured disk-budget errors (chunkdb/chunkdb#151).
+- Add multi-area slot creation, watch area replacement, catalog resume, spatial scan and aggregate selectors, and filtered area and block pages (chunkdb/chunkdb#151).
+- Add atomic migration units, write publication and message events, follower APPLY helpers, and validated streaming backups (chunkdb/chunkdb#151).
 - `Slot.Peer` and `Slot.LastAckMS` decode the nullable watch endpoint and time since its last accepted ACK in SHOW SLOTS (chunkdb/chunkdb#151).
 - `CreateUserWithVerifier` and `SetVerifier` send an existing SCRAM verifier, and `GrantRights` and `RevokeRights` apply several rights in one statement (chunkdb/chunkdb#151).
 - Transactions expose `Aggregate` and `AggregateByChunk` with their WHERE variants, read-only scans, and 2D and 3D RETURNING writes. `Pool` also exposes the 3D RETURNING helpers (chunkdb/chunkdb#151).

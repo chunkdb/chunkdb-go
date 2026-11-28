@@ -56,6 +56,24 @@ Use `TxReadOnly()` with `Tx.ScanChunksWithOptions` or `Tx.ScanChunks3DWithOption
 
 `GetAreaPage` and `GetAreaPage3D` decode downsampled chunks when you set `Scale` and `Reduction`. If you read a `GET AREA ... SCALE` response through `Do`, pass each form's bytes, the source schema and any projected column names to `DecodeScaledChunk`.
 
+## Spatial selection
+
+Use `ScanOptions.Selector` with `ChunkSelector.Area`, `Around` or `Blocks` to restrict a scan. `GetBlocksPage` clips returned forms to an inclusive range of block coordinates. Its continuation cursor uses chunk coordinates. Set `AreaPageOptions.Where` to filter blocks in a GET AREA or GET BLOCKS page. Aggregate helpers accept the same block range through `ChunkSelector.Blocks`. Each API has a three-dimensional form.
+
+## Live feeds and messages
+
+Use `SlotOptions.Areas` or `Areas3D` to persist several areas and inspect them in `Slot.Filters.Areas`. Pass the same areas on a slot watch or let it inherit them. On a table watch without a slot, `ReplaceAreas` and `ReplaceAreas3D` switch the subscription at a returned position. Keep calling `Next` concurrently so the old-area pushes can drain.
+
+Add `WithPublish("world.updated", payload)` to a write to publish bytes in its commit. Both `ChangeEvent` and `ChunksEvent` expose `Messages`. Resume catalog watches with `WatchCatalogAfter` and the position of your last processed event.
+
+## Migrations, followers and backups
+
+Use `MigrateUnit` to apply several schema or rights changes atomically under one name. Use `TableSpec.FollowerEpoch` when creating a follower and `Apply` to send a replication push to it. `ApplyProgress` advances an in-memory follower position.
+
+Use `ColumnDef.DefaultCommitTime` for a server-stamped `u64` block column. `SetExpiryColumn` configures automatic expiry and `SetMaxDiskBytes` caps a table's disk usage. `Status` reports frozen slot frontiers and `TableStats` exposes cache, transaction, file and feed counters. For `CodeDiskFull`, see the byte counts in `Error.Metadata`.
+
+`BackupStream(ctx, dst)` downloads a full backup through a dedicated connection. It writes to `dst` only after the file checksums, inventory trailer and stream terminator validate. See [Operations](docs/OPERATIONS.md#online-backup) for staging and publication details.
+
 ## User and slot administration
 
 `CreateUserWithVerifier` and `SetVerifier` accept an existing SCRAM verifier. `GrantRights` and `RevokeRights` apply several `Right` values in one statement. `Users` lists each user's table and prefix grants in `Grants` and server-wide rights in `ServerRights`.

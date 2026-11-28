@@ -20,6 +20,8 @@ type Column struct {
 	// Default is the value a new block takes when it gives none, in the Go
 	// type of the column's values, or nil for none.
 	Default any
+	// DefaultCommitTime reports a server-stamped default.
+	DefaultCommitTime bool
 }
 
 // Schema is a table as DESCRIBE reports it.
@@ -47,6 +49,8 @@ type Schema struct {
 	LargeHeight int
 	LargeDepth  int
 	Options     TableOptions
+	// Follower reports whether the table receives writes through APPLY.
+	Follower bool
 	// Checks are the table's CHECK constraints; nil without any.
 	Checks []Check
 	// Fenced is the reason a fenced table is out of service until RECOVER
@@ -223,6 +227,9 @@ func parseSchema(reply Reply) (*Schema, error) {
 				if err != nil {
 					return nil, err
 				}
+				if column.DefaultCommitTime {
+					return bad("chunk-column default")
+				}
 				schema.ChunkColumns = append(schema.ChunkColumns, column)
 			}
 		}
@@ -288,7 +295,7 @@ func parseSchema(reply Reply) (*Schema, error) {
 			if value.Kind != ReplyBulk {
 				return bad("option value")
 			}
-		case "checkpoint_updates", "checkpoint_wal_bytes", "wal_group_commit_updates", "var_max_chunk_bytes", "feed_buffer_bytes", "slot_max_bytes":
+		case "checkpoint_updates", "checkpoint_wal_bytes", "wal_group_commit_updates", "var_max_chunk_bytes", "feed_buffer_bytes", "slot_max_bytes", "max_disk_bytes":
 			if !validNumber {
 				return bad("option value")
 			}
@@ -310,6 +317,18 @@ func parseSchema(reply Reply) (*Schema, error) {
 			schema.Options.FeedBufferBytes = number
 		case "slot_max_bytes":
 			schema.Options.SlotMaxBytes = number
+		case "max_disk_bytes":
+			schema.Options.MaxDiskBytes = number
+		case "expire_column":
+			if value.Kind != ReplyBulk || !isName(text) {
+				return bad("expiry column")
+			}
+			schema.Options.ExpireColumn = text
+		case "follower":
+			if value.Kind != ReplyBoolean || !value.Bool {
+				return bad("follower")
+			}
+			schema.Follower = true
 		}
 	}
 	return schema, nil
@@ -357,7 +376,12 @@ func parseColumn(item Reply) (Column, error) {
 	if !ok {
 		return bad("default")
 	}
-	if column.Default, err = decodeValue(t, def); err != nil {
+	if t.Kind == ColumnUnsigned && def.Kind == ReplyBulk && string(def.Bulk) == "COMMIT_TIME" {
+		if t.Size != 64 || column.Null {
+			return bad("commit-time default")
+		}
+		column.DefaultCommitTime = true
+	} else if column.Default, err = decodeValue(t, def); err != nil {
 		return bad("default of " + column.Name)
 	}
 	return column, nil

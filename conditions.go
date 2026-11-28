@@ -47,15 +47,18 @@ func WithArgs(args ...Arg) WriteOption {
 	return func(o *writeOptions) { o.args = append(o.args, args...) }
 }
 
-// blockClause is the text after the assignments of a block write and the
-// parameters it numbers first.
+// blockClause holds the suffix and parameters of a block or chunk write.
 type blockClause struct {
-	text string
-	args []Arg
+	text    string
+	args    []Arg
+	publish *Message
 }
 
 func blockWriteClause(command string, opts []WriteOption) (blockClause, error) {
 	options := resolveWriteOptions(opts)
+	if err := validatePublish(command, options.publish); err != nil {
+		return blockClause{}, err
+	}
 	if options.ifAbsent {
 		return blockClause{}, requestErrorf(command, "IF ABSENT needs a chunk write without IF VERSION")
 	}
@@ -66,10 +69,10 @@ func blockWriteClause(command string, opts []WriteOption) (blockClause, error) {
 		if strings.TrimSpace(*options.condition) == "" {
 			return blockClause{}, requestErrorf(command, "the IF condition is empty")
 		}
-		return blockClause{text: " IF " + *options.condition, args: options.args}, nil
+		return blockClause{text: " IF " + *options.condition, args: options.args, publish: options.publish}, nil
 	}
-	clause, err := writeClause(command, opts, false)
-	return blockClause{text: clause, args: options.args}, err
+	clause, err := writeConditionClause(command, options, false)
+	return blockClause{text: clause, args: options.args, publish: options.publish}, err
 }
 
 // encodeArgs encodes parameters with the types of the columns they meet.

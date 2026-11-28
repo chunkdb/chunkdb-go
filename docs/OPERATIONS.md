@@ -31,7 +31,7 @@ notes_label skipped
 - Repeating a recorded name with identical text skips that step.
 - Different text returns `CodeMigrationMismatch`, a fatal error; case and interior spacing matter.
 - The client trims leading and trailing spaces and tabs.
-- Each step is independently durable; earlier successes remain after a later failure.
+- Each named entry of `Migrate` is independently durable. Earlier successes remain after a later failure.
 - `MigrationError` identifies the failed Name and zero-based Index, and wraps its cause.
 - Completed results accompany the error; retry the same names and text after an uncertain connection failure.
 - A recovery-required error needs a server restart before retrying.
@@ -45,9 +45,11 @@ notes_label skipped
 | Server | One process, read-write mode; no enclosing transaction. |
 | `SHOW MIGRATIONS` | Lists the records within your rights; the applying user shows only with MANAGES USERS. |
 
+`MigrateUnit(ctx, name, statements...)` groups up to 64 statements into one migration record and one durable decision. Each step sees the changes of earlier steps in the unit. A refusal before the decision discards the whole unit. Retry with the same name and statements in the same order. See [MIGRATE](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/MIGRATIONS.md#steps) for allowed steps and targets.
+
 ## Online backup
 
-Backup is disabled unless you start the server with `--backup-dir <path>`.
+BACKUP TO requires the server to start with `--backup-dir <path>`.
 Use a client with BACKUP or MANAGES USERS, or a server with authentication disabled.
 
 <!-- go-example: ExampleClient_Do_backup -->
@@ -72,16 +74,26 @@ After connection failure, inspect the server-side result before assuming complet
 See [Backup](https://github.com/chunkdb/chunkdb/blob/main/docs/BACKUP.md) for verification and restore.
 
 `Backup(ctx, destination)` runs BACKUP TO and returns `BackupResult` with counts and one `BackupCut` per table.
+
+`BackupStream(ctx, dst)` downloads all tables to an `io.Writer` and returns the same counts and cuts. It stages the stream in a private file in the system temporary directory, which needs space for the backup. The destination receives bytes only after the client validates the container checksums and trailer and reads the RESP terminator. The caller closes the writer and handles publication if it needs an atomic rename. CommandTimeout covers the transfer from the server. If the final local copy fails, the destination can contain a partial copy.
+
 `RestoreTable(ctx, backup, table, RestoreOptions{As: name})` restores a table under a new name and returns its epoch and parent position.
 Restore never replaces a table; `SwapTables(ctx, a, b)` then exchanges the two names atomically.
 
 ## Table maintenance
 
 - `Migrations` lists applied migrations within your rights; `User` is empty without MANAGES USERS.
-- `TableStats` returns the epoch, completed revision (nil on a read-only server), dimensions, retained tombstones and retained-deletion floor, and the counts `Chunks`, `LoadedChunks`, `Files`, `DiskBytes`, `Slots` and `Watches`; `Files` and `DiskBytes` list the table's directory, so their cost grows with its file count.
+- `Status` reports `frozen` when a fenced table’s surviving slots cannot advance their durable frontier until recovery. The table’s `Reason` describes the fence.
+- `TableStats` returns the table’s position, geometry, retained tombstones and counters. `CacheBytes` estimates loaded chunk memory. `HistoryBytes` counts retained transaction state, `OpenTransactions` counts transactions using the table, and `FeedBytes` counts buffered feed changes. The file counters include `ImageBytes`, `WALBytes`, `ArchiveBytes` and `IndexBytes`. The cost grows with the number of files and loaded chunks.
 - `CompactTombstones(ctx, table, before)` forgets retained tombstones below revision `before` and returns the new floor; a scan whose `Since` lies below it receives `RESYNC_REQUIRED`.
 - `RecoverTable` returns a fenced table to service.
 - `ReloadTLS` makes new connections use the certificate and key files read again; open connections keep theirs.
+
+## Followers
+
+Create an empty follower with the primary’s schema and `TableSpec.FollowerEpoch` set to the primary’s epoch. `Schema.Follower` reports this state. The primary and its follower live on different servers. The follower rejects local data writes.
+
+`Apply(ctx, push)` sends the RESP3 bytes of one replication or progress push and returns `ApplyApplied` or `ApplySkipped`. An applied replication commit preserves the primary’s revision, versions and commit time and is durable when APPLY replies. Use `ApplyProgress` with a `Position` to advance the in-memory frontier. After restart, it resumes at the last durable commit. See [APPLY](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#apply) for the wire payload and required rights.
 
 ## Durability and metrics
 

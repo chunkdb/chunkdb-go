@@ -1,6 +1,9 @@
 package chunkdb
 
-import "context"
+import (
+	"context"
+	"strconv"
+)
 
 // WatchCatalog opens a stream of catalog changes (WATCH CATALOG): tables,
 // columns, CHECK constraints, users, grants and slots. It needs MONITOR or
@@ -13,9 +16,23 @@ import "context"
 // table, user and slot. A [*ResyncEvent] means the watch fell behind: discard
 // the catalog you built and rebuild it from the next event, which holds the
 // whole catalog again. A [*ProgressEvent] moves the position without a change.
-// The catalog epoch changes when the server restarts; watch again and rebuild.
+// Use [Client.WatchCatalogAfter] to resume from a saved event or progress.
 // A catalog watch has no slot, so [Watch.Ack] is refused.
 func (c *Client) WatchCatalog(ctx context.Context) (*Watch, error) {
+	return c.watchCatalog(ctx, "WATCH CATALOG")
+}
+
+// WatchCatalogAfter resumes a catalog view from a saved position. An epoch
+// mismatch or unavailable history produces a resync and a fresh catalog.
+// With the catalog_revision storage feature, the current position survives a restart.
+func (c *Client) WatchCatalogAfter(ctx context.Context, after Position) (*Watch, error) {
+	if !validEpoch(after.Epoch) {
+		return nil, requestErrorf("WATCH CATALOG", "epoch must be 32 hex digits")
+	}
+	return c.watchCatalog(ctx, "WATCH CATALOG AFTER "+after.Epoch+" "+strconv.FormatUint(after.Revision, 10))
+}
+
+func (c *Client) watchCatalog(ctx context.Context, statement string) (*Watch, error) {
 	const command = "WATCH"
 	c.mu.Lock()
 	closed := c.closed
@@ -45,7 +62,6 @@ func (c *Client) WatchCatalog(ctx context.Context) (*Watch, error) {
 	}
 	cn.mu.Unlock()
 	if err == nil {
-		const statement = "WATCH CATALOG"
 		if err = checkLimits(cn.info, command, statement, nil); err == nil {
 			var reply Reply
 			reply, err = dedicated.execOn(ctx, cn, command, statement, nil)
@@ -65,6 +81,17 @@ func (c *Client) WatchCatalog(ctx context.Context) (*Watch, error) {
 // WatchCatalog opens a catalog watch on a dedicated connection without
 // consuming a pool lease; see [Client.WatchCatalog].
 func (p *Pool) WatchCatalog(ctx context.Context) (*Watch, error) {
+	return p.watchCatalog(ctx, (*Client).WatchCatalog)
+}
+
+// WatchCatalogAfter opens a dedicated connection as in [Client.WatchCatalogAfter].
+func (p *Pool) WatchCatalogAfter(ctx context.Context, after Position) (*Watch, error) {
+	return p.watchCatalog(ctx, func(c *Client, ctx context.Context) (*Watch, error) {
+		return c.WatchCatalogAfter(ctx, after)
+	})
+}
+
+func (p *Pool) watchCatalog(ctx context.Context, open func(*Client, context.Context) (*Watch, error)) (*Watch, error) {
 	p.mu.Lock()
 	closed := p.closed
 	p.mu.Unlock()
@@ -76,7 +103,7 @@ func (p *Pool) WatchCatalog(ctx context.Context) (*Watch, error) {
 		return nil, err
 	}
 	defer c.Close()
-	return c.WatchCatalog(ctx)
+	return open(c, ctx)
 }
 
 // TableSchema decodes the data of a table entry: its DESCRIBE map without

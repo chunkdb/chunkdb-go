@@ -19,6 +19,11 @@ type TableStats struct {
 	// Slots counts durable slots and Watches open watches. They are zero for
 	// servers that do not report them.
 	Chunks, LoadedChunks, Files, DiskBytes, Slots, Watches uint64
+	// CacheBytes estimates loaded chunk memory. HistoryBytes measures chunk
+	// states retained for OpenTransactions. FeedBytes measures buffered changes.
+	CacheBytes, HistoryBytes, OpenTransactions, FeedBytes uint64
+	// DiskBytes includes these file categories and other table files.
+	ImageBytes, WALBytes, ArchiveBytes, IndexBytes uint64
 	// Fields retains the raw map, including unknown fields.
 	Fields map[string]Reply
 }
@@ -81,7 +86,11 @@ func parseTableStats(reply Reply) (TableStats, error) {
 	if stats.RetainedDeletionFloor, err = fieldUint64(command, fields, "retained_deletion_floor"); err != nil {
 		return TableStats{}, err
 	}
-	for key, target := range map[string]*uint64{"chunks": &stats.Chunks, "loaded_chunks": &stats.LoadedChunks, "files": &stats.Files, "disk_bytes": &stats.DiskBytes, "slots": &stats.Slots, "watches": &stats.Watches} {
+	for key, target := range map[string]*uint64{"chunks": &stats.Chunks, "loaded_chunks": &stats.LoadedChunks, "files": &stats.Files, "disk_bytes": &stats.DiskBytes, "slots": &stats.Slots, "watches": &stats.Watches,
+		"cache_bytes": &stats.CacheBytes, "history_bytes": &stats.HistoryBytes, "open_transactions": &stats.OpenTransactions,
+		"feed_bytes": &stats.FeedBytes, "image_bytes": &stats.ImageBytes, "wal_bytes": &stats.WALBytes,
+		"archive_bytes": &stats.ArchiveBytes, "index_bytes": &stats.IndexBytes,
+	} {
 		if _, exists := fields[key]; !exists {
 			continue
 		}
@@ -92,8 +101,8 @@ func parseTableStats(reply Reply) (TableStats, error) {
 	return stats, nil
 }
 
-// TableStats returns SHOW TABLE STATS: the epoch, completed revision,
-// dimensions, retained tombstones and retained-deletion floor of table.
+// TableStats returns the table's commit position and its storage, transaction
+// and feed counters.
 func (c *Client) TableStats(ctx context.Context, table string) (TableStats, error) {
 	name, err := c.tableName("SHOW TABLE STATS", table)
 	if err != nil {
@@ -203,7 +212,7 @@ type BackupCut struct {
 	Position Position
 }
 
-// BackupResult is the reply of BACKUP TO.
+// BackupResult reports the table cuts and file counts of a backup.
 type BackupResult struct {
 	Tables, Files, Bytes uint64
 	Cuts                 []BackupCut
@@ -253,7 +262,7 @@ func quoteName(command, what, value string) (string, error) {
 }
 
 // Backup writes a backup of every table to destination under the server's
-// --backup-dir (BACKUP TO). It requires MANAGES USERS.
+// --backup-dir (BACKUP TO). It requires BACKUP or MANAGES USERS.
 func (c *Client) Backup(ctx context.Context, destination string) (BackupResult, error) {
 	quoted, err := quoteName("BACKUP", "destination", destination)
 	if err != nil {

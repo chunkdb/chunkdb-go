@@ -50,6 +50,35 @@ func (c *Client) SetColumnDefault(ctx context.Context, table, column string, val
 	return c.alterColumn(ctx, name, column, "SET DEFAULT "+literal(normalized))
 }
 
+// SetColumnDefaultCommitTime stamps a non-null u64 block column when a
+// commit creates a block or changes another value in it.
+func (c *Client) SetColumnDefaultCommitTime(ctx context.Context, table, column string) error {
+	return c.alterColumn(ctx, table, column, "SET DEFAULT COMMIT_TIME")
+}
+
+// SetExpiryColumn sets the u64 block column used for expiry in Unix milliseconds.
+// An empty column disables expiry.
+func (c *Client) SetExpiryColumn(ctx context.Context, table, column string) error {
+	const command = "ALTER TABLE"
+	name, err := c.tableName(command, table)
+	if err != nil {
+		return err
+	}
+	value := "NULL"
+	if column != "" {
+		if err := checkNames(command, "expiry column", column); err != nil {
+			return err
+		}
+		value = literal(column)
+	}
+	return c.tableStatement(ctx, name, command+" "+name+" SET expire_column = "+value)
+}
+
+// SetMaxDiskBytes caps the space used by the table's files. Zero removes the cap.
+func (c *Client) SetMaxDiskBytes(ctx context.Context, table string, limit uint64) error {
+	return c.SetTableOption(ctx, table, "max_disk_bytes", limit)
+}
+
 // DropColumnDefault removes the default of a column.
 func (c *Client) DropColumnDefault(ctx context.Context, table, column string) error {
 	return c.alterColumn(ctx, table, column, "DROP DEFAULT")
@@ -170,4 +199,25 @@ func (p *Pool) DropCheck(ctx context.Context, table, name string, ifExists bool)
 // RenameTable runs [Client.RenameTable] on a leased client.
 func (p *Pool) RenameTable(ctx context.Context, table, newName string) error {
 	return p.poolTable(ctx, table, func(ctx context.Context, c *Client) error { return c.RenameTable(ctx, table, newName) })
+}
+
+// SetColumnDefaultCommitTime runs [Client.SetColumnDefaultCommitTime] on a leased client.
+func (p *Pool) SetColumnDefaultCommitTime(ctx context.Context, table, column string) error {
+	return p.poolTable(ctx, table, func(ctx context.Context, c *Client) error {
+		return c.SetColumnDefaultCommitTime(ctx, table, column)
+	})
+}
+
+// SetExpiryColumn runs [Client.SetExpiryColumn] on a leased client.
+func (p *Pool) SetExpiryColumn(ctx context.Context, table, column string) error {
+	return p.poolTable(ctx, table, func(ctx context.Context, c *Client) error {
+		return c.SetExpiryColumn(ctx, table, column)
+	})
+}
+
+// SetMaxDiskBytes runs [Client.SetMaxDiskBytes] on a leased client.
+func (p *Pool) SetMaxDiskBytes(ctx context.Context, table string, limit uint64) error {
+	return p.poolTable(ctx, table, func(ctx context.Context, c *Client) error {
+		return c.SetMaxDiskBytes(ctx, table, limit)
+	})
 }
