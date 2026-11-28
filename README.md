@@ -48,6 +48,20 @@ A chunk groups a fixed rectangle or box of blocks; an area selects chunk coordin
 A version identifies chunk state for conditional writes; compare it for equality.
 A revision orders committed changes within a table's change feed.
 
+## Transactions and scaled reads
+
+Inside `Client.Transaction`, use the `Tx.Aggregate` and `Tx.AggregateByChunk` families to summarize the snapshot and staged writes. `Tx` also supports 2D and 3D block writes with `RETURNING`. A staged chunk's `WriteResult.Version` is nil until commit. The 3D `RETURNING` helpers are also available on `Pool`.
+
+Use `TxReadOnly()` with `Tx.ScanChunksWithOptions` or `Tx.ScanChunks3DWithOptions` to page through a single snapshot. For a filtered scan, pass the page's `After` to the next request while `More` is true, even if the page contains zero rows.
+
+`GetAreaPage` and `GetAreaPage3D` decode downsampled chunks when you set `Scale` and `Reduction`. If you read a `GET AREA ... SCALE` response through `Do`, pass each form's bytes, the source schema and any projected column names to `DecodeScaledChunk`.
+
+## User and slot administration
+
+`CreateUserWithVerifier` and `SetVerifier` accept an existing SCRAM verifier. `GrantRights` and `RevokeRights` apply several `Right` values in one statement. `Users` lists each user's table and prefix grants in `Grants` and server-wide rights in `ServerRights`.
+
+`Slots` and `SlotsWithPrefix` expose the attached watch's visible endpoint in `Slot.Peer` and the elapsed milliseconds since its last accepted ACK in `Slot.LastAckMS`. These fields are nil when the server reports null or omits them.
+
 ## Guides
 
 - [Data](docs/DATA.md): blocks, chunks, areas, aggregates, scans, and schemas.

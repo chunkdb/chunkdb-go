@@ -35,10 +35,39 @@ func TestIntegrationReturningReadOnlyChecksAndAlter(t *testing.T) {
 		t.Fatalf("DELETE without OLD: %v", err)
 	}
 
+	rollback := errors.New("discard the staged block")
+	if _, err := c.Transaction(ctx, func(tx *Tx) error {
+		result, err := tx.SetBlockReturning(ctx, "wallet", 0, 0, Record{"coins": 8}, Returning{Columns: []string{"coins"}})
+		if err != nil {
+			return err
+		}
+		if !result.Applied || result.Version != nil || len(result.Rows) != 1 || result.Rows[0].Values["coins"] != uint64(8) {
+			t.Error(result)
+		}
+		summary, err := tx.Aggregate(ctx, "wallet", ChunkSelector{Chunk: &ChunkCoord{}}, SumOf("coins"))
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(summary.Values, []any{int64(8)}) {
+			t.Error(summary)
+		}
+		return rollback
+	}); !errors.Is(err, rollback) {
+		t.Fatal(err)
+	}
+
 	if _, err := c.Transaction(ctx, func(tx *Tx) error {
 		block, err := tx.GetBlock(ctx, "wallet", 0, 0)
 		if err != nil || block["coins"] != uint64(7) {
 			t.Fatalf("%v %v", block, err)
+		}
+		page, err := tx.ScanChunksWithOptions(ctx, "wallet", ScanOptions{Where: Where("coins > $1", Arg{"coins", 3}), WithData: true, Columns: []string{"coins"}})
+		if err != nil {
+			return err
+		}
+		if page.More || page.After != nil || page.Position == nil || len(page.Chunks) != 1 || page.Chunks[0].Chunk == nil ||
+			page.Chunks[0].Chunk.Block(0, 0)["coins"] != uint64(7) {
+			t.Error(page)
 		}
 		return nil
 	}, TxReadOnly()); err != nil {

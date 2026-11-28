@@ -176,7 +176,7 @@ func parseStatus(r Reply) (ServerStatus, error) {
 }
 
 // Status asks SHOW STATUS for enabled directory and table storage features.
-// It requires ADMIN on *; limits and HELLO capabilities are separate metadata.
+// It requires MONITOR or ADMIN on *; see [ServerInfo] for HELLO capabilities.
 func (c *Client) Status(ctx context.Context) (ServerStatus, error) {
 	reply, err := c.call(ctx, "SHOW STATUS", nil)
 	if err != nil {

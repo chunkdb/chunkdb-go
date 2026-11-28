@@ -97,6 +97,7 @@ Takeover resumes from the persisted ACK, so unacknowledged events remain replaya
 
 Slots reports typed Filters, LostReason and Owner metadata.
 Owner is shown to that user, to users who manage users and to everyone on a server started with `--auth none`; it is nil otherwise and for unowned slots.
+Peer is the attached watch's client endpoint when visible to the caller. LastAckMS is the time since that watch's last accepted ACK, or nil before its first ACK. Both are nil when the slot is unattached or the server omits these fields.
 Filters.Columns aligns current display names with stable ColumnIDs; a dropped column keeps its ID and has a nil name.
 A rename changes the display name without changing that persisted identity.
 Area stores lower coordinates followed by upper coordinates, with its length determined by dimensions.

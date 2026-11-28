@@ -113,3 +113,29 @@ func TestChunkModelScanRejectsBrokenPageProgressAndIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestFilteredScanAfterValidation(t *testing.T) {
+	schema, err := parseSchema(readOne(t, modelDescription(2, false)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := respArray(respArray(respInt(2), respInt(0), respInt(4)))
+	for _, tc := range []struct {
+		more  bool
+		after string
+	}{
+		{true, ""},
+		{true, respNull},
+		{true, respArray(respInt(2), respInt(0), respInt(0))},
+		{true, respArray(respInt(1), respInt(0))},
+		{false, respArray(respInt(3), respInt(0))},
+	} {
+		frame := scanReply(rows, tc.more, respInt(5), 0)
+		if tc.after != "" {
+			frame = withMapEntry(t, frame, "after", tc.after)
+		}
+		if _, err := decodeScanPage(schema, readOne(t, frame), 2, []int64{1, 0}, 2, nil, false, nil, "", true); !errors.Is(err, ErrProtocol) {
+			t.Errorf("more=%v after=%q: %v", tc.more, tc.after, err)
+		}
+	}
+}

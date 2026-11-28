@@ -22,6 +22,13 @@ const (
 
 const sectionScale uint16 = 7
 
+// DecodeScaledChunk decodes a GET AREA SCALE form using the source schema and
+// the requested block-column projection. The returned chunk contains samples
+// and carries the form's scale and reduction along with its chunk metadata.
+func DecodeScaledChunk(schema *Schema, form []byte, columns ...string) (*Chunk, error) {
+	return decodeChunkForm(schema, form, true, columns)
+}
+
 var reductionCodes = map[uint16]Reduction{1: ReduceMax, 2: ReduceMin, 3: ReduceMode, 4: ReduceFirst, 5: ReduceAny}
 
 func (r Reduction) valid() bool {

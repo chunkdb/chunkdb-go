@@ -9,6 +9,10 @@ uses protocol 3 (CQL); see the engine's
 ## Unreleased
 
 ### Added
+- `Slot.Peer` and `Slot.LastAckMS` decode the nullable watch endpoint and time since its last accepted ACK in SHOW SLOTS (chunkdb/chunkdb#151).
+- `CreateUserWithVerifier` and `SetVerifier` send an existing SCRAM verifier, and `GrantRights` and `RevokeRights` apply several rights in one statement (chunkdb/chunkdb#151).
+- Transactions expose `Aggregate` and `AggregateByChunk` with their WHERE variants, read-only scans, and 2D and 3D RETURNING writes. `Pool` also exposes the 3D RETURNING helpers (chunkdb/chunkdb#151).
+- `DecodeScaledChunk` decodes a downsampled form returned by a raw GET AREA SCALE request (chunkdb/chunkdb#151).
 - `IfNotExists` and `IfExists` guards: `CreateTable`, `AddColumn`, `AddChunkColumn` and `CreateUser` take `IfNotExists`, and `DropTable`, `DropColumn`, `DropChunkColumn`, `DropUser` and `DropSlot` take `IfExists`, as an optional last argument; the pool forms pass them on (chunkdb/chunkdb#151).
 - `Schema.Fenced` reports the reason DESCRIBE gives for a fenced table, and `ConnectionInfo.Progress` the files and bytes a running RESTORE TABLE copied; a downsampled chunk no longer lists its scale section in `UnknownSections` (chunkdb/chunkdb#151).
 - `WatchCatalog` on the client and the pool runs WATCH CATALOG when the server reports `watch_catalog`; `CatalogEvent` entries decode their data with `TableSchema`, `UserData` and `SlotData`, and a `ResyncEvent` on that stream means rebuilding the catalog from the next event; `RotatePassword` adds a second password for the logged-in user with the salt and iterations its login received; `SetUserLimits` runs ALTER USER ... LIMIT; the `AddCheck` documentation notes that its condition is CQL text that must not be built from untrusted input (chunkdb/chunkdb#151).
@@ -26,6 +30,7 @@ uses protocol 3 (CQL); see the engine's
 - `SlotOptions.Owner` creates a slot for a named user with `CREATE SLOT ... OWNER`, and `Slot.Owner` reports the owner from SHOW SLOTS when the server shows it.
 
 ### Changed
+- A SET BLOCK RETURNING projection starting with a column named `old` or `new` sends the explicit `NEW` selector (chunkdb/chunkdb#151).
 - A request whose connection is lost, or whose deadline or context ends, after it was sent fails with `RetryClass` `unknown_outcome`, since it may have applied; inside a transaction only COMMIT does. (#40)
 - Under protocol_foundation `AUTH_REQUIRED reason=user_dropped`, `BUSY reason=input_budget` and INVALID_ARGUMENT to SET BLOCK or DELETE BLOCK parameters over their bound close the connection as PROTOCOL, BAD_REQUEST and KILLED do; requests pipelined behind such a reply fail with `ErrConnection` as not executed. (#40)
 - Errors are classified by code and `reason` only: a PROTOCOL reply without a `reason` key names an older server, an INVALID_ARGUMENT no longer counts as closing the connection of a server without protocol_foundation, and a typed call refetches the schema after INVALID_ARGUMENT and runs again only when the schema changed. (#40)

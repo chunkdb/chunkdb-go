@@ -99,6 +99,67 @@ func TestClientUserStatements(t *testing.T) {
 	}
 }
 
+func TestUserVerifierAndRightsWire(t *testing.T) {
+	grantMap := respMap("*", respBulk("READ"), "tenant_*", respBulk("WRITE"), "world", respBulk("ADMIN"))
+	user := respMap("name", respBulk("bot"), "manages_users", respBool(false), "requires_channel_binding", respBool(true),
+		"verifiers", respInt(2), "grants", grantMap, "server_rights", respArray(respBulk("MONITOR"), respBulk("BACKUP"), respBulk("REPLICATION")))
+	server := newFakeServer(t, withHello(func(s *fakeServer, conn net.Conn, command string) {
+		if command == "SHOW USERS" {
+			writeRaw(conn, respArray(user))
+			return
+		}
+		usersHandler(s, conn, command)
+	}))
+	c := newTestClient(t, server, nil)
+	ctx := t.Context()
+	verifier, err := ComputeVerifierWithSalt("fixture", []byte("0123456789abcdef"), DefaultVerifierIterations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		call   func() error
+		line   string
+		params int
+	}{
+		{func() error {
+			return c.CreateUserWithVerifier(ctx, "bot", verifier, CreateUserOptions{RequiresChannelBinding: true}, IfNotExists)
+		}, "CREATE USER IF NOT EXISTS bot VERIFIER $1 REQUIRE CHANNEL BINDING", 1},
+		{func() error { return c.SetVerifier(ctx, "bot", verifier) }, "ALTER USER bot VERIFIER $1", 1},
+		{func() error { return c.GrantRights(ctx, AllTables, "bot", RightRead, RightBackup) }, "GRANT READ, BACKUP ON * TO bot", 0},
+		{func() error { return c.RevokeRights(ctx, AllTables, "bot", RightAdmin, RightMonitor) }, "REVOKE ADMIN, MONITOR ON * FROM bot", 0},
+	} {
+		if err := tc.call(); err != nil {
+			t.Fatal(tc.line, err)
+		}
+		if got := server.lastCommand(t); got != tc.line {
+			t.Fatalf("got %q, want %q", got, tc.line)
+		}
+		if params := server.lastParams(t); len(params) != tc.params || (tc.params == 1 && string(params[0]) != verifier) {
+			t.Fatalf("wrong parameters for %s", tc.line)
+		}
+	}
+	users, err := c.Users(ctx)
+	if err != nil || len(users) != 1 || users[0].Name != "bot" || users[0].Verifiers != 2 || !users[0].RequiresChannelBinding ||
+		!maps.Equal(users[0].Grants, map[string]Right{"*": RightRead, "tenant_*": RightWrite, "world": RightAdmin}) ||
+		!slices.Equal(users[0].ServerRights, []Right{RightMonitor, RightBackup, RightReplication}) {
+		t.Fatal(users, err)
+	}
+	sent := len(server.commands())
+	for _, err := range []error{
+		c.GrantRights(ctx, AllTables, "bot"),
+		c.GrantRights(ctx, "tenant_*", "bot", RightRead, RightReplication),
+		c.RevokeRights(ctx, AllTables, "bot", RightRead, Right("ALL")),
+		c.SetVerifier(ctx, "bot", "fixture"),
+	} {
+		if !errors.Is(err, ErrProtocol) {
+			t.Fatal(err)
+		}
+	}
+	if len(server.commands()) != sent {
+		t.Fatal("an invalid request reached the server")
+	}
+}
+
 func TestClientUserStatementsValidateBeforeSending(t *testing.T) {
 	server := newFakeServer(t, withHello(usersHandler))
 	client := newTestClient(t, server, nil)

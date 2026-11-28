@@ -2,10 +2,35 @@ package chunkdb
 
 import (
 	"errors"
+	"math"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 )
+
+func TestShowStatusWire(t *testing.T) {
+	wire := respMap("version", respBulk("2.0.0"), "uptime_ms", "(18446744073709551615\r\n", "read_only", respBool(true),
+		"directory", respMap("enabled", respArray(respBulk("commit_groups")), "compat", respInt(0), "ro_compat", respInt(0), "incompat", respInt(64)),
+		"tables", respArray(
+			respMap("name", respBulk("world"), "state", respBulk("ok"), "reason", respNull,
+				"enabled", respArray(), "compat", respInt(0), "ro_compat", respInt(0), "incompat", respInt(0)),
+			respMap("name", respBulk("space"), "state", respBulk("fenced"), "reason", respBulk("recovery_failed"),
+				"enabled", respArray(), "compat", respInt(0), "ro_compat", respInt(0), "incompat", respInt(0))),
+		"fenced", respArray(respMap("name", respBulk("map"), "reason", respBulk("recovery_failed"))),
+		"activation_pending", respBool(true))
+	c := newTestClient(t, newFakeServer(t, respondWith(wire)), nil)
+	status, err := c.Status(t.Context())
+	if err != nil || status.Version != "2.0.0" || status.UptimeMS != math.MaxUint64 || !status.ReadOnly ||
+		!status.ActivationPending || status.Directory.Incompat != 64 || !reflect.DeepEqual(status.Directory.Enabled, []string{"commit_groups"}) ||
+		!reflect.DeepEqual(status.Fenced, []FencedTable{{Name: "map", Reason: "recovery_failed"}}) || len(status.Tables) != 2 {
+		t.Fatal(status, err)
+	}
+	if status.Tables[0].State != "ok" || status.Tables[0].Reason != nil || status.Tables[1].State != "fenced" ||
+		status.Tables[1].Reason == nil || *status.Tables[1].Reason != "recovery_failed" {
+		t.Fatal(status.Tables)
+	}
+}
 
 // withMapEntry adds one key and value to an encoded RESP3 map.
 func withMapEntry(t *testing.T, m, key, value string) string {

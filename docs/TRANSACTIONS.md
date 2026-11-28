@@ -63,7 +63,8 @@ Use only `tx` methods inside the callback; the originating client's other reques
 The first data statement selects the table; the server refuses another table.
 Stop using `Tx` when its callback returns.
 
-Tx supports block, chunk, and area methods.
+Tx supports block, chunk and area methods, including block writes with `RETURNING`, and the `Aggregate` and `AggregateByChunk` families.
+`ScanChunksWithOptions` and `ScanChunks3DWithOptions` page through a `TxReadOnly()` snapshot. Leave `Since` unset and use the returned `After` for filtered pages.
 It omits `IfVersion` because commit checks every chunk you read or write.
 Server limits bound duration, write size, and retained history.
 See [Transactions](https://github.com/chunkdb/chunkdb/blob/main/docs/TRANSACTIONS.md) for those limits and guarantees.

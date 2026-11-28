@@ -50,7 +50,7 @@ type User struct {
 	Verifiers int
 }
 
-// CreateUserOptions configure [Client.CreateUser].
+// CreateUserOptions configure [Client.CreateUser] and [Client.CreateUserWithVerifier].
 type CreateUserOptions struct {
 	// ManagesUsers lets the user create, change and drop users and grant and
 	// revoke rights.
@@ -81,6 +81,27 @@ func (c *Client) CreateUser(ctx context.Context, name, password string, opts Cre
 	if err != nil {
 		return annotate(command, err)
 	}
+	return c.createUser(ctx, name, verifier, opts, clause)
+}
+
+// CreateUserWithVerifier creates a user from an existing SCRAM verifier. It
+// takes the same options and [IfNotExists] guard as [Client.CreateUser].
+func (c *Client) CreateUserWithVerifier(ctx context.Context, name, verifier string, opts CreateUserOptions, guard ...Guard) error {
+	const command = "CREATE USER"
+	if err := checkNames(command, "user", name); err != nil {
+		return err
+	}
+	clause, err := guardClause(command, IfNotExists, guard)
+	if err != nil {
+		return err
+	}
+	if _, _, err := ParseVerifier(verifier); err != nil {
+		return annotate(command, err)
+	}
+	return c.createUser(ctx, name, verifier, opts, clause)
+}
+
+func (c *Client) createUser(ctx context.Context, name, verifier string, opts CreateUserOptions, clause string) error {
 	statement := "CREATE USER" + clause + " " + name + " VERIFIER $1"
 	if opts.ManagesUsers {
 		statement += " MANAGES USERS"
@@ -105,6 +126,19 @@ func (c *Client) SetPassword(ctx context.Context, name, password string) error {
 	}
 	verifier, err := ComputeVerifier(password, c.opts.verifierIterations)
 	if err != nil {
+		return annotate(command, err)
+	}
+	return c.userStatement(ctx, "ALTER USER "+name+" VERIFIER $1", []byte(verifier))
+}
+
+// SetVerifier replaces all of the user's verifiers with one SCRAM verifier.
+// It has the same permission requirements as [Client.SetPassword].
+func (c *Client) SetVerifier(ctx context.Context, name, verifier string) error {
+	const command = "ALTER USER"
+	if err := checkNames(command, "user", name); err != nil {
+		return err
+	}
+	if _, _, err := ParseVerifier(verifier); err != nil {
 		return annotate(command, err)
 	}
 	return c.userStatement(ctx, "ALTER USER "+name+" VERIFIER $1", []byte(verifier))
@@ -187,14 +221,26 @@ func (c *Client) DropUser(ctx context.Context, name string, guard ...Guard) erro
 // dropped; prefix and [AllTables] grants stay. [RightMonitor], [RightBackup]
 // and [RightReplication] are granted on [AllTables] only.
 func (c *Client) Grant(ctx context.Context, right Right, table, user string) error {
-	return c.rightStatement(ctx, "GRANT", right, table, "TO", user)
+	return c.GrantRights(ctx, table, user, right)
 }
 
 // Revoke takes away right on table (as for [Client.Grant]) from user, and the
 // rights above it: after revoking [RightWrite], a user who had [RightAdmin]
 // keeps [RightRead].
 func (c *Client) Revoke(ctx context.Context, right Right, table, user string) error {
-	return c.rightStatement(ctx, "REVOKE", right, table, "FROM", user)
+	return c.RevokeRights(ctx, table, user, right)
+}
+
+// GrantRights grants one or more rights in a single GRANT statement. The
+// strongest table right in rights applies. Server rights need [AllTables].
+func (c *Client) GrantRights(ctx context.Context, table, user string, rights ...Right) error {
+	return c.rightStatement(ctx, "GRANT", rights, table, "TO", user)
+}
+
+// RevokeRights revokes one or more rights in a single REVOKE statement. The
+// weakest table right in rights and every stronger table right are revoked.
+func (c *Client) RevokeRights(ctx context.Context, table, user string, rights ...Right) error {
+	return c.rightStatement(ctx, "REVOKE", rights, table, "FROM", user)
 }
 
 // Users lists the users and their rights (SHOW USERS). It needs MANAGES
@@ -264,15 +310,25 @@ func parseUser(command string, item Reply) (User, error) {
 	return user, nil
 }
 
-func (c *Client) rightStatement(ctx context.Context, verb string, right Right, table, preposition, user string) error {
-	switch right {
-	case RightRead, RightWrite, RightAdmin:
-	case RightMonitor, RightBackup, RightReplication:
-		if table != AllTables {
-			return requestErrorf(verb, "%s is a server right, granted on * only", right)
+func (c *Client) rightStatement(ctx context.Context, verb string, rights []Right, table, preposition, user string) error {
+	if len(rights) == 0 {
+		return requestErrorf(verb, "at least one right is required")
+	}
+	var list strings.Builder
+	for i, right := range rights {
+		switch right {
+		case RightRead, RightWrite, RightAdmin:
+		case RightMonitor, RightBackup, RightReplication:
+			if table != AllTables {
+				return requestErrorf(verb, "%s is a server right, granted on * only", right)
+			}
+		default:
+			return requestErrorf(verb, "unknown right %q: rights are READ, WRITE, ADMIN, MONITOR, BACKUP and REPLICATION", right)
 		}
-	default:
-		return requestErrorf(verb, "unknown right %q: rights are READ, WRITE, ADMIN, MONITOR, BACKUP and REPLICATION", right)
+		if i > 0 {
+			list.WriteString(", ")
+		}
+		list.WriteString(string(right))
 	}
 	if prefix, ok := strings.CutSuffix(table, "*"); ok && prefix != "" {
 		if err := checkNames(verb, "table prefix", prefix); err != nil {
@@ -287,7 +343,7 @@ func (c *Client) rightStatement(ctx context.Context, verb string, right Right, t
 	if err := checkNames(verb, "user", user); err != nil {
 		return err
 	}
-	return c.userStatement(ctx, verb+" "+string(right)+" ON "+table+" "+preposition+" "+user, nil)
+	return c.userStatement(ctx, verb+" "+list.String()+" ON "+table+" "+preposition+" "+user, nil)
 }
 
 // userStatement sends a user or right statement, which answers +OK.
