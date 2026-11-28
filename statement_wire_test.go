@@ -166,9 +166,12 @@ func TestFilteredScanTransactionWire(t *testing.T) {
 		second:            page(respArray(), true, respArray(respInt(1), respInt(0), respInt(0))),
 		last:              page(respArray(), false, respNull),
 	}
+	// Integer parameters use eight little-endian bytes even for a u8 column.
+	wantParams := [][]byte{{4, 0, 0, 0, 0, 0, 0, 0}}
 	s := newFakeServer(t, withHello(func(s *fakeServer, conn net.Conn, line string) {
 		if line == first || line == second || line == last {
-			if !reflect.DeepEqual(s.paramsOf(conn), [][]byte{{4}}) {
+			if params := s.paramsOf(conn); !reflect.DeepEqual(params, wantParams) {
+				t.Errorf("%s: parameter frames %x, want %x", line, params, wantParams)
 				writeServerError(conn, "ERR INVALID_ARGUMENT wrong scan parameter")
 				return
 			}
