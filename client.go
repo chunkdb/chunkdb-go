@@ -522,12 +522,9 @@ func (c *Client) login(ctx context.Context, established *conn) (Reply, scramFina
 // helloError reports a server of an older protocol as such, judged by the
 // code and keys alone. A server of protocol 2 answers PROTOCOL without a
 // reason key; a 1.x server does not know HELLO, or, when it requires a token,
-// answers AUTH_REQUIRED although HELLO named a user, with no reason key. A
-// protocol 3 server gives every error a reason key, so its PROTOCOL, or its
-// AUTH_REQUIRED to a login with a user, such as reason=channel_binding from a
-// server that requires channel binding, stays the server's error. Otherwise
-// the server error is not wrapped, so the result matches ErrProtocol and not
-// ErrServer.
+// answers AUTH_REQUIRED although HELLO named a user, with no reason key.
+// Keyed errors, such as AUTH_REQUIRED reason=channel_binding, retain the
+// server's error. An older-protocol diagnostic returns ErrProtocol.
 func (c *Client) helloError(err error) error {
 	var typed *Error
 	if !errors.As(err, &typed) {
@@ -720,20 +717,6 @@ func (c *Client) execOn(ctx context.Context, established *conn, command, stateme
 		if (command == "HELLO" || command == "AUTH") && (reply.Code == CodeAuthFailed || reply.Code == CodeAuthRequired) {
 			phase = PhaseAuth
 		}
-		closes := closesConnection(reply, len(params) > 0)
-		if established.info.Supports("protocol_foundation") {
-			total := 0
-			for _, param := range params {
-				total += len(param)
-			}
-			closes = foundationCloses(reply, command, total, statement)
-		}
-		if closes {
-			// The server closes the connection after this reply; requests
-			// pipelined behind it were not executed.
-			_ = established.shutdown(connectionErrorf(command, errNotExecuted,
-				"the server closed the connection after %s to an earlier request; this request was not executed", reply.Code))
-		}
 		return Reply{}, replyError(phase, command, reply)
 	}
 	if responseTarget != nil {
@@ -837,6 +820,13 @@ func (cn *conn) roundTrip(deadline callDeadline, wire []byte, limits ...*areaRep
 	cn.unlockWrite()
 
 	if err != nil {
+		// Closing the socket can interrupt a write after the reader has
+		// already learned its outcome.
+		select {
+		case res := <-waiter.ch:
+			return res.reply, written(res.err)
+		default:
+		}
 		var wrapped error
 		if deadline.ctx.Err() != nil {
 			wrapped = deadline.err()
@@ -854,6 +844,11 @@ func (cn *conn) roundTrip(deadline callDeadline, wire []byte, limits ...*areaRep
 		}
 		return res.reply, nil
 	case <-deadline.ctx.Done():
+		select {
+		case res := <-waiter.ch:
+			return res.reply, written(res.err)
+		default:
+		}
 		// The response for this request may still arrive, and without request
 		// identifiers it cannot be skipped without desynchronizing every later
 		// response. Dropping the connection is the only safe recovery.
@@ -914,7 +909,8 @@ func (cn *conn) readLoop() {
 		watch := cn.watch
 		streaming := cn.watchStarted
 		areaControl := watch != nil && reply.Kind == ReplyError && len(cn.queue) > 0 &&
-			cn.queue[0].command == "WATCH AREA" && (reply.Code == CodeInvalidArgument || reply.Code == CodeRateLimited)
+			cn.queue[0].command == "WATCH AREA" && (reply.Code == CodeInvalidArgument || reply.Code == CodeRateLimited) &&
+			!terminalReply("WATCH AREA", reply)
 		cn.mu.Unlock()
 		if reply.Kind == ReplyPush {
 			if len(reply.Array) == 0 || reply.Array[0].Kind != ReplyBulk {
@@ -932,7 +928,8 @@ func (cn *conn) readLoop() {
 			return
 		}
 		if watch != nil && (reply.Kind == ReplyPush || (reply.Kind == ReplyError && !areaControl)) {
-			if reply.Kind == ReplyError && !(streaming && watch.slot != "" && reply.Code == CodeInvalidArgument) {
+			if reply.Kind == ReplyError && !(streaming && watch.slot != "" && reply.Code == CodeInvalidArgument &&
+				!terminalReply("WATCH", reply)) {
 				_ = cn.shutdown(replyError(PhaseResponse, "WATCH", reply))
 				return
 			}
@@ -949,7 +946,20 @@ func (cn *conn) readLoop() {
 			_ = cn.shutdown(protocolErrorf("", "unsolicited response from server"))
 			return
 		}
-		if waiter.command == "WATCH" && (reply.Kind == ReplySimple || reply.Kind == ReplyMap) {
+		if terminalReply(waiter.command, reply) {
+			// Retire the connection before delivering the reply or reading EOF.
+			// Only the head request receives the reply. The server did not
+			// execute any request behind it.
+			cause := reply.Code
+			if cause == "" {
+				cause = waiter.command
+			}
+			_ = cn.shutdown(connectionErrorf("", errNotExecuted,
+				"the server closed the connection after %s to an earlier request; this request was not executed", cause))
+			waiter.ch <- result{reply: reply}
+			return
+		}
+		if waiter.command == "WATCH" && reply.Kind == ReplyMap {
 			cn.mu.Lock()
 			cn.watchStarted = true
 			cn.mu.Unlock()
@@ -1017,11 +1027,11 @@ func (cn *conn) shutdown(cause error) error {
 	}
 	cn.mu.Unlock()
 
-	closeErr := cn.netConn.Close()
+	cn.client.detach(cn)
 	for _, waiter := range queued {
 		waiter.ch <- result{err: err}
 	}
-	cn.client.detach(cn)
+	closeErr := cn.netConn.Close()
 
 	if errors.Is(closeErr, net.ErrClosed) {
 		return nil

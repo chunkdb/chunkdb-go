@@ -143,8 +143,7 @@ func (c *Client) SwapTables(ctx context.Context, first, second string) error {
 	if err := checkNames(command, "table", first, second); err != nil {
 		return err
 	}
-	defer c.forgetSchema(second)
-	return c.tableStatement(ctx, first, command+" "+first+", "+second)
+	return c.tableStatement(ctx, first, command+" "+first+", "+second, second)
 }
 
 // RecoverTable returns a fenced table to service (RECOVER TABLE).
@@ -312,7 +311,8 @@ func parseRestore(reply Reply) (RestoreResult, error) {
 
 // RestoreTable restores table from backup as a new table (RESTORE TABLE). It
 // never replaces a table; use [Client.SwapTables] to serve it under the live
-// name. It requires ADMIN on * and MANAGES USERS.
+// name. It requires MANAGES USERS, ADMIN on *, or BACKUP together with
+// ADMIN on the restored name.
 func (c *Client) RestoreTable(ctx context.Context, backup, table string, opts RestoreOptions) (RestoreResult, error) {
 	const command = "RESTORE TABLE"
 	if err := checkNames(command, "table", table); err != nil {
@@ -331,8 +331,7 @@ func (c *Client) RestoreTable(ctx context.Context, backup, table string, opts Re
 		statement += " AS " + opts.As
 		target = opts.As
 	}
-	defer c.forgetSchema(target)
-	reply, err := c.call(ctx, statement, nil)
+	reply, err := c.schemaStatement(ctx, statement, nil, target)
 	if err != nil {
 		return RestoreResult{}, err
 	}

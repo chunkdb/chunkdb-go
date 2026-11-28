@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -231,7 +230,7 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 		var reply Reply
 		reply, err = dedicated.execOn(ctx, cn, "WATCH", statement, nil)
 		if err == nil {
-			w.start, err = parseWatchStart(reply)
+			w.start, err = parsePositionMap(reply)
 		}
 	}
 	if err != nil {
@@ -380,122 +379,6 @@ func validEpoch(s string) bool {
 	_, err := hex.DecodeString(s)
 	return err == nil
 }
-func parseWatchStart(reply Reply) (Position, error) {
-	if reply.Kind == ReplyMap {
-		return parsePositionMap(reply)
-	}
-	fields := strings.Fields(reply.Text)
-	if reply.Kind != ReplySimple || len(fields) != 3 || fields[0] != "OK" || !validEpoch(fields[1]) {
-		return Position{}, protocolErrorf("WATCH", "expected +OK epoch revision")
-	}
-	rev, err := strconv.ParseUint(fields[2], 10, 64)
-	if err != nil {
-		return Position{}, protocolErrorf("WATCH", "invalid start revision")
-	}
-	return Position{Epoch: fields[1], Revision: rev}, nil
-}
-
-func (w *Watch) decodeLegacy(ctx context.Context, r Reply) (Event, error) {
-	bad := func() (Event, error) { return nil, protocolErrorf("WATCH", "malformed push") }
-	if r.Kind != ReplyPush || len(r.Array) < 3 {
-		return bad()
-	}
-	a := r.Array
-	if a[0].Kind != ReplyBulk || a[1].Kind != ReplyBulk || !validEpoch(string(a[1].Bulk)) {
-		return bad()
-	}
-	rev, ok := a[2].Uint64()
-	if !ok {
-		return bad()
-	}
-	pos := Position{Epoch: string(a[1].Bulk), Revision: rev}
-	switch string(a[0].Bulk) {
-	case "resync":
-		if len(a) < 3 {
-			return bad()
-		}
-		return &ResyncEvent{Position: pos}, nil
-	case "schema":
-		if len(a) < 5 || a[4].Kind != ReplyArray || len(a[4].Array) == 0 {
-			return bad()
-		}
-		version, ok := a[3].Uint64()
-		if !ok {
-			return bad()
-		}
-		columns := make([]Column, 0, len(a[4].Array))
-		names := make(map[string]bool)
-		ids := make(map[uint32]bool)
-		for _, item := range a[4].Array {
-			col, err := parseColumn(item)
-			if err != nil {
-				return nil, annotate("WATCH", err)
-			}
-			if names[col.Name] || ids[col.ID] {
-				return nil, protocolErrorf("WATCH", "duplicate schema column name or ID")
-			}
-			names[col.Name] = true
-			ids[col.ID] = true
-			columns = append(columns, col)
-		}
-		w.bindProjectionSchema(pos.Epoch, columns)
-		w.cacheSchema(&Schema{Epoch: pos.Epoch, Version: version, Dims: 2, Columns: columns})
-		// Keep cache ownership separate from mutable event values.
-		eventColumns := (&Schema{Columns: columns}).clone().Columns
-		return &SchemaEvent{Position: pos, Version: version, Columns: eventColumns}, nil
-	case "change":
-		if len(a) < 7 || a[6].Kind != ReplyArray {
-			return bad()
-		}
-		ms, ok := a[3].Uint64()
-		if !ok {
-			return bad()
-		}
-		var user *string
-		if a[4].Kind == ReplyBulk {
-			s := string(a[4].Bulk)
-			user = &s
-		} else if a[4].Kind != ReplyNull {
-			return bad()
-		}
-		version, ok := a[5].Uint64()
-		if !ok {
-			return bad()
-		}
-		schema, err := w.eventSchema(ctx, pos.Epoch, version)
-		if err != nil {
-			return nil, err
-		}
-		columns := schema.Columns
-		e := &ChangeEvent{Position: pos, CommitTimeMs: ms, User: user, SchemaVersion: version, Blocks: make([]BlockChange, 0, len(a[6].Array))}
-		for _, item := range a[6].Array {
-			if item.Kind != ReplyArray || len(item.Array) < 4 {
-				return bad()
-			}
-			b := item.Array
-			x, err := decodeCoordinate(b[0])
-			if err != nil {
-				return nil, err
-			}
-			y, err := decodeCoordinate(b[1])
-			if err != nil {
-				return nil, err
-			}
-			before, err := decodeWatchRow(columns, b[2])
-			if err != nil {
-				return nil, err
-			}
-			after, err := decodeWatchRow(columns, b[3])
-			if err != nil {
-				return nil, err
-			}
-			e.Blocks = append(e.Blocks, BlockChange{X: x, Y: y, Before: before, After: after})
-		}
-		return e, nil
-	}
-	return bad()
-}
-
 func decodeCoordinate(r Reply) (Coordinate, error) {
 	if n, ok := r.Int64(); ok {
 		return n, nil

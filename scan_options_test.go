@@ -10,7 +10,11 @@ import (
 )
 
 func scanReply(rows string, more bool, position string, floor int64) string {
-	return respMap("chunks", rows, "more", respBool(more), "epoch", respBulk(strings.Repeat("a", 32)),
+	return scanReplyAtEpoch(rows, more, position, floor, strings.Repeat("a", 32))
+}
+
+func scanReplyAtEpoch(rows string, more bool, position string, floor int64, epoch string) string {
+	return respMap("chunks", rows, "more", respBool(more), "epoch", respBulk(epoch),
 		"position", position, "retained_deletion_floor", respInt(floor))
 }
 
@@ -137,5 +141,69 @@ func TestFilteredScanAfterValidation(t *testing.T) {
 		if _, err := decodeScanPage(schema, readOne(t, frame), 2, []int64{1, 0}, 2, nil, false, nil, "", true); !errors.Is(err, ErrProtocol) {
 			t.Errorf("more=%v after=%q: %v", tc.more, tc.after, err)
 		}
+	}
+}
+
+func TestSimpleScanRejectsThreeDimensionalTable(t *testing.T) {
+	server := newFakeServer(t, withHello(func(_ *fakeServer, conn net.Conn, line string) {
+		if line == "DESCRIBE space" {
+			writeRaw(conn, modelDescription(3, false))
+			return
+		}
+		writeRaw(conn, scanReply(respArray(respArray(respInt(0), respInt(0), respInt(1), respInt(7)),
+			respArray(respInt(0), respInt(0), respInt(2), respInt(8))), false, respInt(8), 0))
+	}))
+	c := newTestClient(t, server, nil)
+	if page, err := c.ScanChunks(t.Context(), "space", nil, 0); !errors.Is(err, ErrProtocol) || len(page.Chunks) != 0 {
+		t.Fatalf("ScanChunks returned %+v, %v", page, err)
+	}
+	if got := server.lastCommand(t); got != "DESCRIBE space" {
+		t.Fatalf("sent a scan for a three-dimensional table: %q", got)
+	}
+}
+
+func TestAllChunksStopsOnReplacedTableOrRepeatedCursor(t *testing.T) {
+	for _, tc := range []struct {
+		name, nextEpoch string
+		nextX           int64
+		wantError       bool
+	}{
+		{"same epoch", strings.Repeat("a", 32), 1, false},
+		{"replacement epoch", strings.Repeat("b", 32), 1, true},
+		{"repeated coordinate", strings.Repeat("a", 32), 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFakeServer(t, withHello(func(_ *fakeServer, conn net.Conn, line string) {
+				switch line {
+				case "DESCRIBE space":
+					writeRaw(conn, modelDescription(2, false))
+				case "SCAN CHUNKS FROM space LIMIT 1":
+					writeRaw(conn, scanReply(respArray(respArray(respInt(0), respInt(0), respInt(1))), true, respInt(1), 0))
+				case "SCAN CHUNKS FROM space AFTER 0 0 LIMIT 1":
+					rows := respArray(respArray(respInt(tc.nextX), respInt(0), respInt(2)))
+					writeRaw(conn, scanReplyAtEpoch(rows, false, respInt(2), 0, tc.nextEpoch))
+				default:
+					t.Errorf("unexpected request: %q", line)
+					writeServerError(conn, "ERR SYNTAX unexpected request")
+				}
+			}))
+			c := newTestClient(t, server, nil)
+			var coords []ChunkCoord
+			var scanErr error
+			for coord, err := range c.AllChunks(t.Context(), "space", 1) {
+				if err != nil {
+					scanErr = err
+				} else {
+					coords = append(coords, coord)
+				}
+			}
+			if tc.wantError {
+				if !errors.Is(scanErr, ErrProtocol) || len(coords) != 1 || coords[0] != (ChunkCoord{}) {
+					t.Fatalf("got %v, %v, want the first coordinate and ErrProtocol", coords, scanErr)
+				}
+			} else if scanErr != nil || len(coords) != 2 || coords[0] != (ChunkCoord{}) || coords[1] != (ChunkCoord{CX: 1}) {
+				t.Fatalf("got %v, %v, want both coordinates", coords, scanErr)
+			}
+		})
 	}
 }

@@ -201,8 +201,8 @@ Standalone encoding uses the supplied schema's configured budget.
 
 | Method | Result or behavior |
 |---|---|
-| `ScanChunks` | One page ordered by CX, then CY; pass the last coordinate as `after`. |
-| `AllChunks` | Iterates pages; zero uses the server's maximum page size. |
+| `ScanChunks` | One two-dimensional page ordered by CX, then CY. Pass the last coordinate as `after`. |
+| `AllChunks` | Iterates two-dimensional pages within one table epoch and stops if the table is recreated. Zero uses the server's maximum page size. |
 | `ScanChunks3D`, `AllChunks3D` | Preserve all three coordinates and reject a nonadvancing page. |
 | `ScanChunksWithOptions`, `ScanChunks3DWithOptions` | Retained versions, optional data, and table lifetime/frontier metadata. |
 | `GetChunkRaw`, `SetChunkRaw` | Retain encoded forms and write forms whose column types the client knows. |

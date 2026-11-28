@@ -17,12 +17,10 @@ import (
 //
 // BACKUP TO paths refer to the server's filesystem. Use [Client.BackupStream]
 // for BACKUP STREAM.
-// CREATE, ALTER, and DROP TABLE, with or without IF NOT EXISTS or IF EXISTS, invalidate the table's cached schema, including inside MIGRATE.
+// Table statements invalidate the affected cached schemas, including renames,
+// swaps, restores and table changes inside MIGRATE.
 func (c *Client) Do(ctx context.Context, statement string, params ...[]byte) (Reply, error) {
-	if table, ok := tableStatementTarget(statement); ok {
-		defer c.forgetSchema(table)
-	}
-	return c.call(ctx, statement, params)
+	return c.schemaStatement(ctx, statement, params, tableStatementTargets(statement)...)
 }
 
 // call runs one statement: it reserves a pipeline slot, sends the statement
@@ -53,42 +51,12 @@ func commandOf(statement string) string {
 	return fields[0]
 }
 
-// tableStatementTarget returns the table a CREATE, ALTER or DROP TABLE
-// statement names, after an optional IF NOT EXISTS or IF EXISTS guard.
-func tableStatementTarget(statement string) (string, bool) {
-	fields := strings.Fields(statement)
-	if len(fields) >= 5 && strings.EqualFold(fields[0], "MIGRATE") {
-		fields = fields[2:]
-	}
-	if len(fields) < 3 || !strings.EqualFold(fields[1], "TABLE") {
-		return "", false
-	}
-	var guard []string
-	switch strings.ToUpper(fields[0]) {
-	case "CREATE":
-		guard = []string{"IF", "NOT", "EXISTS"}
-	case "DROP":
-		guard = []string{"IF", "EXISTS"}
-	case "ALTER":
-	default:
-		return "", false
-	}
-	fields = fields[2:]
-	if len(guard) > 0 && strings.EqualFold(fields[0], guard[0]) {
-		if len(fields) <= len(guard) || !slices.EqualFunc(fields[:len(guard)], guard, strings.EqualFold) {
-			return "", false
-		}
-		fields = fields[len(guard):]
-	}
-	name, _, _ := strings.Cut(fields[0], "(")
-	return name, name != ""
-}
-
 // annotate names the command in a client-side error that has none.
 func annotate(command string, err error) error {
-	var typed *Error
-	if errors.As(err, &typed) && typed.Command == "" {
-		typed.Command = command
+	if typed, ok := err.(*Error); ok && typed.Command == "" {
+		named := *typed
+		named.Command = command
+		return &named
 	}
 	return err
 }
@@ -178,7 +146,11 @@ func expectBulk(reply Reply, command string) ([]byte, error) {
 // the schema fetched after it is newer.
 func isStaleInvalidArgument(err error) bool {
 	var typed *Error
-	return errors.As(err, &typed) && typed.ServerCode == CodeInvalidArgument
+	if !errors.As(err, &typed) || typed.ServerCode != CodeInvalidArgument {
+		return false
+	}
+	reason, keyed := typed.ServerKeys["reason"]
+	return !terminalErrorReply(typed.Command, typed.ServerCode, reason, keyed)
 }
 
 // isMalformed reports a reply that does not fit the schema it was decoded
@@ -238,8 +210,12 @@ func withSchema[T any](ctx context.Context, s session, table string, fn func(*Sc
 		return zero, err
 	}
 	value, err := fn(schema)
+	if err == nil {
+		return value, nil
+	}
 	var stale *staleSchemaError
 	if !errors.As(err, &stale) {
+		forgetSchemaOnFramingError(s, table, err)
 		return value, err
 	}
 	if fresh && stale.local {
@@ -254,10 +230,26 @@ func withSchema[T any](ctx context.Context, s session, table string, fn func(*Sc
 		return value, stale.err
 	}
 	value, err = fn(schema)
-	if errors.As(err, &stale) {
-		return value, stale.err
+	if err != nil {
+		if errors.As(err, &stale) {
+			err = stale.err
+		}
+		forgetSchemaOnFramingError(s, table, err)
 	}
 	return value, err
+}
+
+// A closing framing error can come from a parameter encoded for a wider
+// column. Refresh the cache on the next call, leaving this refusal visible.
+func forgetSchemaOnFramingError(s session, table string, err error) {
+	var reply *Error
+	if !errors.As(err, &reply) || (reply.ServerCode != CodeProtocol && reply.ServerCode != CodeBadRequest) {
+		return
+	}
+	reason, keyed := reply.ServerKeys["reason"]
+	if terminalErrorReply(reply.Command, reply.ServerCode, reason, keyed) {
+		s.forgetSchema(table)
+	}
 }
 
 // Schema returns the client's cached schema of table ("" is the default
@@ -405,8 +397,8 @@ func getBlockWithOptions(ctx context.Context, s session, table string, x, y int6
 // the cached schema is out of date: the client fetches the schema once and
 // sends the write once more. The refused write changed nothing. A value longer
 // than the column now holds (another client narrowed it) makes the server
-// answer BAD_REQUEST and close the connection; that write fails, and the next
-// statement uses a fresh schema.
+// answer PROTOCOL and close the connection. The write fails and the next typed
+// request for that table fetches a fresh schema.
 func (c *Client) SetBlock(ctx context.Context, table string, x, y int64, values Record, opts ...WriteOption) (uint64, error) {
 	clause, err := blockWriteClause("SET BLOCK", opts)
 	if err != nil {
@@ -475,12 +467,6 @@ func setBlock(ctx context.Context, s session, table string, x, y int64, values R
 		if err != nil {
 			if isStaleInvalidArgument(err) {
 				return Reply{}, &staleSchemaError{err: err}
-			}
-			if IsCode(err, CodeBadRequest) {
-				// A frame longer than its column holds: the connection is
-				// closed, so the write is not sent again, but the next
-				// statement uses a fresh schema.
-				s.forgetSchema(name)
 			}
 			return Reply{}, err
 		}
@@ -812,51 +798,20 @@ func getAreaWithSchema(ctx context.Context, s session, table, area string, withM
 // after. limit 0 takes the server's default and maximum,
 // [ServerInfo.MaxScanLimit]. [Client.AllChunks] walks every page.
 func (c *Client) ScanChunks(ctx context.Context, table string, after *ChunkCoord, limit int) (ScanPage, error) {
-	const command = "SCAN CHUNKS"
-	name, err := c.tableName(command, table)
+	page, err := scanChunks2D(ctx, c, table, ScanOptions{After: after, Limit: limit})
 	if err != nil {
 		return ScanPage{}, err
 	}
-	if limit < 0 {
-		return ScanPage{}, requestErrorf(command, "the limit must not be negative")
+	result := ScanPage{More: page.More, Chunks: make([]ChunkCoord, 0, len(page.Chunks))}
+	for _, chunk := range page.Chunks {
+		result.Chunks = append(result.Chunks, ChunkCoord{CX: chunk.CX, CY: chunk.CY})
 	}
-	statement := "SCAN CHUNKS FROM " + name
-	if after != nil {
-		statement += " AFTER " + coord(after.CX) + " " + coord(after.CY)
-	}
-	if limit > 0 {
-		statement += " LIMIT " + strconv.Itoa(limit)
-	}
-	reply, err := c.call(ctx, statement, nil)
-	if err != nil {
-		return ScanPage{}, err
-	}
-	chunks, okChunks := reply.Lookup("chunks")
-	more, okMore := reply.Lookup("more")
-	if reply.Kind != ReplyMap || !okChunks || chunks.Kind != ReplyArray || !okMore || more.Kind != ReplyBoolean {
-		return ScanPage{}, protocolErrorf(command, "expected a map of chunks and more")
-	}
-	page := ScanPage{Chunks: make([]ChunkCoord, 0, len(chunks.Array)), More: more.Bool}
-	for _, item := range chunks.Array {
-		if item.Kind != ReplyArray || len(item.Array) < 2 {
-			return ScanPage{}, protocolErrorf(command, "expected [cx, cy] entries")
-		}
-		cx, okX := item.Array[0].Int64()
-		cy, okY := item.Array[1].Int64()
-		if !okX || !okY {
-			return ScanPage{}, protocolErrorf(command, "expected [cx, cy] entries")
-		}
-		page.Chunks = append(page.Chunks, ChunkCoord{CX: cx, CY: cy})
-	}
-	if page.More && len(page.Chunks) == 0 {
-		return ScanPage{}, protocolErrorf(command, "a page without chunks reports more")
-	}
-	return page, nil
+	return result, nil
 }
 
-// AllChunks walks every page of [Client.ScanChunks], limit chunks at a time
-// (0 takes the server's default). It stops at the first error, which it
-// yields.
+// AllChunks walks the populated chunks of one two-dimensional table lifetime,
+// limit chunks at a time (0 takes the server's default). It stops at the first
+// error, which it yields.
 //
 //	for coord, err := range client.AllChunks(ctx, "", 0) {
 //		if err != nil {
@@ -866,23 +821,24 @@ func (c *Client) ScanChunks(ctx context.Context, table string, after *ChunkCoord
 //	}
 func (c *Client) AllChunks(ctx context.Context, table string, limit int) iter.Seq2[ChunkCoord, error] {
 	return func(yield func(ChunkCoord, error) bool) {
-		var after *ChunkCoord
+		opts := ScanOptions{Limit: limit}
 		for {
-			page, err := c.ScanChunks(ctx, table, after, limit)
+			page, err := scanChunks2D(ctx, c, table, opts)
 			if err != nil {
 				yield(ChunkCoord{}, err)
 				return
 			}
+			opts.Epoch = page.Epoch
 			for _, chunk := range page.Chunks {
-				if !yield(chunk, nil) {
+				point := ChunkCoord{CX: chunk.CX, CY: chunk.CY}
+				if !yield(point, nil) {
 					return
 				}
+				opts.After = &point
 			}
 			if !page.More {
 				return
 			}
-			last := page.Chunks[len(page.Chunks)-1]
-			after = &last
 		}
 	}
 }

@@ -101,13 +101,18 @@ func TestBackupStreamValidatesBeforeWriting(t *testing.T) {
 }
 
 func TestRawBackupStreamRequiresTypedAPI(t *testing.T) {
-	server := newFakeServer(t, withHello(func(_ *fakeServer, conn net.Conn, _ string) { writeSimple(conn, "OK") }))
-	c := newTestClient(t, server, nil)
-	if _, err := c.Do(t.Context(), "backup stream"); !errors.Is(err, ErrProtocol) {
+	server := newFakeServer(t, withHello(genericHandler))
+	client := newTestClient(t, server, nil)
+	for _, statement := range []string{"BACKUP STREAM", " backup\tstream;", "BACKUP STREAM TABLES world"} {
+		if _, err := client.Do(t.Context(), statement); !errors.Is(err, ErrProtocol) {
+			t.Fatalf("%q: %v", statement, err)
+		}
+	}
+	if err := client.Ping(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if got := server.lastCommand(t); got != "HELLO 3" {
-		t.Fatal(got)
+	if got := server.commands(); len(got) != 2 || got[1] != "PING" || server.acceptedConns() != 1 {
+		t.Fatalf("raw backup reached the server or retired the connection: %v", got)
 	}
 }
 

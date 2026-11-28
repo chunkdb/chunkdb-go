@@ -14,7 +14,7 @@ import (
 )
 
 func areaPageHello(maxBytes int64) string {
-	return strings.Replace(strings.Replace(helloReply, "%8\r\n", "%9\r\n", 1), respInt(64<<20), respInt(maxBytes), 1) + respBulk("features") + respArray(respBulk("area_paging"))
+	return strings.Replace(helloReplyWith(respNull, "area_paging"), respInt(64<<20), respInt(maxBytes), 1)
 }
 
 func areaPageWire(rows []string, more bool, after []int64) string {

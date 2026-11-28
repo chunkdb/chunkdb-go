@@ -14,13 +14,14 @@ type ConnectionInfo struct {
 	Peer      string
 	State     string
 	Statement *string
-	// Progress reports the copy of a running RESTORE TABLE; nil for any other
-	// statement, while the restore checks the backup, and from servers that do
-	// not report it.
+	// Progress reports file and byte counts while RESTORE TABLE copies or
+	// awaits publication, or while BACKUP STREAM sends the file inventory and
+	// contents. It is nil when the server reports no progress.
 	Progress *RestoreProgress
 }
 
-// RestoreProgress counts the files and bytes a running RESTORE TABLE copied.
+// RestoreProgress counts the files and bytes copied by RESTORE TABLE or
+// sent by BACKUP STREAM.
 type RestoreProgress struct {
 	FilesDone, FilesTotal, BytesDone, BytesTotal uint64
 }

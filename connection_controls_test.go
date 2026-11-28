@@ -115,3 +115,19 @@ func TestStatementTimeoutBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestConnectionProgressForRestoreAndBackupStream(t *testing.T) {
+	for _, statement := range []string{"RESTORE TABLE", "BACKUP STREAM"} {
+		t.Run(statement, func(t *testing.T) {
+			progress := respMap("files_done", respInt(1), "files_total", respInt(2), "bytes_done", respInt(3), "bytes_total", respInt(4))
+			frame := respMap("id", respInt(1), "user", respNull, "peer", respBulk("127.0.0.1:42"),
+				"state", respBulk("writing"), "statement", respBulk(statement), "progress", progress)
+			rows, err := parseConnections(readOne(t, respArray(frame, connectionRow(respInt(2)))))
+			if err != nil || len(rows) != 2 || rows[0].Statement == nil || *rows[0].Statement != statement ||
+				rows[0].Progress == nil || *rows[0].Progress != (RestoreProgress{FilesDone: 1, FilesTotal: 2, BytesDone: 3, BytesTotal: 4}) ||
+				rows[1].Progress != nil {
+				t.Fatalf("SHOW CONNECTIONS: %+v, %v", rows, err)
+			}
+		})
+	}
+}

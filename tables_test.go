@@ -2,6 +2,8 @@ package chunkdb
 
 import (
 	"errors"
+	"net"
+	"slices"
 	"testing"
 )
 
@@ -42,9 +44,51 @@ func TestTableStatementTarget(t *testing.T) {
 		"DROP COLUMN x y":                                      "",
 	}
 	for statement, want := range cases {
-		got, ok := tableStatementTarget(statement)
-		if got != want || ok != (want != "") {
-			t.Fatalf("%q: got %q, %v; want %q", statement, got, ok, want)
+		var targets []string
+		if want != "" {
+			targets = []string{want}
 		}
+		if got := tableStatementTargets(statement); !slices.Equal(got, targets) {
+			t.Fatalf("%q: got %q, want %q", statement, got, targets)
+		}
+	}
+}
+
+func TestDoInvalidatesEveryAffectedTableSchema(t *testing.T) {
+	for _, tc := range []struct {
+		statement string
+		forgotten []string
+	}{
+		{"ALTER TABLE world RENAME TO land;", []string{"world", "land"}},
+		{"SWAP TABLES world,land", []string{"world", "land"}},
+		{"RESTORE TABLE world FROM 'backup AS unused''; path' AS land;", []string{"land"}},
+		{"RESTORE TABLE world FROM 'backup AS land'", []string{"world"}},
+		{"RECOVER TABLE world", []string{"world"}},
+		{"MIGRATE 'two_steps' GRANT WRITE ON world TO bob; ALTER TABLE world ADD COLUMN name text(64) DEFAULT 'a; DROP TABLE unused'", []string{"world"}},
+	} {
+		t.Run(tc.statement, func(t *testing.T) {
+			server := newFakeServer(t, withHello(func(s *fakeServer, conn net.Conn, statement string) {
+				if statement == tc.statement {
+					writeSimple(conn, "OK")
+					return
+				}
+				genericHandler(s, conn, statement)
+			}))
+			c := newTestClient(t, server, nil)
+			tables := []string{"world", "land", "unused"}
+			for _, table := range tables {
+				if _, err := c.Schema(t.Context(), table); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := c.Do(t.Context(), tc.statement); err != nil {
+				t.Fatal(err)
+			}
+			for _, table := range tables {
+				if got, want := c.cachedSchema(table) == nil, slices.Contains(tc.forgotten, table); got != want {
+					t.Errorf("schema for %q forgotten = %t, want %t", table, got, want)
+				}
+			}
+		})
 	}
 }

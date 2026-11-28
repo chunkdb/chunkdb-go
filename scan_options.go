@@ -191,7 +191,7 @@ func scanChunksChecked(ctx context.Context, s session, table string, dims int, a
 		if schema.Dims != dims {
 			return ChunkScanPage3D{}, requestErrorf(command, "table %s needs %d coordinates", name, schema.Dims)
 		}
-		if expectedEpoch != "" && strings.ToLower(schema.Epoch) != expectedEpoch {
+		if expectedEpoch != "" && schema.Epoch != "" && strings.ToLower(schema.Epoch) != expectedEpoch {
 			return ChunkScanPage3D{}, requestErrorf(command, "scan position belongs to another table epoch")
 		}
 		if _, err := formColumns(schema, columns); err != nil {
@@ -270,7 +270,7 @@ func decodeScanPage(schema *Schema, reply Reply, dims int, after []int64, limit 
 		if data {
 			fields++
 		}
-		if item.Kind != ReplyArray || len(item.Array) < fields {
+		if item.Kind != ReplyArray || len(item.Array) != fields {
 			return bad("invalid scan entry arity")
 		}
 		point := make([]int64, dims)

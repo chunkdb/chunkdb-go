@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -149,6 +150,40 @@ func TestValueRangeGuidance(t *testing.T) {
 		_, err := normalize("tile", columnType, c.value)
 		if !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("normalize(%v, %v) = %v, want %q", columnType, c.value, err, c.want)
+		}
+	}
+}
+
+func TestPermissionDeniedUsesStructuredScopeAndIgnoresCompoundLegacyText(t *testing.T) {
+	for _, tc := range []struct {
+		wire, right, table string
+		rights             []string
+	}{
+		{
+			"-ERR PERMISSION_DENIED reason=watch_access_lost right=MANAGES%20USERS table= MONITOR or ADMIN on *, and MANAGES USERS for a watch that shows users\r\n",
+			"MANAGES USERS", "", []string{"MANAGES USERS"},
+		},
+		{
+			"-ERR PERMISSION_DENIED right=MANAGES%20USERS%20or%20%28BACKUP%20and%20ADMIN%29 table=* authorization syntax can change\r\n",
+			"MANAGES USERS or (BACKUP and ADMIN)", "*", []string{"MANAGES USERS", "(BACKUP and ADMIN)"},
+		},
+		{
+			"-ERR PERMISSION_DENIED MONITOR or ADMIN on *, and MANAGES USERS for a watch that shows users; ask an administrator\r\n",
+			"", "", nil,
+		},
+		{
+			"-ERR PERMISSION_DENIED MONITOR or ADMIN on *; ask an administrator\r\n",
+			"MONITOR or ADMIN", "*", []string{"MONITOR", "ADMIN"},
+		},
+	} {
+		err := replyError(PhaseResponse, "WATCH", readOne(t, tc.wire))
+		var denied *PermissionDeniedError
+		if !errors.Is(err, ErrPermissionDenied) || !errors.As(err, &denied) ||
+			denied.Right != tc.right || denied.Table != tc.table || !slices.Equal(denied.Rights, tc.rights) {
+			t.Fatalf("%s: got %+v", tc.wire, denied)
+		}
+		if tc.right == "" && !strings.Contains(err.Error(), "ask an administrator") {
+			t.Fatalf("lost server guidance: %v", err)
 		}
 	}
 }

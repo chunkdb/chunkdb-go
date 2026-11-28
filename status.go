@@ -46,23 +46,9 @@ type ServerStatus struct {
 	Fields            map[string]Reply
 }
 
-func statusFields(r Reply) (map[string]Reply, error) {
-	if r.Kind != ReplyMap {
-		return nil, protocolErrorf("SHOW STATUS", "expected a map")
-	}
-	fields := make(map[string]Reply, len(r.Map))
-	for _, pair := range r.Map {
-		if pair.Key.Kind != ReplyBulk {
-			return nil, protocolErrorf("SHOW STATUS", "invalid map key")
-		}
-		fields[string(pair.Key.Bulk)] = cloneReply(pair.Value)
-	}
-	return fields, nil
-}
-
 func parseFeatureStatus(r Reply) (FeatureStatus, error) {
 	var status FeatureStatus
-	fields, err := statusFields(r)
+	fields, err := replyFields("SHOW STATUS", r)
 	if err != nil {
 		return status, err
 	}
@@ -91,7 +77,7 @@ func parseFeatureStatus(r Reply) (FeatureStatus, error) {
 
 func parseStatus(r Reply) (ServerStatus, error) {
 	var status ServerStatus
-	fields, err := statusFields(r)
+	fields, err := replyFields("SHOW STATUS", r)
 	if err != nil {
 		return status, err
 	}

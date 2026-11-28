@@ -133,9 +133,6 @@ func setChunkMetadata(ctx context.Context, s session, table string, x, y int64, 
 		if isStaleInvalidArgument(err) || errors.Is(err, ErrSchemaMismatch) {
 			return Reply{}, &staleSchemaError{err: err}
 		}
-		if IsCode(err, CodeBadRequest) {
-			s.forgetSchema(name)
-		}
 		return reply, err
 	})
 	return reply, annotate(command, err)

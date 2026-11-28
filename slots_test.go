@@ -104,12 +104,12 @@ func TestSlotWatchAckNoReplyAndRecoverableError(t *testing.T) {
 			writeRaw(cn, describeReply("world", 1, []string{fakeColumn(1, "v", "u8", false, false, respNull)}))
 		case "WATCH":
 			commands <- command
-			writeRaw(cn, "+OK "+watchEpoch+" 10\r\n"+changePush(1, respNull, respArray(respInt(2))))
+			writeRaw(cn, watchStartReply(watchEpoch, respInt(10))+changePush(1, respNull, respArray(respInt(2))))
 		case "ACK":
 			commands <- command
 			if command == "ACK 11" {
 				writeServerError(cn, "ERR INVALID_ARGUMENT rejected")
-				writeRaw(cn, push(respBulk("resync"), respBulk(watchEpoch), respInt(12)))
+				writeRaw(cn, push(respBulk("resync"), respBulk(watchEpoch), respInt(12), respNull, respNull))
 			}
 		case "UNWATCH":
 			commands <- command
@@ -170,16 +170,16 @@ func TestSlotWatchAckNoReplyAndRecoverableError(t *testing.T) {
 func TestSlotAckBoundOnlyAdvancesOnChanges(t *testing.T) {
 	commands := make(chan string, 8)
 	columns := []string{fakeColumn(1, "v", "u8", false, false, respNull)}
-	frames := push(respBulk("schema"), respBulk(watchEpoch), respInt(11), respInt(1), respArray(columns...)) +
+	frames := watchSchemaPush(watchEpoch, 11, 1, columns...) +
 		changePush(1, respNull, respArray(respInt(2))) +
-		push(respBulk("resync"), respBulk(watchEpoch), respInt(12)) +
-		push(respBulk("schema"), respBulk(watchEpoch), respInt(13), respInt(2), respArray(columns...))
+		push(respBulk("resync"), respBulk(watchEpoch), respInt(12), respNull, respNull) +
+		watchSchemaPush(watchEpoch, 13, 2, columns...)
 	s := newFakeServer(t, withHello(func(_ *fakeServer, cn net.Conn, command string) {
 		switch verbOf(command) {
 		case "DESCRIBE":
 			writeRaw(cn, describeReply("world", 1, columns))
 		case "WATCH":
-			writeRaw(cn, "+OK "+watchEpoch+" 10\r\n"+frames)
+			writeRaw(cn, watchStartReply(watchEpoch, respInt(10))+frames)
 		case "ACK":
 			commands <- command
 		case "UNWATCH":
@@ -245,7 +245,7 @@ func TestSlotCloseDiscardsAckRejections(t *testing.T) {
 		case "DESCRIBE":
 			writeRaw(cn, describeReply("world", 1, worldColumns))
 		case "WATCH":
-			writeRaw(cn, "+OK "+watchEpoch+" 10\r\n")
+			writeRaw(cn, watchStartReply(watchEpoch, respInt(10)))
 		case "UNWATCH":
 			writeRaw(cn, "-ERR INVALID_ARGUMENT rejected ACK\r\n+OK\r\n")
 		}
@@ -344,7 +344,7 @@ func TestSlotAckUint64AndConcurrentControls(t *testing.T) {
 		case "DESCRIBE":
 			writeRaw(cn, describeReply("world", 1, worldColumns))
 		case "WATCH":
-			writeRaw(cn, "+OK "+watchEpoch+" 18446744073709551615\r\n")
+			writeRaw(cn, watchStartReply(watchEpoch, "(18446744073709551615\r\n"))
 		case "ACK":
 			received <- command
 		case "UNWATCH":

@@ -66,7 +66,7 @@ func (c *Client) watchCatalog(ctx context.Context, statement string) (*Watch, er
 			var reply Reply
 			reply, err = dedicated.execOn(ctx, cn, command, statement, nil)
 			if err == nil {
-				w.start, err = parseWatchStart(reply)
+				w.start, err = parsePositionMap(reply)
 			}
 		}
 	}
