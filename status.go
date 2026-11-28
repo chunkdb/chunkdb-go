@@ -16,8 +16,9 @@ type FeatureStatus struct {
 // TableFeatureStatus reports one table's enabled storage features.
 type TableFeatureStatus struct {
 	Name string
-	// State is "ok" or "fenced"; Reason is the fence reason, nil when the
-	// table is not fenced. Both are empty for servers that do not report them.
+	// State is "ok", "fenced", or "frozen". A frozen table is fenced and
+	// its durable slots cannot advance until recovery. Reason describes the
+	// fence for fenced and frozen tables. Older servers may omit both fields.
 	State  string
 	Reason *string
 	FeatureStatus
@@ -124,7 +125,7 @@ func parseStatus(r Reply) (ServerStatus, error) {
 		}
 		table := TableFeatureStatus{Name: string(name.Bulk), FeatureStatus: features}
 		if state, exists := entry.Lookup("state"); exists {
-			if state.Kind != ReplyBulk || (string(state.Bulk) != "ok" && string(state.Bulk) != "fenced") {
+			if state.Kind != ReplyBulk || (string(state.Bulk) != "ok" && string(state.Bulk) != "fenced" && string(state.Bulk) != "frozen") {
 				return status, protocolErrorf("SHOW STATUS", "invalid table state")
 			}
 			table.State = string(state.Bulk)
@@ -135,7 +136,7 @@ func parseStatus(r Reply) (ServerStatus, error) {
 			} else if reason.Kind != ReplyNull {
 				return status, protocolErrorf("SHOW STATUS", "invalid table reason")
 			}
-			if (table.State == "fenced") != (table.Reason != nil) {
+			if (table.State != "ok") != (table.Reason != nil) {
 				return status, protocolErrorf("SHOW STATUS", "table state and reason disagree")
 			}
 		}

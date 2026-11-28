@@ -78,6 +78,9 @@ func (c *Client) CreateTable(ctx context.Context, table string, spec TableSpec, 
 	if len(spec.ChunkColumns) != 0 {
 		metadata := make([]string, 0, len(spec.ChunkColumns))
 		for _, column := range spec.ChunkColumns {
+			if column.DefaultCommitTime {
+				return requestErrorf(command, "chunk columns cannot use DEFAULT COMMIT_TIME")
+			}
 			definition, err := columnDefinition(column)
 			if err != nil {
 				return annotate(command, err)
@@ -86,7 +89,19 @@ func (c *Client) CreateTable(ctx context.Context, table string, spec TableSpec, 
 		}
 		statement += " CHUNK COLUMNS (" + strings.Join(metadata, ", ") + ")"
 	}
-	if options := optionAssignments(spec.Options); len(options) > 0 {
+	options := optionAssignments(spec.Options)
+	if spec.Options.ExpireColumn != "" {
+		if err := checkNames(command, "expiry column", spec.Options.ExpireColumn); err != nil {
+			return err
+		}
+	}
+	if spec.FollowerEpoch != "" {
+		if !validEpoch(spec.FollowerEpoch) {
+			return requestErrorf(command, "follower epoch must be 32 hex digits")
+		}
+		options = append(options, "follower = "+literal(spec.FollowerEpoch))
+	}
+	if len(options) > 0 {
 		statement += " WITH " + strings.Join(options, ", ")
 	}
 	return c.tableStatement(ctx, name, statement)
@@ -107,7 +122,12 @@ func columnDefinition(column ColumnDef) (string, error) {
 	if column.Required {
 		definition += " REQUIRED"
 	}
-	if column.Default != nil {
+	if column.DefaultCommitTime {
+		if column.Default != nil || column.Null || column.Type.Kind != ColumnUnsigned || column.Type.Size != 64 {
+			return "", requestErrorf("", "DEFAULT COMMIT_TIME requires a non-null u64 column without a literal default")
+		}
+		definition += " DEFAULT COMMIT_TIME"
+	} else if column.Default != nil {
 		value, err := normalize(column.Name, column.Type, column.Default)
 		if err != nil {
 			return "", err
@@ -137,6 +157,8 @@ func optionAssignments(options TableOptions) []string {
 	number("var_max_chunk_bytes", options.VarMaxChunkBytes)
 	number("feed_buffer_bytes", options.FeedBufferBytes)
 	number("slot_max_bytes", options.SlotMaxBytes)
+	number("max_disk_bytes", options.MaxDiskBytes)
+	text("expire_column", options.ExpireColumn)
 	return out
 }
 

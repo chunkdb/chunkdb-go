@@ -362,7 +362,7 @@ func (c *Client) connection(ctx context.Context) (*conn, error) {
 	c.active = nil
 	c.mu.Unlock()
 
-	established, err := c.dial(ctx)
+	established, err := c.dial(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -386,7 +386,7 @@ func (c *Client) connection(ctx context.Context) (*conn, error) {
 	return established, nil
 }
 
-func (c *Client) dial(ctx context.Context) (*conn, error) {
+func (c *Client) dial(ctx context.Context, backupStream bool) (*conn, error) {
 	dialCtx := ctx
 	if c.opts.connectTimeout > 0 {
 		var cancel context.CancelFunc
@@ -415,11 +415,12 @@ func (c *Client) dial(ctx context.Context) (*conn, error) {
 	}
 
 	established := &conn{
-		client:    c,
-		netConn:   netConn,
-		reader:    bufio.NewReader(netConn),
-		writer:    bufio.NewWriter(netConn),
-		writeTurn: make(chan struct{}, 1),
+		client:       c,
+		netConn:      netConn,
+		reader:       bufio.NewReader(netConn),
+		writer:       bufio.NewWriter(netConn),
+		writeTurn:    make(chan struct{}, 1),
+		backupStream: backupStream,
 	}
 	go established.readLoop()
 
@@ -677,6 +678,12 @@ func checkLimits(info *ServerInfo, command, statement string, params [][]byte) e
 }
 
 func (c *Client) execOn(ctx context.Context, established *conn, command, statement string, params [][]byte, options ...areaReplyOptions) (Reply, error) {
+	if command == "BACKUP" {
+		fields := strings.Fields(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(statement), ";")))
+		if len(fields) > 1 && strings.EqualFold(fields[1], "STREAM") {
+			return Reply{}, requestErrorf(command, "use BackupStream for streaming replies")
+		}
+	}
 	wire, err := encodeRequest(command, statement, params)
 	if err != nil {
 		return Reply{}, err
@@ -719,7 +726,7 @@ func (c *Client) execOn(ctx context.Context, established *conn, command, stateme
 			for _, param := range params {
 				total += len(param)
 			}
-			closes = foundationCloses(reply, command, total)
+			closes = foundationCloses(reply, command, total, statement)
 		}
 		if closes {
 			// The server closes the connection after this reply; requests
@@ -774,6 +781,9 @@ type conn struct {
 	termErr      error
 	watch        *Watch
 	watchStarted bool
+
+	// backupStream is immutable and marks a dedicated backup connection.
+	backupStream bool
 
 	// info is the HELLO reply; set before the connection is published.
 	info *ServerInfo
@@ -874,18 +884,26 @@ func (cn *conn) lockWrite(ctx context.Context) bool {
 func (cn *conn) unlockWrite() { <-cn.writeTurn }
 
 func (cn *conn) readLoop() {
+	backupStream := cn.backupStream
 	for {
 		// Wait for bytes before selecting the head: it is queued before its request is written.
-		if _, err := cn.reader.Peek(1); err != nil {
+		prefix, err := cn.reader.Peek(1)
+		if err != nil {
 			_ = cn.shutdown(cn.readError(err))
 			return
 		}
 		cn.mu.Lock()
 		var limits *areaReplyLimits
+		startingBackup := false
 		if len(cn.queue) != 0 {
 			limits = cn.queue[0].limits
+			startingBackup = backupStream && prefix[0] == '+' && cn.queue[0].command == backupStreamCommand
 		}
 		cn.mu.Unlock()
+		if startingBackup {
+			cn.handOffBackupStream()
+			return
+		}
 		reply, err := readReplyLimited(cn.reader, limits)
 		if err != nil {
 			_ = cn.shutdown(cn.readError(err))
@@ -895,6 +913,8 @@ func (cn *conn) readLoop() {
 		cn.mu.Lock()
 		watch := cn.watch
 		streaming := cn.watchStarted
+		areaControl := watch != nil && reply.Kind == ReplyError && len(cn.queue) > 0 &&
+			cn.queue[0].command == "WATCH AREA" && (reply.Code == CodeInvalidArgument || reply.Code == CodeRateLimited)
 		cn.mu.Unlock()
 		if reply.Kind == ReplyPush {
 			if len(reply.Array) == 0 || reply.Array[0].Kind != ReplyBulk {
@@ -911,7 +931,7 @@ func (cn *conn) readLoop() {
 			_ = cn.shutdown(protocolErrorf("", "push outside a watch"))
 			return
 		}
-		if watch != nil && (reply.Kind == ReplyPush || reply.Kind == ReplyError) {
+		if watch != nil && (reply.Kind == ReplyPush || (reply.Kind == ReplyError && !areaControl)) {
 			if reply.Kind == ReplyError && !(streaming && watch.slot != "" && reply.Code == CodeInvalidArgument) {
 				_ = cn.shutdown(replyError(PhaseResponse, "WATCH", reply))
 				return

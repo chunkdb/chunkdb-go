@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	neturl "net/url"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -152,13 +153,16 @@ func RetryClassForCode(code string) RetryClass {
 type ErrorMetadata struct {
 	Reason, Table, Column, Epoch, Stage                                    string
 	Current, Expected, Actual, Revision, ConnectionID, RetryAfterMS, Floor *uint64
+	// DISK_FULL reports Limit and either Available for the server or Used for the table.
+	Available, Used, Limit *uint64
 }
 
 const (
 	CodeConditionFailed = "CONDITION_FAILED"
-	CodeDiskFull        = "DISK_FULL"
-	CodeRateLimited     = "RATE_LIMITED"
-	CodeOutcomeUnknown  = "OUTCOME_UNKNOWN"
+	// CodeDiskFull reports a free-space floor, table byte limit, or filesystem ENOSPC.
+	CodeDiskFull       = "DISK_FULL"
+	CodeRateLimited    = "RATE_LIMITED"
+	CodeOutcomeUnknown = "OUTCOME_UNKNOWN"
 	// CodeMigrationMismatch: a recorded migration name has different statement text.
 	CodeMigrationMismatch = "MIGRATION_MISMATCH"
 	// CodeSlotBusy: a durable slot already has an active watcher.
@@ -444,13 +448,16 @@ func closesConnection(reply Reply, withParams bool) bool {
 // DELETE BLOCK on the server; a request over it closes the connection.
 const maxBlockParameterBytes = 67117056
 
+// The server allows one extra message frame at the end of a block write.
+var publishParameterSuffix = regexp.MustCompile(`(?i)\bPUBLISH[ \t]*'[a-z_][a-z0-9_.]{0,62}'[ \t]*\$[0-9]+[ \t]*;?[ \t]*$`)
+
 // foundationCloses reports an error reply after which a protocol_foundation
 // server closes the connection, judged by the code and reason key and by the
 // size of the request's parameters: PROTOCOL, BAD_REQUEST and KILLED,
 // AUTH_REQUIRED reason=user_dropped, BUSY reason=input_budget, and
 // INVALID_ARGUMENT to a SET BLOCK or DELETE BLOCK whose parameterBytes exceed
 // their bound.
-func foundationCloses(reply Reply, command string, parameterBytes int) bool {
+func foundationCloses(reply Reply, command string, parameterBytes int, statement string) bool {
 	switch reply.Code {
 	case CodeProtocol, CodeBadRequest, CodeKilled:
 		return true
@@ -459,7 +466,10 @@ func foundationCloses(reply Reply, command string, parameterBytes int) bool {
 	case CodeBusy:
 		return reply.Keys["reason"] == "input_budget"
 	case CodeInvalidArgument:
-		return (command == "SET BLOCK" || command == "DELETE BLOCK") && parameterBytes > maxBlockParameterBytes
+		if (command != "SET BLOCK" && command != "DELETE BLOCK") || parameterBytes <= maxBlockParameterBytes {
+			return false
+		}
+		return parameterBytes > maxBlockParameterBytes+maxFeedMessageBytes || !publishParameterSuffix.MatchString(statement)
 	}
 	return false
 }
@@ -473,7 +483,7 @@ var errNotExecuted = errors.New("the server did not execute the request")
 // before COMMIT, which the server rolls back when the connection closes.
 func mayApply(command string, inTransaction bool) bool {
 	switch command {
-	case "HELLO", "AUTH", "BEGIN", "ROLLBACK":
+	case "HELLO", "AUTH", "BEGIN", "ROLLBACK", "WATCH AREA", backupStreamCommand:
 		return false
 	case "COMMIT":
 		return true
@@ -533,7 +543,7 @@ func parseErrorKeys(message string) (map[string]string, string) {
 
 func errorMetadata(keys map[string]string) ErrorMetadata {
 	m := ErrorMetadata{Reason: keys["reason"], Table: keys["table"], Column: keys["column"], Epoch: keys["epoch"], Stage: keys["stage"]}
-	for key, dest := range map[string]**uint64{"current": &m.Current, "expected": &m.Expected, "actual": &m.Actual, "revision": &m.Revision, "connection_id": &m.ConnectionID, "retry_after_ms": &m.RetryAfterMS, "floor": &m.Floor} {
+	for key, dest := range map[string]**uint64{"current": &m.Current, "expected": &m.Expected, "actual": &m.Actual, "revision": &m.Revision, "connection_id": &m.ConnectionID, "retry_after_ms": &m.RetryAfterMS, "floor": &m.Floor, "available": &m.Available, "used": &m.Used, "limit": &m.Limit} {
 		if value, err := strconv.ParseUint(keys[key], 10, 64); err == nil {
 			*dest = &value
 		}

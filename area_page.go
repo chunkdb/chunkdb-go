@@ -24,6 +24,8 @@ type AreaPageOptions struct {
 	// feature.
 	Scale     int
 	Reduction Reduction
+	// Where keeps only blocks that satisfy a server condition.
+	Where *Condition
 }
 
 // AreaPageOptions3D selects one bounded three-dimensional area page.
@@ -32,6 +34,8 @@ type AreaPageOptions3D struct {
 	After     *ChunkCoord3D
 	Scale     int
 	Reduction Reduction
+	// Where keeps only blocks that satisfy a server condition.
+	Where *Condition
 }
 
 // AreaPage contains populated chunks and an unfinished page's continuation cursor.
@@ -59,6 +63,8 @@ type areaPageRequest struct {
 	limit       uint64
 	scale       int
 	reduction   Reduction
+	where       *Condition
+	blocks      bool
 }
 
 type areaResponseControl struct {
@@ -131,7 +137,7 @@ func copyAreaPageOptions3D(options AreaPageOptions3D) AreaPageOptions3D {
 }
 
 func areaPage2D(x0, y0, x1, y1 int64, radius *int64, options AreaPageOptions) areaPageRequest {
-	request := areaPageRequest{dims: 2, first: [3]int64{x0, y0}, last: [3]int64{x1, y1}, limit: options.Limit, scale: options.Scale, reduction: options.Reduction}
+	request := areaPageRequest{dims: 2, first: [3]int64{x0, y0}, last: [3]int64{x1, y1}, limit: options.Limit, scale: options.Scale, reduction: options.Reduction, where: options.Where}
 	if radius != nil {
 		r := uint64(*radius)
 		request.radius = &r
@@ -143,7 +149,7 @@ func areaPage2D(x0, y0, x1, y1 int64, radius *int64, options AreaPageOptions) ar
 	return request
 }
 func areaPage3D(x0, y0, z0, x1, y1, z1 int64, radius *int64, options AreaPageOptions3D) areaPageRequest {
-	request := areaPageRequest{dims: 3, first: [3]int64{x0, y0, z0}, last: [3]int64{x1, y1, z1}, limit: options.Limit, scale: options.Scale, reduction: options.Reduction}
+	request := areaPageRequest{dims: 3, first: [3]int64{x0, y0, z0}, last: [3]int64{x1, y1, z1}, limit: options.Limit, scale: options.Scale, reduction: options.Reduction, where: options.Where}
 	if radius != nil {
 		r := uint64(*radius)
 		request.radius = &r
@@ -164,7 +170,7 @@ func (r areaPageRequest) valid() error {
 			return requestErrorf("GET AREA", "endpoints must be ordered")
 		}
 	}
-	if r.after != nil && !r.contains(*r.after) {
+	if !r.blocks && r.after != nil && !r.contains(*r.after) {
 		return requestErrorf("GET AREA", "cursor is outside the selector")
 	}
 	return nil
@@ -393,14 +399,22 @@ func (tx *Tx) areaInfo(context.Context) (*ServerInfo, error) {
 }
 
 func getAreaPage(ctx context.Context, s session, table string, request areaPageRequest, columns []string) (AreaPage3D, error) {
+	command := "GET AREA"
+	if request.blocks {
+		command = "GET BLOCKS"
+	}
 	if err := request.valid(); err != nil {
 		return AreaPage3D{}, err
 	}
-	name, err := s.tableName("GET AREA", table)
+	condition, err := conditionText(command, request.where)
 	if err != nil {
 		return AreaPage3D{}, err
 	}
-	if err := checkNames("GET AREA", "column", columns...); err != nil {
+	name, err := s.tableName(command, table)
+	if err != nil {
+		return AreaPage3D{}, err
+	}
+	if err := checkNames(command, "column", columns...); err != nil {
 		return AreaPage3D{}, err
 	}
 	info, err := s.areaInfo(ctx)
@@ -413,6 +427,9 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 	}
 	if !info.Supports("area_paging") {
 		return AreaPage3D{}, requestErrorf("GET AREA", "the server does not support area_paging")
+	}
+	if (request.blocks || request.where != nil) && !info.Supports("block_selection") {
+		return AreaPage3D{}, requestErrorf(command, "the server does not support block_selection")
 	}
 	if scale != "" && !info.Supports("area_scale") {
 		return AreaPage3D{}, requestErrorf("GET AREA", "the server does not support area_scale")
@@ -441,13 +458,34 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 			return AreaPage3D{}, &staleSchemaError{err: err, local: true}
 		}
 		names := columnNames(schema, indexes)
-		statement := "GET AREA " + request.clause() + " FROM " + name + columnsClause(names) + " LIMIT " + strconv.FormatUint(limit, 10)
+		replyRequest := request
+		if request.blocks {
+			for i, side := range [3]int{schema.ChunkWidth, schema.ChunkHeight, schema.ChunkDepth} {
+				if i == request.dims {
+					break
+				}
+				replyRequest.first[i], _ = floorDivMod(request.first[i], int64(side))
+				replyRequest.last[i], _ = floorDivMod(request.last[i], int64(side))
+			}
+			replyRequest.blocks = false
+			if err := replyRequest.valid(); err != nil {
+				return AreaPage3D{}, err
+			}
+		}
+		statement := command + " " + request.clause() + " FROM " + name + columnsClause(names) + " LIMIT " + strconv.FormatUint(limit, 10)
 		if request.after != nil {
 			statement += " AFTER " + areaPointText(*request.after, request.dims)
 		}
-		statement += " WITH SCHEMA" + scale
+		statement += " WITH SCHEMA" + scale + condition
+		var params [][]byte
+		if request.where != nil {
+			params, err = encodeArgs(command, schema, request.where.Args)
+			if err != nil {
+				return AreaPage3D{}, err
+			}
+		}
 		var responseControl *areaResponseControl
-		reply, err := s.call(ctx, statement, nil, areaReplyOptions{knownShape: true, page: true, withSchema: true, limit: limit, response: &responseControl})
+		reply, err := s.call(ctx, statement, params, areaReplyOptions{knownShape: true, page: true, withSchema: true, limit: limit, response: &responseControl})
 		if err != nil {
 			if isStaleInvalidArgument(err) {
 				return AreaPage3D{}, &staleSchemaError{err: err}
@@ -465,7 +503,7 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 			if version != schema.Version {
 				return AreaPage3D{}, &staleSchemaError{err: protocolErrorf("GET AREA", "schema version changed during read")}
 			}
-			rows, more, after, err := validateAreaPage(reply.Array[1], request, limits.maxChunks, responseControl.checkpoint)
+			rows, more, after, err := validateAreaPage(reply.Array[1], replyRequest, limits.maxChunks, responseControl.checkpoint)
 			if err != nil {
 				return AreaPage3D{}, err
 			}
@@ -490,7 +528,7 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 			return page, nil
 		})
 	})
-	return result, annotate("GET AREA", err)
+	return result, annotate(command, err)
 }
 
 func areaPageAs2D(page AreaPage3D, err error) (AreaPage, error) {

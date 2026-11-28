@@ -14,6 +14,7 @@ type ServerLimits struct {
 	MaxAreaChunks, MaxAreaResponseBytes              uint64
 	TxnMaxWrittenChunks, TxnMaxReadChunks            uint64
 	MaxWatches, MaxReturningRows, MaxExpressionNodes uint64
+	MaxMessageBytes                                  uint64
 }
 
 // Supports reports a protocol capability advertised by the server.
@@ -197,6 +198,13 @@ func parseHelloExtensions(reply Reply, info *ServerInfo) error {
 				return bad("limits " + key)
 			}
 			*target = n
+		}
+		if value, exists := limits.Lookup("max_message_bytes"); exists {
+			n, ok := value.Uint64()
+			if !ok || n == 0 {
+				return bad("limits max_message_bytes")
+			}
+			info.Limits.MaxMessageBytes = n
 		}
 	} else if required {
 		return bad("limits")

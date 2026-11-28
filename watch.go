@@ -15,8 +15,8 @@ type Area struct{ CX0, CY0, CX1, CY1 int64 }
 // Area3D is an inclusive box of three-dimensional chunk coordinates.
 type Area3D struct{ CX0, CY0, CZ0, CX1, CY1, CZ1 int64 }
 
-// Position identifies a point in a table's change stream.
-// Epoch identifies the table's lifetime; Revision orders committed changes within it.
+// Position identifies a point in a table or catalog change stream.
+// Epoch identifies the stream's lifetime and Revision orders changes within it.
 type Position struct {
 	Epoch    string
 	Revision uint64
@@ -31,7 +31,7 @@ type WatchOptions struct {
 	Area3D *Area3D
 	// Areas selects up to 64 two-dimensional areas; a change inside any of
 	// them is delivered. It adds to Area. A slot watch accepts several
-	// areas only when each repeats the slot area.
+	// areas only when they match the slot’s areas, in any order and with repeats.
 	Areas []Area
 	// Areas3D is the three-dimensional form of Areas and adds to Area3D.
 	Areas3D []Area3D
@@ -78,6 +78,7 @@ type ChangeEvent struct {
 	Tag           []byte
 	Txn           *uint64
 	ChunkChanges  []ChunkChange
+	Messages      []Message
 }
 
 func (e *ChangeEvent) GetPosition() Position { return e.Position }
@@ -601,6 +602,68 @@ func (w *Watch) bindProjectionSchema(epoch string, columns []Column) {
 		ids[i] = column.ID
 	}
 	w.columnIDs, w.columnEpoch = ids, epoch
+}
+
+// ReplaceAreas replaces the areas of an open two-dimensional table watch.
+// Keep calling Next concurrently so that pushes for the old areas can drain.
+// The returned position marks the transition to the new areas.
+func (w *Watch) ReplaceAreas(ctx context.Context, areas ...Area) (Position, error) {
+	return w.replaceAreas(ctx, areas, nil)
+}
+
+// ReplaceAreas3D is [Watch.ReplaceAreas] for a three-dimensional table.
+func (w *Watch) ReplaceAreas3D(ctx context.Context, areas ...Area3D) (Position, error) {
+	return w.replaceAreas(ctx, nil, areas)
+}
+
+func (w *Watch) replaceAreas(ctx context.Context, areas []Area, areas3D []Area3D) (Position, error) {
+	const command = "WATCH AREA"
+	if w.catalog || w.slot != "" {
+		return Position{}, requestErrorf(command, "requires a table watch without a slot")
+	}
+	if len(areas)+len(areas3D) == 0 {
+		return Position{}, requestErrorf(command, "requires at least one area")
+	}
+	clause, err := feedFilterClause(command, areas, areas3D, nil, false, false)
+	if err != nil {
+		return Position{}, err
+	}
+	if !w.conn.info.Supports("watch_area_replace") {
+		return Position{}, requestErrorf(command, "the server does not support watch_area_replace")
+	}
+	statement := "WATCH" + clause
+	if err := checkLimits(w.conn.info, command, statement, nil); err != nil {
+		return Position{}, err
+	}
+	select {
+	case w.controlGate <- struct{}{}:
+	case <-ctx.Done():
+		return Position{}, timeoutErrorf(command, ctx.Err(), "%s", ctx.Err())
+	case <-w.closing:
+		return Position{}, closedError(command)
+	}
+	defer func() { <-w.controlGate }()
+	controlCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopClose := context.AfterFunc(w.ackContext, cancel)
+	defer stopClose()
+	if err := controlCtx.Err(); err != nil {
+		return Position{}, timeoutErrorf(command, err, "%s", err)
+	}
+	select {
+	case <-w.closing:
+		return Position{}, closedError(command)
+	default:
+	}
+	reply, err := w.client.execOn(controlCtx, w.conn, command, statement, nil)
+	if err != nil {
+		return Position{}, err
+	}
+	position, err := parsePositionMap(reply)
+	if err != nil {
+		_ = w.conn.shutdown(err)
+	}
+	return position, err
 }
 
 // Ack acknowledges applied work on a slot watch.

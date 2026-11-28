@@ -50,7 +50,7 @@ tile: 6
 - Watch returns when the subscription is ready; later writes are observable.
 - Area bounds are inclusive chunk coordinates; you need READ on the table.
 - Area3D supplies all six bounds for a three-dimensional table and cannot be combined with Area.
-- `Areas` and `Areas3D` add more areas, up to 64 in all; a change inside any of them is delivered. A slot watch accepts several only when each repeats the slot area.
+- `Areas` and `Areas3D` add more areas, up to 64 in all; a change inside any of them is delivered. A slot watch can inherit the stored areas or specify the same set in any order, including repeats.
 - `ChangeEvent.Blocks` has Before and After records; nil means absence, while a nil field means NULL.
 - Columns selects block fields in its declared order; chunk metadata remains complete. A name the table does not have is refused before WATCH is sent.
 - Projections follow column IDs within an epoch; a replacement table resolves the requested names again unless a schema event supplies its projection.
@@ -80,8 +80,12 @@ Persist that position before acknowledging it.
 Unknown push kinds are fully decoded and ignored without consuming an ordinary reply or advancing acknowledgements.
 Known event prefixes accept trailing extensions while validating their known fields.
 
+For a table watch without a slot, call `ReplaceAreas` or `ReplaceAreas3D` to switch filters. Keep a goroutine calling `Next` while replacing areas. Pushes for the old areas drain before the replacement reply. The returned position marks the transition.
+
+`WithPublish` attaches a message to SET BLOCK, DELETE BLOCK or SET CHUNK. It requires the table’s `messages` feature. The write takes a revision even if its data are unchanged. For transaction chunk writes, use the `Tx.SetChunkWithOptions` family. COMMIT publishes the staged message, and each transaction may publish one message.
+
 ChangeEvent exposes nullable Tag and Txn, plus ChunkChanges for chunk-column rows.
-ChunksEvent carries raw forms or nil deletion forms.
+ChunksEvent carries raw forms or nil deletion forms. Both event types expose published channel and payload pairs in `Messages`.
 Txn is a nullable exact uint64; empty tags remain distinct from nil tags.
 
 A fully written ChunksEvent returned by Next is ACK-eligible like a ChangeEvent.

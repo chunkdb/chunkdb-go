@@ -224,8 +224,11 @@ History below RetainedDeletionFloor returns RESYNC_REQUIRED with reason=history_
 WithData supplies decoded forms, and Deleted distinguishes a tombstone from a live form.
 Deleted is nil without WithData, because version-only entries do not report whether they were deleted.
 Columns requires WithData and preserves complete chunk metadata.
-Where keeps only matching blocks: a page can hold fewer chunks than Limit, or none, so continue after the page's After while More is true.
-With Since, Where needs WithData, and a changed chunk without a matching block reports Deleted.
+Set `Selector` to an `Area` or `Around` to narrow a scan in chunk coordinates, or to `Blocks` to clip it in block coordinates. Use the corresponding three-dimensional selector on a 3D table.
+Where and Blocks keep only matching blocks. Continue from the returned After while More is true, including when the page is empty.
+With Since, these filters need WithData, and a changed chunk inside the selection without a matching block reports Deleted.
+
+Use `GetBlocksPage` or `GetBlocksPage3D` to read clipped forms. Their limits count chunks and their cursors use chunk coordinates. Set `AreaPageOptions.Where` or `AreaPageOptions3D.Where` to filter blocks in any GET AREA or GET BLOCKS page. For aggregates over a block range, use `ChunkSelector.Blocks` or `Blocks3D`.
 Ordinary scans omit tombstones, while GET CHUNK still returns their retained empty form and version.
 The client refreshes schemas after its own table changes and when a typed write detects stale column sizes.
 `SetChunk` re-encodes once after a schema mismatch; `SetChunkRaw` returns `SchemaMismatchError`.
@@ -236,7 +239,10 @@ Use a client that knows every column type to write those forms.
 Coordinates use `int64`; block methods count blocks, while chunk, area, and scan methods count chunks.
 Read request limits through `client.ServerInfo()`.
 `TableOptions.FeedBufferBytes` and `SlotMaxBytes` set positive per-table byte budgets.
-Zero uses server defaults, normally 64 MiB and 1 GiB; `Describe` reports effective values.
+Zero uses server defaults, normally 64 MiB and 1 GiB. `Describe` reports effective values.
+Use `TableOptions.MaxDiskBytes` on creation and `SetMaxDiskBytes` to change it. A zero limit removes the table cap.
+Use `ColumnDef.DefaultCommitTime` on a non-null `u64` block column, or set it with `SetColumnDefaultCommitTime`. Commits stamp the column when they create a block or change another value and the write leaves the timestamp unchanged or omitted.
+Set `TableOptions.ExpireColumn` on creation or call `SetExpiryColumn` to select the `u64` block column with expiry timestamps in Unix milliseconds. NULL and zero timestamps never expire. An empty column disables expiry.
 
 Use [Migrations](OPERATIONS.md) for repeatable schema setup.
 See the [package reference](https://pkg.go.dev/github.com/chunkdb/chunkdb-go/v2) for method arguments.

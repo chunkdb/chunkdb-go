@@ -74,7 +74,7 @@ Rebuild your consumer state, drop the lost slot, and create it again before resu
 
 See [Change feed](CHANGE_FEED.md) for events and [server recovery](https://github.com/chunkdb/chunkdb/blob/main/docs/FEED_RESUME.md) for lost slots.
 
-`CreateSlotWithOptions` persists Area or Area3D, Columns, NoBefore and Chunks filters.
+`CreateSlotWithOptions` persists Area, Areas, Area3D or Areas3D along with Columns, NoBefore and Chunks filters. Use up to 64 areas with the same dimensionality.
 Area3D uses explicit three-axis lower and upper corners; supplying both area forms is refused before sending.
 Omitted watch filters inherit the slot's filters; explicitly supplied filters must match.
 Changing filters requires a different slot, and IfNotExists also checks the existing filters.
@@ -100,7 +100,7 @@ Owner is shown to that user, to users who manage users and to everyone on a serv
 Peer is the attached watch's client endpoint when visible to the caller. LastAckMS is the time since that watch's last accepted ACK, or nil before its first ACK. Both are nil when the slot is unattached or the server omits these fields.
 Filters.Columns aligns current display names with stable ColumnIDs; a dropped column keeps its ID and has a nil name.
 A rename changes the display name without changing that persisted identity.
-Area stores lower coordinates followed by upper coordinates, with its length determined by dimensions.
+`Filters.Areas` contains distinct areas in coordinate order. Each stores lower coordinates followed by upper coordinates. `Filters.Area` holds the bounds only when the slot has one area.
 
 Unknown loss reasons remain diagnostic strings.
 A nil Filters value identifies a legacy response without the added metadata; nil projection lists within Filters mean all columns.

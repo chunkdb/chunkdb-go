@@ -61,17 +61,35 @@ func (tx *Tx) GetChunkRaw3D(ctx context.Context, table string, x, y, z int64, co
 
 // SetChunk3D stages a complete chunk replacement for COMMIT.
 func (tx *Tx) SetChunk3D(ctx context.Context, table string, x, y, z int64, chunk *Chunk) error {
+	return tx.SetChunk3DWithOptions(ctx, table, x, y, z, chunk)
+}
+
+// SetChunk3DWithOptions stages the write with an optional [WithPublish] message.
+func (tx *Tx) SetChunk3DWithOptions(ctx context.Context, table string, x, y, z int64, chunk *Chunk, opts ...WriteOption) error {
+	clause, err := txChunkClause(opts)
+	if err != nil {
+		return err
+	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	reply, err := setChunk(ctx, tx, table, x, y, chunk, "", z)
+	reply, err := setChunk(ctx, tx, table, x, y, chunk, clause, z)
 	return expectNoVersion(reply, err, "SET CHUNK")
 }
 
 // SetChunkRaw3D stages a complete opaque chunk form for COMMIT.
 func (tx *Tx) SetChunkRaw3D(ctx context.Context, table string, x, y, z int64, form []byte) error {
+	return tx.SetChunkRaw3DWithOptions(ctx, table, x, y, z, form)
+}
+
+// SetChunkRaw3DWithOptions stages the write with an optional [WithPublish] message.
+func (tx *Tx) SetChunkRaw3DWithOptions(ctx context.Context, table string, x, y, z int64, form []byte, opts ...WriteOption) error {
+	clause, err := txChunkClause(opts)
+	if err != nil {
+		return err
+	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	reply, err := setChunkRaw(ctx, tx, table, x, y, form, "", z)
+	reply, err := setChunkRaw(ctx, tx, table, x, y, form, clause, z)
 	return expectNoVersion(reply, err, "SET CHUNK")
 }
 

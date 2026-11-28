@@ -33,6 +33,7 @@ type ChunksEvent struct {
 	User          *string
 	SchemaVersion uint64
 	Chunks        []ChunkFrame
+	Messages      []Message
 	Tag           []byte
 	Txn           *uint64
 }
@@ -241,6 +242,14 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 		if len(a) < minimum {
 			return bad()
 		}
+		var messages []Message
+		if len(a) > minimum && w.conn != nil && w.conn.info.Supports("messages") {
+			var err error
+			messages, err = parseMessages(a[minimum])
+			if err != nil {
+				return nil, err
+			}
+		}
 		ms, ok := a[3].Uint64()
 		if !ok {
 			return bad()
@@ -298,7 +307,7 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 				}
 				frames = append(frames, frame)
 			}
-			return &ChunksEvent{Position: pos, CommitTimeMs: ms, User: user, SchemaVersion: version, Chunks: frames, Tag: tag, Txn: txn}, nil
+			return &ChunksEvent{Position: pos, CommitTimeMs: ms, User: user, SchemaVersion: version, Chunks: frames, Messages: messages, Tag: tag, Txn: txn}, nil
 		}
 		blocks := make([]BlockChange, 0, len(a[6].Array))
 		for _, entry := range a[6].Array {
@@ -363,7 +372,7 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 			}
 			changes = append(changes, change)
 		}
-		return &ChangeEvent{Position: pos, CommitTimeMs: ms, User: user, SchemaVersion: version, Blocks: blocks, Tag: tag, Txn: txn, ChunkChanges: changes}, nil
+		return &ChangeEvent{Position: pos, CommitTimeMs: ms, User: user, SchemaVersion: version, Blocks: blocks, Tag: tag, Txn: txn, ChunkChanges: changes, Messages: messages}, nil
 	case "catalog":
 		if len(a) < 7 || a[5].Kind != ReplyArray {
 			return bad()

@@ -8,7 +8,7 @@ import (
 
 func normalizedFormValue(column Column, raw any) (any, error) {
 	if raw == nil && !column.Null {
-		if column.Required && column.Default == nil {
+		if column.Required && column.Default == nil && !column.DefaultCommitTime {
 			return nil, requestErrorf("SET CHUNK", "column %s is REQUIRED", column.Name)
 		}
 		raw = column.Default

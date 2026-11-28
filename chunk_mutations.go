@@ -36,7 +36,7 @@ func (c *Client) SetChunkColumns3D(ctx context.Context, table string, x, y, z in
 	return versionOf(reply, "SET CHUNK")
 }
 
-func setChunkColumns(ctx context.Context, s session, table string, x, y int64, columns []string, chunk *Chunk, clause string, z ...int64) (Reply, error) {
+func setChunkColumns(ctx context.Context, s session, table string, x, y int64, columns []string, chunk *Chunk, clause blockClause, z ...int64) (Reply, error) {
 	const command = "SET CHUNK"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -58,7 +58,7 @@ func setChunkColumns(ctx context.Context, s session, table string, x, y int64, c
 		if err != nil {
 			return Reply{}, err
 		}
-		reply, err := s.call(ctx, "SET CHUNK "+coordinatePoint(x, y, z...)+" IN "+name+columnsClause(columns)+" $1"+clause, [][]byte{form})
+		reply, err := callPublished(ctx, s, "SET CHUNK "+coordinatePoint(x, y, z...)+" IN "+name+columnsClause(columns)+" $1"+clause.text, [][]byte{form}, clause.publish)
 		if errors.Is(err, ErrSchemaMismatch) || isStaleInvalidArgument(err) {
 			return Reply{}, &staleSchemaError{err: err}
 		}
@@ -93,7 +93,7 @@ func (c *Client) SetChunkMetadata3D(ctx context.Context, table string, x, y, z i
 	return versionOf(reply, "SET CHUNK")
 }
 
-func setChunkMetadata(ctx context.Context, s session, table string, x, y int64, values Record, clause string, z ...int64) (Reply, error) {
+func setChunkMetadata(ctx context.Context, s session, table string, x, y int64, values Record, clause blockClause, z ...int64) (Reply, error) {
 	const command = "SET CHUNK"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -128,8 +128,8 @@ func setChunkMetadata(ctx context.Context, s session, table string, x, y int64, 
 			}
 			statement.WriteString(name + " = $" + strconv.Itoa(i+1))
 		}
-		statement.WriteString(clause)
-		reply, err := s.call(ctx, statement.String(), parameters)
+		statement.WriteString(clause.text)
+		reply, err := callPublished(ctx, s, statement.String(), parameters, clause.publish)
 		if isStaleInvalidArgument(err) || errors.Is(err, ErrSchemaMismatch) {
 			return Reply{}, &staleSchemaError{err: err}
 		}
@@ -143,33 +143,69 @@ func setChunkMetadata(ctx context.Context, s session, table string, x, y int64, 
 
 // SetChunkColumns stages selected block columns while preserving metadata.
 func (tx *Tx) SetChunkColumns(ctx context.Context, table string, x, y int64, columns []string, chunk *Chunk) error {
+	return tx.SetChunkColumnsWithOptions(ctx, table, x, y, columns, chunk)
+}
+
+// SetChunkColumnsWithOptions stages the write with an optional [WithPublish] message.
+func (tx *Tx) SetChunkColumnsWithOptions(ctx context.Context, table string, x, y int64, columns []string, chunk *Chunk, opts ...WriteOption) error {
+	clause, err := txChunkClause(opts)
+	if err != nil {
+		return err
+	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	reply, err := setChunkColumns(ctx, tx, table, x, y, columns, chunk, "")
+	reply, err := setChunkColumns(ctx, tx, table, x, y, columns, chunk, clause)
 	return expectNoVersion(reply, err, "SET CHUNK")
 }
 
 // SetChunkColumns3D stages selected three-dimensional block columns.
 func (tx *Tx) SetChunkColumns3D(ctx context.Context, table string, x, y, z int64, columns []string, chunk *Chunk) error {
+	return tx.SetChunkColumns3DWithOptions(ctx, table, x, y, z, columns, chunk)
+}
+
+// SetChunkColumns3DWithOptions stages the write with an optional [WithPublish] message.
+func (tx *Tx) SetChunkColumns3DWithOptions(ctx context.Context, table string, x, y, z int64, columns []string, chunk *Chunk, opts ...WriteOption) error {
+	clause, err := txChunkClause(opts)
+	if err != nil {
+		return err
+	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	reply, err := setChunkColumns(ctx, tx, table, x, y, columns, chunk, "", z)
+	reply, err := setChunkColumns(ctx, tx, table, x, y, columns, chunk, clause, z)
 	return expectNoVersion(reply, err, "SET CHUNK")
 }
 
 // SetChunkMetadata stages chunk-column updates for COMMIT.
 func (tx *Tx) SetChunkMetadata(ctx context.Context, table string, x, y int64, values Record) error {
+	return tx.SetChunkMetadataWithOptions(ctx, table, x, y, values)
+}
+
+// SetChunkMetadataWithOptions stages the write with an optional [WithPublish] message.
+func (tx *Tx) SetChunkMetadataWithOptions(ctx context.Context, table string, x, y int64, values Record, opts ...WriteOption) error {
+	clause, err := txChunkClause(opts)
+	if err != nil {
+		return err
+	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	reply, err := setChunkMetadata(ctx, tx, table, x, y, values, "")
+	reply, err := setChunkMetadata(ctx, tx, table, x, y, values, clause)
 	return expectNoVersion(reply, err, "SET CHUNK")
 }
 
 // SetChunkMetadata3D stages three-dimensional chunk-column updates.
 func (tx *Tx) SetChunkMetadata3D(ctx context.Context, table string, x, y, z int64, values Record) error {
+	return tx.SetChunkMetadata3DWithOptions(ctx, table, x, y, z, values)
+}
+
+// SetChunkMetadata3DWithOptions stages the write with an optional [WithPublish] message.
+func (tx *Tx) SetChunkMetadata3DWithOptions(ctx context.Context, table string, x, y, z int64, values Record, opts ...WriteOption) error {
+	clause, err := txChunkClause(opts)
+	if err != nil {
+		return err
+	}
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	reply, err := setChunkMetadata(ctx, tx, table, x, y, values, "", z)
+	reply, err := setChunkMetadata(ctx, tx, table, x, y, values, clause, z)
 	return expectNoVersion(reply, err, "SET CHUNK")
 }
 

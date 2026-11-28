@@ -143,6 +143,7 @@ type writeOptions struct {
 	ifAbsent  bool
 	condition *string
 	args      []Arg
+	publish   *Message
 }
 
 // IfVersion makes a write conditional: it applies only while the chunk is
@@ -184,6 +185,10 @@ type TableOptions struct {
 	FeedBufferBytes uint64
 	// SlotMaxBytes is the table's durable-slot retained byte budget.
 	SlotMaxBytes uint64
+	// MaxDiskBytes caps the bytes in table files; zero leaves it unset.
+	MaxDiskBytes uint64
+	// ExpireColumn names the u64 block column that holds expiry times.
+	ExpireColumn string
 }
 
 // ColumnDef is a column of [TableSpec] or [Client.AddColumn].
@@ -197,6 +202,9 @@ type ColumnDef struct {
 	// Default is the value a new block takes when it does not give one; nil
 	// means none. It takes the Go types [EncodeValue] lists.
 	Default any
+	// DefaultCommitTime stamps a non-null u64 block column on commit.
+	// It excludes Default.
+	DefaultCommitTime bool
 }
 
 // TableSpec describes a new table for [Client.CreateTable].
@@ -216,6 +224,8 @@ type TableSpec struct {
 	LargeHeight int
 	LargeDepth  int
 	Options     TableOptions
+	// FollowerEpoch creates a follower with this primary table epoch.
+	FollowerEpoch string
 }
 
 // Conversion is how [Client.AlterColumnType] converts stored values that the

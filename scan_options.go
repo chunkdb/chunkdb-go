@@ -9,9 +9,11 @@ import (
 
 // ScanOptions selects a two-dimensional page and optional retained changes.
 type ScanOptions struct {
-	After *ChunkCoord
-	Limit int
-	Since *uint64
+	// Selector optionally restricts the scan to Area, Around or Blocks.
+	Selector *ChunkSelector
+	After    *ChunkCoord
+	Limit    int
+	Since    *uint64
 	// Where keeps only the blocks for which the condition is true. Without
 	// Since, only chunks with a matching block are listed; with Since,
 	// which then needs WithData, a changed chunk without a match has a nil
@@ -26,6 +28,8 @@ type ScanOptions struct {
 
 // ScanOptions3D selects a three-dimensional page and optional retained changes.
 type ScanOptions3D struct {
+	// Selector optionally restricts the scan to Area3D, Around3D or Blocks3D.
+	Selector *ChunkSelector
 	After    *ChunkCoord3D
 	Limit    int
 	Since    *uint64
@@ -57,9 +61,9 @@ type ScannedChunk3D struct {
 type ChunkScanPage struct {
 	Chunks []ScannedChunk
 	More   bool
-	// After is the last chunk a page with Where visited, kept or not; pass it
-	// as the next page's After while More is true. It is nil without Where
-	// and when More is false.
+	// After is the last position visited by a scan with Where or Blocks.
+	// Pass it as the next page's After while More is true. For other scans,
+	// continue from the last chunk in Chunks.
 	After                 *ChunkCoord
 	Epoch                 string
 	Position              *uint64
@@ -93,7 +97,7 @@ func scanChunks2D(ctx context.Context, s session, table string, opts ScanOptions
 	if opts.After != nil {
 		after = []int64{opts.After.CX, opts.After.CY}
 	}
-	page, err := scanChunksChecked(ctx, s, table, 2, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where)
+	page, err := scanChunksChecked(ctx, s, table, 2, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector)
 	if err != nil {
 		return ChunkScanPage{}, err
 	}
@@ -115,7 +119,7 @@ func scanChunks3D(ctx context.Context, s session, table string, opts ScanOptions
 	if opts.After != nil {
 		after = []int64{opts.After.CX, opts.After.CY, opts.After.CZ}
 	}
-	return scanChunksChecked(ctx, s, table, 3, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where)
+	return scanChunksChecked(ctx, s, table, 3, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector)
 }
 
 // ScanChunksWithOptions reads one page from a read-only transaction's
@@ -147,7 +151,7 @@ func (c *Client) ScanChunks3D(ctx context.Context, table string, after *ChunkCoo
 	return result, nil
 }
 
-func scanChunksChecked(ctx context.Context, s session, table string, dims int, after []int64, limit int, since *uint64, data bool, columns []string, expectedEpoch string, where *Condition) (ChunkScanPage3D, error) {
+func scanChunksChecked(ctx context.Context, s session, table string, dims int, after []int64, limit int, since *uint64, data bool, columns []string, expectedEpoch string, where *Condition, selector *ChunkSelector) (ChunkScanPage3D, error) {
 	const command = "SCAN CHUNKS"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -163,8 +167,21 @@ func scanChunksChecked(ctx context.Context, s session, table string, dims int, a
 	if err != nil {
 		return ChunkScanPage3D{}, err
 	}
-	if where != nil && since != nil && !data {
-		return ChunkScanPage3D{}, requestErrorf(command, "WHERE with SINCE needs WITH DATA")
+	var selection string
+	filtered := where != nil
+	if selector != nil {
+		if selector.Chunk != nil || selector.Chunk3D != nil || selector.dims() != dims {
+			return ChunkScanPage3D{}, requestErrorf(command, "select an area, ball or block range with the scan's dimensionality")
+		}
+		selection, err = selector.clause(command)
+		if err != nil {
+			return ChunkScanPage3D{}, err
+		}
+		filtered = filtered || selector.Blocks != nil || selector.Blocks3D != nil
+		selection = " " + selection
+	}
+	if filtered && since != nil && !data {
+		return ChunkScanPage3D{}, requestErrorf(command, "WHERE or BLOCKS with SINCE needs WITH DATA")
 	}
 	if expectedEpoch != "" && !validEpoch(expectedEpoch) {
 		return ChunkScanPage3D{}, requestErrorf(command, "invalid table epoch")
@@ -180,7 +197,7 @@ func scanChunksChecked(ctx context.Context, s session, table string, dims int, a
 		if _, err := formColumns(schema, columns); err != nil {
 			return ChunkScanPage3D{}, &staleSchemaError{err: err, local: true}
 		}
-		statement := "SCAN CHUNKS FROM " + name
+		statement := "SCAN CHUNKS FROM " + name + selection
 		if after != nil {
 			statement += " AFTER"
 			for _, axis := range after {
@@ -208,7 +225,7 @@ func scanChunksChecked(ctx context.Context, s session, table string, dims int, a
 		if err != nil {
 			return ChunkScanPage3D{}, err
 		}
-		return decodeScanPage(schema, reply, dims, after, limit, since, data, columns, expectedEpoch, where != nil)
+		return decodeScanPage(schema, reply, dims, after, limit, since, data, columns, expectedEpoch, filtered)
 	})
 	return page, annotate(command, err)
 }

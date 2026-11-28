@@ -1,11 +1,15 @@
 package chunkdb
 
+import "slices"
+
 // SlotFilters reports persisted identity separately from current display names.
-// Area has lower coordinates followed by upper coordinates; nil means no area.
+// Each area has lower coordinates followed by upper coordinates. Area is set
+// when there is exactly one area. Areas contains all distinct areas in server order.
 // Columns and ColumnIDs are both nil for all columns. A nil name retains the
 // position of a dropped ID; IDs never change when a column is renamed.
 type SlotFilters struct {
 	Area             []int64
+	Areas            [][]int64
 	Columns          []*string
 	ColumnIDs        []uint64
 	NoBefore, Chunks bool
@@ -29,23 +33,40 @@ func parseSlotFilters(r Reply) (*SlotFilters, error) {
 		return bad()
 	}
 	if area.Kind != ReplyNull {
-		if area.Kind != ReplyArray || len(area.Array) < 4 || len(area.Array)%2 != 0 {
+		filters.Area = parseSlotArea(area)
+		if filters.Area == nil {
 			return bad()
 		}
-		filters.Area = make([]int64, len(area.Array))
-		for i, value := range area.Array {
-			n, ok := value.Int64()
-			if !ok {
+	}
+	areas, hasAreas := r.Lookup("areas")
+	if !hasAreas {
+		if filters.Area != nil {
+			filters.Areas = [][]int64{slices.Clone(filters.Area)}
+		}
+	} else if areas.Kind == ReplyArray {
+		if len(areas.Array) == 0 || len(areas.Array) > 64 {
+			return bad()
+		}
+		filters.Areas = make([][]int64, 0, len(areas.Array))
+		for _, item := range areas.Array {
+			bounds := parseSlotArea(item)
+			if bounds == nil {
 				return bad()
 			}
-			filters.Area[i] = n
-		}
-		dims := len(filters.Area) / 2
-		for i := range dims {
-			if filters.Area[i] > filters.Area[dims+i] {
-				return bad()
+			if n := len(filters.Areas); n != 0 {
+				previous := filters.Areas[n-1]
+				if len(previous) != len(bounds) || slices.Compare(previous, bounds) >= 0 {
+					return bad()
+				}
 			}
+			filters.Areas = append(filters.Areas, bounds)
 		}
+		if (len(filters.Areas) == 1 && !slices.Equal(filters.Area, filters.Areas[0])) ||
+			(len(filters.Areas) > 1 && filters.Area != nil) {
+			return bad()
+		}
+	} else if areas.Kind != ReplyNull || filters.Area != nil {
+		return bad()
 	}
 	names, hasNames := r.Lookup("columns")
 	ids, hasIDs := r.Lookup("column_ids")
@@ -87,4 +108,25 @@ func parseSlotFilters(r Reply) (*SlotFilters, error) {
 		*target = value.Bool
 	}
 	return filters, nil
+}
+
+func parseSlotArea(r Reply) []int64 {
+	if r.Kind != ReplyArray || (len(r.Array) != 4 && len(r.Array) != 6) {
+		return nil
+	}
+	area := make([]int64, len(r.Array))
+	for i, value := range r.Array {
+		n, ok := value.Int64()
+		if !ok {
+			return nil
+		}
+		area[i] = n
+	}
+	dims := len(area) / 2
+	for i := range dims {
+		if area[i] > area[dims+i] {
+			return nil
+		}
+	}
+	return area
 }
