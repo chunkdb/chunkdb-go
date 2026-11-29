@@ -278,35 +278,40 @@ func TestTransactionRetriesWrappedStatementConflict(t *testing.T) {
 }
 
 func TestTransactionRetryLimit(t *testing.T) {
-	server, state := newTxServer(t)
-	state.commits = slices.Repeat([]string{conflictReply}, 10)
-	client := newTestClient(t, server, nil)
-
 	for _, tc := range []struct {
+		name     string
 		opts     []TxOption
 		attempts int
 	}{
-		{[]TxOption{TxRetries(2)}, 3},
-		{[]TxOption{TxRetries(0)}, 1},
-		{nil, DefaultTxRetries + 1},
+		{"explicit", []TxOption{TxRetries(2)}, 3},
+		{"disabled", []TxOption{TxRetries(0)}, 1},
+		{"default", nil, DefaultTxRetries + 1},
 	} {
-		state.commits = slices.Repeat([]string{conflictReply}, 10)
-		attempts := 0
-		_, err := client.Transaction(t.Context(), func(tx *Tx) error {
-			attempts++
-			return tx.SetBlock(t.Context(), "world", 0, 0, Record{"id": 1})
-		}, tc.opts...)
-		var conflict *ConflictError
-		if !errors.As(err, &conflict) || conflict.Reason != ConflictChunkChanged || !errors.Is(err, ErrConflict) ||
-			!errors.Is(err, ErrServer) || errors.Is(err, ErrVersionMismatch) {
-			t.Fatalf("got %v, want a chunk_changed conflict", err)
-		}
-		if attempts != tc.attempts {
-			t.Fatalf("got %d attempts, want %d", attempts, tc.attempts)
-		}
-		if !strings.Contains(err.Error(), "COMMIT: transaction conflict, chunk_changed") {
-			t.Fatalf("got message %q", err.Error())
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			server, state := newTxServer(t)
+			state.mu.Lock()
+			state.commits = slices.Repeat([]string{conflictReply}, tc.attempts)
+			state.mu.Unlock()
+			client := newTestClient(t, server, nil)
+
+			attempts := 0
+			_, err := client.Transaction(t.Context(), func(tx *Tx) error {
+				attempts++
+				return tx.SetBlock(t.Context(), "world", 0, 0, Record{"id": 1})
+			}, tc.opts...)
+			var conflict *ConflictError
+			if !errors.As(err, &conflict) || conflict.Reason != ConflictChunkChanged || !errors.Is(err, ErrConflict) ||
+				!errors.Is(err, ErrServer) || errors.Is(err, ErrVersionMismatch) {
+				t.Fatalf("got %v, want a chunk_changed conflict", err)
+			}
+			if attempts != tc.attempts {
+				t.Fatalf("got %d attempts, want %d", attempts, tc.attempts)
+			}
+			const want = "chunkdb: COMMIT: transaction conflict, chunk (0, 0) changed after the snapshot"
+			if got := err.Error(); got != want {
+				t.Fatalf("got message %q, want %q", got, want)
+			}
+		})
 	}
 }
 
