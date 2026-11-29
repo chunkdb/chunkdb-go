@@ -152,6 +152,8 @@ func RetryClassForCode(code string) RetryClass {
 type ErrorMetadata struct {
 	Reason, Table, Column, Epoch, Stage                                    string
 	Current, Expected, Actual, Revision, ConnectionID, RetryAfterMS, Floor *uint64
+	// LoginReason and SlotReason refine auth_failure_limit and slot_watch_failed.
+	LoginReason, SlotReason string
 	// DISK_FULL reports Limit and either Available for the server or Used for the table.
 	Available, Used, Limit *uint64
 }
@@ -334,7 +336,7 @@ const (
 type ConflictError struct {
 	// Reason is why the transaction ended: [ConflictChunkChanged],
 	// [ConflictDuration], [ConflictHistoryLimit], [ConflictSnapshotBusy] or
-	// [ConflictTableChanged].
+	// [ConflictTableChanged]. It is empty if the reply omits the reason key.
 	Reason string
 	Err    *Error
 }
@@ -401,24 +403,16 @@ func replyError(phase Phase, command string, reply Reply) error {
 	base.ServerKeys = maps.Clone(keys)
 	base.Metadata = errorMetadata(keys)
 	if reply.Code == CodePermissionDenied {
-		right, hasRight := keys["right"]
+		right := keys["right"]
 		table, hasTable := keys["table"]
-		if !hasRight && !hasTable {
-			right, table = legacyPermissionScope(reply.Message)
-		}
 		rights := permissionAlternatives(right)
-		if rights == nil || (table != "" && table != "*" && !isName(table)) {
+		if !hasTable || rights == nil || (table != "" && table != "*" && !isName(table)) {
 			return &PermissionDeniedError{Err: base}
 		}
 		return &PermissionDeniedError{Right: right, Table: table, Rights: rights, Err: base}
 	}
 	if reply.Code == CodeConflict && command != "MIGRATE" {
-		// "<reason> <message>".
-		reason, ok := keys["reason"]
-		if !ok {
-			reason, _, _ = strings.Cut(reply.Message, " ")
-		}
-		return &ConflictError{Reason: reason, Err: base}
+		return &ConflictError{Reason: keys["reason"], Err: base}
 	}
 	if reply.Code != CodeVersionMismatch && reply.Code != CodeSchemaMismatch {
 		return base
@@ -432,24 +426,6 @@ func replyError(phase Phase, command string, reply Reply) error {
 		return &SchemaMismatchError{Current: current, Err: base}
 	}
 	return &VersionMismatchError{Current: current, Err: base}
-}
-
-// legacyPermissionScope accepts the old server's simple "<right> on <table>"
-// and unscoped grant forms. A compound diagnostic cannot supply an exact scope.
-func legacyPermissionScope(message string) (string, string) {
-	details, _, _ := strings.Cut(message, "; ")
-	right, table, scoped := strings.Cut(details, " on ")
-	if scoped && table != "*" && !isName(table) {
-		return "", ""
-	}
-	for grant := range strings.SplitSeq(right, " or ") {
-		switch grant {
-		case "READ", "WRITE", "ADMIN", "MONITOR", "BACKUP", "REPLICATION", "MANAGES USERS":
-		default:
-			return "", ""
-		}
-	}
-	return right, table
 }
 
 func permissionAlternatives(right string) []string {
@@ -556,27 +532,22 @@ func terminalErrorReply(command, code, reason string, keyed bool) bool {
 }
 
 func terminalReply(command string, reply Reply) bool {
-	if reply.Kind != ReplyError {
-		return false
+	if reply.Kind == ReplyError {
+		reason, keyed := reply.Keys["reason"]
+		return terminalErrorReply(command, reply.Code, reason, keyed)
 	}
-	reason, keyed := reply.Keys["reason"]
-	if terminalErrorReply(command, reply.Code, reason, keyed) {
-		return true
+	if reply.Kind == ReplyMap && (command == "KILL" || command == selfKillCommand) {
+		killed, _ := reply.Lookup("killed")
+		if killed.Kind != ReplyBoolean || !killed.Bool {
+			return false
+		}
+		reason, supplied := reply.Lookup("reason")
+		if !supplied {
+			return command == selfKillCommand
+		}
+		return reason.Kind == ReplyBulk && string(reason.Bulk) == "self_kill"
 	}
-	if reply.Code != CodeInvalidArgument || (keyed && reason != "invalid_argument") {
-		return false
-	}
-	// Older servers close on this exact aggregate input limit diagnostic.
-	limit, ok := strings.CutPrefix(reply.Message, "the parameters of one statement take at most ")
-	if !ok {
-		return false
-	}
-	limit, ok = strings.CutSuffix(limit, " bytes together")
-	if !ok {
-		return false
-	}
-	_, err := strconv.ParseUint(limit, 10, 64)
-	return err == nil
+	return false
 }
 
 // errNotExecuted is the cause of the error of requests pipelined behind a
@@ -629,7 +600,10 @@ func IsCode(err error, code string) bool {
 }
 
 func errorMetadata(keys map[string]string) ErrorMetadata {
-	m := ErrorMetadata{Reason: keys["reason"], Table: keys["table"], Column: keys["column"], Epoch: keys["epoch"], Stage: keys["stage"]}
+	m := ErrorMetadata{
+		Reason: keys["reason"], Table: keys["table"], Column: keys["column"], Epoch: keys["epoch"], Stage: keys["stage"],
+		LoginReason: keys["login_reason"], SlotReason: keys["slot_reason"],
+	}
 	for key, dest := range map[string]**uint64{"current": &m.Current, "expected": &m.Expected, "actual": &m.Actual, "revision": &m.Revision, "connection_id": &m.ConnectionID, "retry_after_ms": &m.RetryAfterMS, "floor": &m.Floor, "available": &m.Available, "used": &m.Used, "limit": &m.Limit} {
 		if value, err := strconv.ParseUint(keys[key], 10, 64); err == nil {
 			*dest = &value

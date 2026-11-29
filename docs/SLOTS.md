@@ -117,3 +117,13 @@ Set `SlotOptions.Partitions` to a count from 1 to 256 when creating the slot. Om
 The server assigns chunks to partitions. A commit touching several partitions reaches each holder under the same revision with that holder's subset of chunks. ACK advances the partitions held by the watch. A watch starts at the lowest saved position among its partitions and skips each partition's acknowledged changes. The lowest acknowledgement across the slot controls its retention.
 
 `Slot.Partitions` reports each partition's acknowledgement, attachment, visible peer and time since its current holder's last accepted ACK. Servers that omit partition status leave this field nil.
+
+At the wire level, `slot_members` advertises server-assigned partitions. The first member of a fresh two-partition slot receives both assignments. This transcript uses field notation and substitutes a received revision and generation in the ACK.
+
+```text
+WATCH world SLOT 'consumer' MEMBER 'alpha' ACK TIMEOUT 5000
+{epoch, revision, generation, partitions: [0, 1]}
+ACK <revision> GENERATION '<generation>'
+```
+
+A valid ACK has no success frame. A stale generation receives `INVALID_ARGUMENT reason=slot_generation`. A change in assignment can end the stream with `[rebalance, epoch, revision]`. After that push, the socket accepts ordinary statements. The Go `WatchOptions.Partitions` API is for manual assignment. If a member group already holds the slot, a manual watch receives `SLOT_BUSY reason=group_active`, including when it requests TAKEOVER. See [member groups](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#member-groups).

@@ -195,7 +195,7 @@ func decodeReplicationPush(r Reply) (Event, error) {
 	switch string(a[0].Bulk) {
 	case "replication":
 		commitTime, timeOK := a[3].Uint64()
-		if len(a) != 10 || !timeOK || a[6].Kind != ReplyArray ||
+		if len(a) < 10 || !timeOK || a[6].Kind != ReplyArray ||
 			a[7].Kind != ReplyNull || a[8].Kind != ReplyNull || a[9].Kind != ReplyNull {
 			return bad()
 		}
@@ -215,7 +215,7 @@ func decodeReplicationPush(r Reply) (Event, error) {
 		}
 		return e, nil
 	case "collect":
-		if len(a) != 4 || a[3].Kind != ReplyArray {
+		if a[3].Kind != ReplyArray {
 			return bad()
 		}
 		e := &ReplicationCollectEvent{Position: pos, Chunks: make([]CollectedChunk, 0, len(a[3].Array))}
@@ -236,7 +236,7 @@ func decodeReplicationPush(r Reply) (Event, error) {
 		return e, nil
 	case "compact":
 		before, ok := a[3].Uint64()
-		if len(a) != 4 || !ok {
+		if !ok {
 			return bad()
 		}
 		return &ReplicationCompactEvent{Position: pos, Before: before}, nil

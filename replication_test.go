@@ -201,3 +201,25 @@ func TestWatchReplicationRejectsOrdinaryAndMalformedPushes(t *testing.T) {
 		}
 	}
 }
+
+func TestWatchReplicationIgnoresUnknownTrailingFields(t *testing.T) {
+	w := &Watch{replication: true}
+	epoch := testfixture.RespBulk(testfixture.WatchEpoch)
+	revision := testfixture.RespInt(11)
+	extra := testfixture.RespMap("future", testfixture.RespArray(testfixture.RespBool(true)))
+	for _, fields := range [][]string{
+		{testfixture.RespBulk("replication"), epoch, revision, testfixture.RespInt(123), testfixture.RespNull,
+			testfixture.RespInt(1), testfixture.RespArray(), testfixture.RespNull, testfixture.RespNull, testfixture.RespNull},
+		{testfixture.RespBulk("collect"), epoch, revision, testfixture.RespArray()},
+		{testfixture.RespBulk("compact"), epoch, revision, testfixture.RespInt(9)},
+	} {
+		want, err := w.decode(t.Context(), readOne(t, testfixture.Push(fields...)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := w.decode(t.Context(), readOne(t, testfixture.Push(append(fields, extra)...)))
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatal(got, want, err)
+		}
+	}
+}

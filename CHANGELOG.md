@@ -40,7 +40,8 @@ uses protocol 3 (CQL); see the engine's
 
 ### Changed
 - Preserve terminal replies and known unexecuted outcomes across socket teardown and deadlines. Early handshake refusals retain their server code. Typed requests discard stale schemas after closing PROTOCOL replies, and malformed permission scope leaves the original server error available (chunkdb/chunkdb#353).
-- Preserve known unexecuted outcomes behind self-KILL and older servers' aggregate parameter limit refusals (chunkdb/chunkdb#353).
+- Classify permission scope, conflict reasons, and connection closure from structured replies. Recognize self-KILL and statement parameter limits and expose the underlying login or slot reason when the closing reason wraps it (chunkdb/chunkdb#151).
+- Accept unknown trailing fields on replication pushes while validating the current single-table fields (chunkdb/chunkdb#151).
 - Refresh stale schema once for an unpinned scan, accept appended scan entry fields, and keep `AllChunks` in one table epoch. In-flight DESCRIBE replies cannot undo cache invalidation after table changes or migrations (chunkdb/chunkdb#353).
 - Report slot ACK quota refusals through `Watch.Next` and keep the watch open (chunkdb/chunkdb#353).
 - A SET BLOCK RETURNING projection starting with a column named `old` or `new` sends the explicit `NEW` selector (chunkdb/chunkdb#151).

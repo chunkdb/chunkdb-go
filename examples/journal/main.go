@@ -192,11 +192,16 @@ func explain(err error, table, slot string) error {
 	case chunkdb.CodeSlotLost:
 		return fmt.Errorf("slot %s on %s is lost, so this journal has a gap: drop and recreate the slot, then take a base snapshot and start a new journal: %w", slot, table, err)
 	case chunkdb.CodeSlotBusy:
+		if server.Metadata.Reason == "group_active" {
+			return fmt.Errorf("slot %s on %s has an active member group: stop its members before starting this manual watch: %w", slot, table, err)
+		}
 		return fmt.Errorf("slot %s on %s has another watcher: stop it, or run with -takeover to replace a watcher left by an earlier run: %w", slot, table, err)
 	case chunkdb.CodeNoTable:
 		return fmt.Errorf("table %s is missing or this user can no longer read it: %w", table, err)
 	case chunkdb.CodeKilled:
-		return fmt.Errorf("another watcher took over slot %s on %s: %w", slot, table, err)
+		if server.Metadata.Reason == "slot_takeover" {
+			return fmt.Errorf("another watcher took over slot %s on %s: %w", slot, table, err)
+		}
 	}
 	return err
 }

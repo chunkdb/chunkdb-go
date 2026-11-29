@@ -1170,10 +1170,6 @@ func (cn *conn) deliverReply(reply Reply) bool {
 	waiter := cn.queue[0]
 	cn.queue = cn.queue[1:]
 	closes := terminalReply(waiter.command, reply)
-	if waiter.command == selfKillCommand && reply.Kind == ReplyMap {
-		killed, _ := reply.Lookup("killed")
-		closes = killed.Kind == ReplyBoolean && killed.Bool
-	}
 	refused := reply.Kind == ReplyError && len(cn.client.opts.addresses) != 0 && followerRefusal(reply)
 	if refused {
 		// Preserve this definitive refusal. Later in-flight requests keep
