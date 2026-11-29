@@ -75,6 +75,8 @@ See [Backup](https://github.com/chunkdb/chunkdb/blob/main/docs/BACKUP.md) for ve
 
 `Backup(ctx, destination)` runs BACKUP TO and returns `BackupResult` with counts and one `BackupCut` per table.
 
+`BackupWithOptions(ctx, destination, chunkdb.BackupOptions{SkipDamaged: true})` lets the server leave out chunks whose files fail verification. `BackupResult.Skipped` lists each omitted chunk's table, coordinates, file, code and detail. Restoring the backup leaves those chunks absent.
+
 `BackupStream(ctx, dst)` downloads all tables over a dedicated connection and returns the same counts and cuts. It stages the stream in a private file in the system temporary directory, which needs space for the backup. The destination `io.Writer` receives bytes only after the client validates the file checksums and inventory trailer and reads the RESP terminator. The caller closes the writer and handles publication if it needs an atomic rename. `CommandTimeout` covers the transfer from the server. If the final local copy fails, the destination can contain a partial copy.
 
 `RestoreTable(ctx, backup, table, RestoreOptions{As: name})` restores a table under a new name and returns its epoch and parent position.
@@ -82,18 +84,19 @@ Restore never replaces a table; `SwapTables(ctx, a, b)` then exchanges the two n
 
 ## Table maintenance
 
-- `Migrations` lists applied migrations within your rights; `User` is empty without MANAGES USERS.
+- `Migrations` lists applied migration units within your rights. Each record has the full `Statement`, the `Outcome` and the ordered `Steps`, including for a one-step unit. `Steps` is nil if the server omits it or cannot parse an older record. `User` is empty without MANAGES USERS.
 - `Status` reports `frozen` when a fenced table’s surviving slots cannot advance their durable frontier until recovery. The table’s `Reason` describes the fence.
 - `TableStats` returns the table’s position, geometry, retained tombstones and counters. `CacheBytes` estimates loaded chunk memory. `HistoryBytes` counts retained transaction state, `OpenTransactions` counts transactions using the table, and `FeedBytes` counts buffered feed changes. The file counters include `ImageBytes`, `WALBytes`, `ArchiveBytes` and `IndexBytes`. The cost grows with the number of files and loaded chunks.
 - `CompactTombstones(ctx, table, before)` forgets retained tombstones below revision `before` and returns the new floor; a scan whose `Since` lies below it receives `RESYNC_REQUIRED`.
 - `RecoverTable` returns a fenced table to service.
+- `CheckTable(ctx, table)` verifies the table's chunk images and WAL files while it serves. An optional `ChunkSelector` checks one chunk, box or radius in chunk coordinates. The result counts checked chunks and lists the damaged chunks with their coordinates, file, code and detail. The server requires ADMIN on the table or MONITOR. `SHOW CONNECTIONS` reports its progress in the file counters.
 - `ReloadTLS` makes new connections use the certificate and key files read again; open connections keep theirs.
 
 ## Followers
 
 Create an empty follower with the primary’s schema and `TableSpec.FollowerEpoch` set to the primary’s epoch. `Schema.Follower` reports this state. The primary and its follower live on different servers. The follower rejects local data writes. Authenticated clients need REPLICATION to create a follower table or send APPLY.
 
-`Apply(ctx, push)` sends the RESP3 bytes of one replication or progress push and returns `ApplyApplied` or `ApplySkipped`. An applied replication commit preserves the primary’s revision, versions and commit time and is durable when APPLY replies. Use `ApplyProgress` with a `Position` to advance the in-memory frontier. After restart, it resumes at the last durable commit. See [APPLY](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#apply) for the wire payload and required rights.
+`Apply(ctx, push)` sends the RESP3 bytes of one replication or progress push and returns `ApplyApplied` or `ApplySkipped`. Use `ReplicationEvent.ApplyBytes()` to encode a commit received from a [replication watch](CHANGE_FEED.md#replication-watch). An applied replication commit preserves the primary’s revision, versions and commit time and is durable when APPLY replies. Use `ApplyProgress` with a `Position` to advance the in-memory frontier. After restart, it resumes at the last durable commit. See [APPLY](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#apply) for the wire payload and required rights.
 
 ## Durability and metrics
 
@@ -129,7 +132,11 @@ Activation is idempotent and monotonic; it cannot disable a feature.
 Unknown names return `INVALID_ARGUMENT reason=unknown_feature`.
 
 `Status(ctx)` reports enabled directory and table storage features and raw Compat, ReadOnlyCompat and Incompat masks.
-It also reports the server `Version`, `UptimeMS` and `ReadOnly`, each table's `State` (`ok` or `fenced`) and fence `Reason`, and in `Fenced` the fenced tables whose features cannot be read.
+It also reports the server `Version`, `UptimeMS` and `ReadOnly`, each table's `State` (`ok`, `fenced` or `frozen`) and fence `Reason`, and in `Fenced` the fenced tables whose features cannot be read.
 It requires MONITOR or ADMIN on `*` and exposes ActivationPending from the protected activation state.
 Unknown names and fields remain available; these storage features are separate from HELLO capabilities.
 A recovery error is returned when an unhealthy server cannot provide a truthful snapshot.
+
+With `--archive-dir` or `--archive-command` on the server, `ServerStatus.Archive` reports the archive mode, last seal time in Unix milliseconds, pending staged bytes, the last pass error if any, and the revisions of the tables sealed by the last published seal. It is nil when the server omits archive status.
+
+To restore to a WAL archive seal, take a server-side `Backup` after the first successful seal. The backup directory records the chain anchor needed by `chunkdb_restore --archive ... --seal-ms ...`. See [Restore to a WAL archive seal](https://github.com/chunkdb/chunkdb/blob/main/docs/BACKUP.md#restore-to-a-wal-archive-seal).

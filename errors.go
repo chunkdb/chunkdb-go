@@ -584,7 +584,7 @@ var errNotExecuted = errors.New("the server did not execute the request")
 // before COMMIT, which the server rolls back when the connection closes.
 func mayApply(command string, inTransaction bool) bool {
 	switch command {
-	case "HELLO", "AUTH", "BEGIN", "ROLLBACK", "WATCH AREA", backupStreamCommand:
+	case "HELLO", "AUTH", "BEGIN", "ROLLBACK", "WATCH AREA", "CHECK TABLE", backupStreamCommand:
 		return false
 	case "COMMIT":
 		return true

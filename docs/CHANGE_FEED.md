@@ -80,7 +80,7 @@ Persist that position before acknowledging it.
 Unknown push kinds are fully decoded and ignored without consuming an ordinary reply or advancing acknowledgements.
 Known event prefixes accept trailing extensions while validating their known fields.
 
-For a table watch without a slot, call `ReplaceAreas` or `ReplaceAreas3D` to switch filters. Keep a goroutine calling `Next` while replacing areas. Pushes for the old areas drain before the replacement reply. The returned position marks the transition.
+For an ordinary table watch without a slot, call `ReplaceAreas` or `ReplaceAreas3D` to switch filters. Keep a goroutine calling `Next` while replacing areas. Pushes for the old areas drain before the replacement reply. The returned position marks the transition.
 
 `WithPublish("world.updated", payload)` attaches a byte payload to SET BLOCK, DELETE BLOCK or SET CHUNK and publishes it with the commit. It requires the table’s `messages` feature. The write takes a revision even if its data are unchanged. For transaction chunk writes, use the `Tx.SetChunkWithOptions` family. COMMIT publishes the staged message, and each transaction may publish one message.
 
@@ -92,3 +92,13 @@ A fully written ChunksEvent returned by Next is ACK-eligible like a ChangeEvent.
 Queued events are not yet application-delivered and cannot raise the ACK ceiling.
 Change and chunks mutations start the oldest unacknowledged mutation deadline; progress never starts or refreshes it.
 Schema, resync and unknown events never raise that ceiling.
+
+## Replication watch
+
+`client.WatchReplication(ctx, table, after)` opens a dedicated stream for one table. Pass a saved `*Position` to resume or `nil` to start at the server's current capture position. The server must advertise `replication_watch`. Authenticated callers need REPLICATION on `*`.
+
+- `ReplicationEvent` carries one commit. Each chunk has either a whole form or block and chunk-column rows. Values are CQL parameter bytes in schema order. A nil row is absent and a nil value within a row is NULL. Empty bytes remain distinct from NULL.
+- `ReplicationSchemaEvent` includes the columns, checks and ordered steps that produced the schema version. `ReplicationCollectEvent` reports collected chunk versions. `ReplicationCompactEvent.Before` is the exclusive bound for compacted tombstones.
+- `ProgressEvent` advances the stream position. On `ResyncEvent`, rebuild the mirror from a fresh copy because the requested position is outside retained history.
+
+Start capture before taking your initial backup so the server can retain changes around its cut. For a compatible follower, pass `event.ApplyBytes()` from a `ReplicationEvent` to `Apply`, and pass a progress position to `ApplyProgress`. Schema, collection and compaction events need separate handling because APPLY accepts only commit and progress pushes. See the [server replication reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#watch-replication).

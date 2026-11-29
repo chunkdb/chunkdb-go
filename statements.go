@@ -77,7 +77,7 @@ func commandOf(statement string) string {
 		return ""
 	}
 	switch fields[0] {
-	case "GET", "SET", "DELETE", "CREATE", "ALTER", "DROP", "SHOW", "FLUSH", "SCAN":
+	case "GET", "SET", "DELETE", "CREATE", "ALTER", "DROP", "SHOW", "FLUSH", "SCAN", "CHECK":
 		if len(fields) > 1 {
 			return fields[0] + " " + fields[1]
 		}

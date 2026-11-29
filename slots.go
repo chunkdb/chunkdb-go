@@ -3,6 +3,7 @@ package chunkdb
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -33,14 +34,29 @@ type Slot struct {
 	Revision     uint64
 	LagRevisions uint64
 	Attached     bool
-	// Peer is the attached watch's client endpoint, when visible to the caller.
-	// LastAckMS measures the time since that watch's last accepted ACK.
+	// Peer is the sole attached watch's endpoint, when visible to the caller.
+	// LastAckMS measures the time since the latest accepted ACK of any holder.
 	// Both are nil for an unattached slot or when the server omits them.
-	// LastAckMS is also nil before the watch acknowledges a revision.
+	// LastAckMS is also nil before any holder acknowledges a revision.
 	Peer      *string
 	LastAckMS *uint64
-	Fields    map[string]Reply
+	// Partitions is nil for older servers that omit partition status.
+	Partitions []SlotPartition
+	Fields     map[string]Reply
 }
+
+// SlotPartition reports the acknowledgement and current holder of one
+// zero-based partition. Peer and LastAckMS are nullable like [Slot.Peer] and
+// [Slot.LastAckMS].
+type SlotPartition struct {
+	Partition int
+	Acked     uint64
+	Attached  bool
+	Peer      *string
+	LastAckMS *uint64
+}
+
+const maxSlotPartitions = 256
 
 func slotName(command, name string) error {
 	if len(name) > 63 {
@@ -200,9 +216,40 @@ func (c *Client) SlotsWithPrefix(ctx context.Context, table, prefix string) ([]S
 			}
 			slot.LastAckMS = &elapsed
 		}
+		if partitions, exists := item.Lookup("partitions"); exists {
+			slot.Partitions, err = parseSlotPartitions(partitions)
+			if err != nil {
+				return nil, err
+			}
+		}
 		slots = append(slots, slot)
 	}
 	return slots, nil
+}
+
+func parseSlotPartitions(r Reply) ([]SlotPartition, error) {
+	const command = "SHOW SLOTS"
+	if r.Kind != ReplyArray || len(r.Array) == 0 || len(r.Array) > maxSlotPartitions {
+		return nil, protocolErrorf(command, "invalid partitions")
+	}
+	partitions := make([]SlotPartition, 0, len(r.Array))
+	for i, entry := range r.Array {
+		number, _ := entry.Lookup("partition")
+		acked, _ := entry.Lookup("acked")
+		attached, _ := entry.Lookup("attached")
+		peer, _ := entry.Lookup("peer")
+		lastAck, _ := entry.Lookup("last_ack_ms")
+		id, idOK := number.Uint64()
+		revision, revOK := acked.Uint64()
+		endpoint, peerErr := nullableText(peer)
+		age, ageErr := nullableUint64(lastAck)
+		if entry.Kind != ReplyMap || !idOK || id != uint64(i) || !revOK || attached.Kind != ReplyBoolean ||
+			peerErr != nil || (endpoint != nil && !utf8.ValidString(*endpoint)) || ageErr != nil {
+			return nil, protocolErrorf(command, "invalid partition status")
+		}
+		partitions = append(partitions, SlotPartition{Partition: i, Acked: revision, Attached: attached.Bool, Peer: endpoint, LastAckMS: age})
+	}
+	return partitions, nil
 }
 
 // CreateSlot runs Client.CreateSlot on a leased client.
@@ -370,12 +417,15 @@ type SlotOptions struct {
 	// Empty leaves it to the server: the user running CREATE SLOT, or no
 	// owner on a server started with --auth none.
 	Owner string
+	// Partitions splits the slot into 1 to 256 partitions. Zero omits the
+	// clause, which creates a slot with one partition.
+	Partitions int
 }
 
 // CreateSlotWithOptions creates a durable slot with fixed filters. A watch
 // omitting filters inherits them; explicit watch filters must match them.
 // IF NOT EXISTS also requires matching filters on an existing slot, and the
-// same owner when Owner is set.
+// same partition count and the same owner when Owner is set.
 func (c *Client) CreateSlotWithOptions(ctx context.Context, table, name string, opts SlotOptions) error {
 	const command = "CREATE SLOT"
 	if err := slotName(command, name); err != nil {
@@ -394,6 +444,12 @@ func (c *Client) CreateSlotWithOptions(ctx context.Context, table, name string, 
 			return err
 		}
 		filters += " OWNER " + opts.Owner
+	}
+	if opts.Partitions < 0 || opts.Partitions > maxSlotPartitions {
+		return requestErrorf(command, "partition count must be between 1 and %d", maxSlotPartitions)
+	}
+	if opts.Partitions != 0 {
+		filters += " PARTITIONS " + strconv.Itoa(opts.Partitions)
 	}
 	statement := command
 	if opts.IfNotExists {

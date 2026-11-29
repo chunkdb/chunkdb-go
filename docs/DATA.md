@@ -34,6 +34,7 @@ conditional write: applied
 - `SetBlock` changes supplied columns; new blocks use schema defaults, NULL, or zero values.
 - A version identifies a chunk's state for conditional writes; compare it for equality.
 - `IfVersion` checks the whole chunk, including other blocks; rejection returns `VersionMismatchError`.
+- Re-read the chunk before retrying a conditional write after RESTORE TABLE, SWAP TABLES or RENAME TO. These operations can invalidate versions read under the affected names, even when the catalog statement reports an error.
 - `DeleteBlock` removes a block and returns the new chunk version.
 
 ## Conditions and computed values

@@ -492,10 +492,15 @@ func TestWatchCatalogDecodesEvents(t *testing.T) {
 		catalogEntry("table", "create", "world", testfixture.RespNull, describeReply("world", 1, worldColumns)),
 		catalogEntry("user", "create", "bot", testfixture.RespNull, user),
 		catalogEntry("slot", "create", "consumer", testfixture.RespBulk("world"), slot),
-	), testfixture.RespNull)
+	), testfixture.RespNull, testfixture.RespBool(true))
 	dropped := testfixture.Push(testfixture.RespBulk("catalog"), testfixture.RespBulk(testfixture.WatchEpoch), testfixture.RespInt(7), testfixture.RespInt(1001), testfixture.RespBulk("admin"), testfixture.RespArray(
 		catalogEntry("table", "drop", "world", testfixture.RespNull, testfixture.RespNull),
-	), testfixture.RespNull)
+		catalogEntry("user", "alter", "bot", testfixture.RespNull, testfixture.RespMap(
+			"name", testfixture.RespBulk("bot"), "manages_users", testfixture.RespBool(false),
+			"requires_channel_binding", testfixture.RespBool(false), "verifiers", testfixture.RespInt(1),
+			"grants", testfixture.RespMap(), "server_rights", testfixture.RespArray(testfixture.RespBulk("MONITOR")),
+		)),
+	), testfixture.RespNull, testfixture.RespBool(false))
 	progress := testfixture.Push(testfixture.RespBulk("progress"), testfixture.RespBulk(testfixture.WatchEpoch), testfixture.RespInt(8))
 	resync := testfixture.Push(testfixture.RespBulk("resync"), testfixture.RespBulk(testfixture.WatchEpoch), testfixture.RespInt(9), testfixture.RespNull, testfixture.RespNull)
 	tableChange := testfixture.ChangePush(1, testfixture.RespNull, testfixture.RespNull)
@@ -511,7 +516,7 @@ func TestWatchCatalogDecodesEvents(t *testing.T) {
 	}
 
 	event := nextWatch(t, watch).(*CatalogEvent)
-	if event.Position.Revision != 6 || event.CommitTimeMs != 1000 || event.User != nil || event.Txn != nil || len(event.Events) != 3 {
+	if event.Position.Revision != 6 || event.CommitTimeMs != 1000 || event.User != nil || event.Txn != nil || len(event.Events) != 3 || !event.Whole {
 		t.Fatalf("%+v", event)
 	}
 	table, err := event.Events[0].TableSchema()
@@ -531,11 +536,15 @@ func TestWatchCatalogDecodesEvents(t *testing.T) {
 	}
 
 	event = nextWatch(t, watch).(*CatalogEvent)
-	if *event.User != "admin" || *event.Events[0].Action != "drop" {
+	if *event.User != "admin" || *event.Events[0].Action != "drop" || event.Whole || len(event.Events) != 2 {
 		t.Fatalf("%+v", event)
 	}
 	if table, err := event.Events[0].TableSchema(); table != nil || err != nil {
 		t.Fatalf("a drop decoded as %+v %v", table, err)
+	}
+	bot, err = event.Events[1].UserData()
+	if err != nil || bot.Name != "bot" || len(bot.Grants) != 0 || *event.Events[1].Action != "alter" {
+		t.Fatalf("drop grant update: %+v %v", bot, err)
 	}
 	if nextWatch(t, watch).(*ProgressEvent).Position.Revision != 8 {
 		t.Fatal("progress")
@@ -549,6 +558,20 @@ func TestWatchCatalogDecodesEvents(t *testing.T) {
 	// A table change has no place in a catalog stream.
 	if _, err := watch.Next(t.Context()); !errors.Is(err, ErrProtocol) {
 		t.Fatalf("got %v, want ErrProtocol", err)
+	}
+}
+
+func TestCatalogCompletenessLegacyAndMalformed(t *testing.T) {
+	legacy := []string{testfixture.RespBulk("catalog"), testfixture.RespBulk(testfixture.WatchEpoch),
+		testfixture.RespInt(6), testfixture.RespInt(123), testfixture.RespNull, testfixture.RespArray(), testfixture.RespNull}
+	w := &Watch{catalog: true}
+	event, err := w.decode(t.Context(), readOne(t, testfixture.Push(legacy...)))
+	if err != nil || event.(*CatalogEvent).Whole {
+		t.Fatal(event, err)
+	}
+	event, err = w.decode(t.Context(), readOne(t, testfixture.Push(append(legacy, testfixture.RespInt(1))...)))
+	if event != nil || !errors.Is(err, ErrProtocol) {
+		t.Fatal(event, err)
 	}
 }
 

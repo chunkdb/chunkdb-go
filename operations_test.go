@@ -301,7 +301,7 @@ func TestShowStatusWire(t *testing.T) {
 	status, err := c.Status(t.Context())
 	if err != nil || status.Version != "2.0.0" || status.UptimeMS != math.MaxUint64 || !status.ReadOnly ||
 		!status.ActivationPending || status.Directory.Incompat != 64 || !reflect.DeepEqual(status.Directory.Enabled, []string{"commit_groups"}) ||
-		!reflect.DeepEqual(status.Fenced, []FencedTable{{Name: "map", Reason: "recovery_failed"}}) || len(status.Tables) != 2 {
+		!reflect.DeepEqual(status.Fenced, []FencedTable{{Name: "map", Reason: "recovery_failed"}}) || len(status.Tables) != 2 || status.Archive != nil {
 		t.Fatal(status, err)
 	}
 	if status.Tables[0].State != "ok" || status.Tables[0].Reason != nil || status.Tables[1].State != "fenced" ||
@@ -410,5 +410,82 @@ func TestMigrationUnitAndApplyReplies(t *testing.T) {
 	if err != nil || applied != ApplySkipped || server.lastCommand(t) != "APPLY $1" || len(params) != 1 ||
 		string(params[0]) != testfixture.Push(testfixture.RespBulk("progress"), testfixture.RespBulk(testfixture.WatchEpoch), "(18446744073709551615\r\n") {
 		t.Fatal(applied, err, params)
+	}
+}
+
+func TestShowMigrationUnitWire(t *testing.T) {
+	first := "ALTER TABLE world ADD COLUMN title text(12) DEFAULT 'a;b'"
+	second := "ALTER TABLE world ADD COLUMN n u8"
+	unit := first + "; " + second
+	record := func(name, stmt, steps string) string {
+		return testfixture.RespMap("name", testfixture.RespBulk(name), "applied_ms", testfixture.RespInt(123),
+			"user", testfixture.RespNull, "statement", testfixture.RespBulk(stmt), "outcome", testfixture.RespBulk("applied"), "steps", steps)
+	}
+	server := newFakeServer(t, respondWith(testfixture.RespArray(
+		record("upgrade", unit, testfixture.RespArray(testfixture.RespBulk(first), testfixture.RespBulk(second))),
+		record("single", "DROP TABLE old", testfixture.RespArray(testfixture.RespBulk("DROP TABLE old"))),
+		record("legacy", "old syntax", testfixture.RespNull),
+	)))
+	p, err := NewPool(PoolOptions{Options: Options{URI: server.uri("")}, MaxConnections: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	got, err := p.Migrations(t.Context())
+	want := []MigrationRecord{
+		{Name: "upgrade", AppliedMS: 123, Statement: unit, Outcome: "applied", Steps: []string{first, second}},
+		{Name: "single", AppliedMS: 123, Statement: "DROP TABLE old", Outcome: "applied", Steps: []string{"DROP TABLE old"}},
+		{Name: "legacy", AppliedMS: 123, Statement: "old syntax", Outcome: "applied"},
+	}
+	if err != nil || !reflect.DeepEqual(got, want) || server.lastCommand(t) != "SHOW MIGRATIONS" {
+		t.Fatal(got, err, server.commands())
+	}
+	malformed := record("upgrade", unit, testfixture.RespArray(testfixture.RespInt(1)))
+	if _, err := parseMigrations(readOne(t, testfixture.RespArray(malformed))); !errors.Is(err, ErrProtocol) {
+		t.Fatal(err)
+	}
+}
+
+func TestShowStatusArchiveWire(t *testing.T) {
+	for _, tc := range []struct {
+		mode, passError, errorWire string
+	}{
+		{mode: "dir", errorWire: testfixture.RespNull},
+		{mode: "command", passError: "archive command stopped or timed out", errorWire: testfixture.RespBulk("archive command stopped or timed out")},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			archive := testfixture.RespMap("mode", testfixture.RespBulk(tc.mode),
+				"last_seal_ms", testfixture.RespInt(123), "error", tc.errorWire,
+				"staged_bytes", "(18446744073709551615\r\n",
+				"tables", testfixture.RespArray(testfixture.RespMap("name", testfixture.RespBulk("world"), "revision", testfixture.RespInt(9))))
+			status := testfixture.RespMap("version", testfixture.RespBulk("2.0.0"), "uptime_ms", testfixture.RespInt(200),
+				"read_only", testfixture.RespBool(false),
+				"directory", testfixture.RespMap("enabled", testfixture.RespArray(testfixture.RespBulk("wal_archive")),
+					"compat", testfixture.RespInt(0), "ro_compat", testfixture.RespInt(0), "incompat", testfixture.RespInt(0x800)),
+				"tables", testfixture.RespArray(), "fenced", testfixture.RespArray(), "activation_pending", testfixture.RespBool(false),
+				"archive", archive)
+			c := newTestClient(t, newFakeServer(t, respondWith(status)), nil)
+			got, err := c.Status(t.Context())
+			var passError *string
+			if tc.passError != "" {
+				passError = &tc.passError
+			}
+			want := &ArchiveStatus{Mode: tc.mode, LastSealMS: 123, Error: passError, StagedBytes: math.MaxUint64,
+				Tables: []ArchiveTableStatus{{Name: "world", Revision: 9}}}
+			if err != nil || !reflect.DeepEqual(got.Archive, want) {
+				t.Fatal(got.Archive, err)
+			}
+		})
+	}
+}
+
+func TestFlushWALStructuredFailure(t *testing.T) {
+	server := newFakeServer(t, respondWith("-ERR OUTCOME_UNKNOWN stage=barrier_sync table=world durability sync failed\r\n"))
+	c := newTestClient(t, server, nil)
+	err := c.FlushWAL(t.Context())
+	var detail *Error
+	if !IsCode(err, CodeOutcomeUnknown) || !errors.As(err, &detail) || detail.RetryClass != RetryUnknownOutcome ||
+		detail.Metadata.Stage != "barrier_sync" || detail.Metadata.Table != "world" || server.lastCommand(t) != "FLUSH WAL" {
+		t.Fatal(err)
 	}
 }

@@ -61,7 +61,7 @@ If the quota refuses UNWATCH, `Close` returns that refusal and closes the connec
 | Create or drop | ADMIN on the table. |
 | Guards | `SlotOptions.IfNotExists` for creation, `DropSlot(ctx, table, name, chunkdb.IfExists)` to skip an absent slot of an existing table. |
 | Watch | READ for the slot's owner; another user also needs ADMIN on `*`. |
-| Active watches | One per slot; another receives `CodeSlotBusy`. |
+| Active watches | One per partition. A watch requesting a held partition receives `CodeSlotBusy` unless it can take over. |
 | Retention | Table's `slot_max_bytes`; exceeded history makes the slot lost. |
 | ACK bound | Last delivered change/chunks/progress event or initial position. |
 
@@ -81,11 +81,11 @@ Omitted watch filters inherit the slot's filters; explicitly supplied filters mu
 Changing filters requires a different slot, and IfNotExists also checks the existing filters.
 SlotOptions.Owner sets the user the slot belongs to; that user need not exist yet.
 An empty Owner makes the creating user the owner, or records no owner on a server started with `--auth none`.
-A slot without an owner belongs to the first user that watches it without ADMIN on `*`.
+A slot without an owner saves the first authenticated watcher's user as its owner before that watch starts.
 IfNotExists with a different Owner returns `CodeInvalidArgument` with reason `slot_filters`.
 Dropping a projected column makes the slot lost instead of broadening its projection.
 
-WatchOptions.Takeover requires a slot and revokes its previous owner with `KILLED reason=slot_takeover`.
+WatchOptions.Takeover requires a slot and closes the watch holding the requested partitions with `KILLED reason=slot_takeover`.
 Taking over another user's connection additionally requires ADMIN on `*`.
 WatchOptions.AckTimeout takes positive whole milliseconds; zero disables that watch deadline.
 The deadline starts with the first unacknowledged change or chunks mutation and is not refreshed by later mutations or progress.
@@ -98,7 +98,7 @@ Takeover resumes from the persisted ACK, so unacknowledged events remain replaya
 
 Slots reports typed Filters, LostReason and Owner metadata.
 Owner is shown to that user, to users who manage users and to everyone on a server started with `--auth none`; it is nil otherwise and for unowned slots.
-`Slots` and `SlotsWithPrefix` report the attached watch's client endpoint in `Slot.Peer` when visible to the caller. `Slot.LastAckMS` measures the milliseconds since that watch's last accepted ACK. Either field is nil when the server returns NULL or omits it.
+`Slots` and `SlotsWithPrefix` report a sole holder's endpoint in `Slot.Peer` when visible to the caller. `Slot.LastAckMS` measures the milliseconds since the latest accepted ACK from any holder. Either field is nil when the server returns NULL or omits it.
 Filters.Columns aligns current display names with stable ColumnIDs; a dropped column keeps its ID and has a nil name.
 A rename changes the display name without changing that persisted identity.
 `Filters.Areas` contains distinct areas in coordinate order. Each stores lower coordinates followed by upper coordinates. `Filters.Area` holds the bounds only when the slot has one area.
@@ -106,3 +106,11 @@ A rename changes the display name without changing that persisted identity.
 Unknown loss reasons remain diagnostic strings.
 A nil Filters value identifies a legacy response without the added metadata; nil projection lists within Filters mean all columns.
 Fields preserves raw map fields for additional diagnostics.
+
+## Share a slot between watches
+
+Set `SlotOptions.Partitions` to a count from 1 to 256 when creating the slot. Omit it for a single partition. Set `WatchOptions.Partitions` to the zero-based partition numbers this watch holds, or leave the list empty to hold every partition. For example, a four-partition slot can serve one watch with `[]int{0, 1}` and another with `[]int{2, 3}`.
+
+The server assigns chunks to partitions. A commit touching several partitions reaches each holder under the same revision with that holder's subset of chunks. ACK advances the partitions held by the watch. A watch starts at the lowest saved position among its partitions and skips each partition's acknowledged changes. The lowest acknowledgement across the slot controls its retention.
+
+`Slot.Partitions` reports each partition's acknowledgement, attachment, visible peer and time since its current holder's last accepted ACK. Servers that omit partition status leave this field nil.
