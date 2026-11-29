@@ -284,16 +284,38 @@ var helloReply = helloReplyWith(respNull)
 
 // helloReplyWith is a HELLO 3 reply with server_signature set to signature
 // (a RESP3 value).
-func helloReplyWith(signature string) string {
+func helloReplyWith(signature string, features ...string) string {
+	return helloReplyWithLimits(signature, 256, 64<<20, features...)
+}
+
+func helloReplyWithLimits(signature string, maxAreaChunks, maxResponseBytes int64, features ...string) string {
+	items := []string{respBulk("protocol_foundation")}
+	for _, feature := range features {
+		items = append(items, respBulk(feature))
+	}
 	return respMap(
 		"protocol", respInt(3),
 		"server_version", respBulk("test"),
 		"max_line_bytes", respInt(65536),
 		"max_parameters", respInt(65535),
-		"max_area_chunks", respInt(256),
-		"max_response_bytes", respInt(64<<20),
+		"max_area_chunks", respInt(maxAreaChunks),
+		"max_response_bytes", respInt(maxResponseBytes),
 		"max_scan_limit", respInt(1024),
 		"server_signature", signature,
+		"features", respArray(items...),
+		"connection_id", respInt(1),
+		"idle_timeout_ms", respInt(60000),
+		"options", respMap(),
+		"not_applied", respMap(),
+		"limits", respMap(
+			"max_area_chunks", respInt(maxAreaChunks),
+			"max_area_response_bytes", respInt(maxResponseBytes),
+			"txn_max_written_chunks", respInt(64),
+			"txn_max_read_chunks", respInt(1024),
+			"max_watches", respInt(64),
+			"max_returning_rows", respInt(65536),
+			"max_expression_nodes", respInt(256),
+		),
 	)
 }
 

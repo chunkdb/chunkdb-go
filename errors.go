@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	neturl "net/url"
-	"regexp"
 	"strconv"
 	"strings"
 )
@@ -72,7 +71,7 @@ var (
 
 // Server error codes, as reported in [Error.ServerCode].
 const (
-	// CodeProtocol: missing, unsupported, or repeated protocol negotiation.
+	// CodeProtocol: invalid protocol negotiation or request framing.
 	CodeProtocol = "PROTOCOL"
 	// CodeAuthRequired: the server has users and the client logged in
 	// without one.
@@ -106,17 +105,16 @@ const (
 	CodeNoTable = "NO_TABLE"
 	// CodeTableExists: CREATE TABLE of a name that is taken.
 	CodeTableExists = "TABLE_EXISTS"
-	// CodeBadRequest: the request could not be framed; the server closes the
-	// connection, and so does the client.
+	// CodeBadRequest is the legacy framing error code.
+	//
+	// Deprecated: protocol 3 servers report framing errors as [CodeProtocol].
 	CodeBadRequest = "BAD_REQUEST"
 	// CodeBusy: the server has no room for the connection.
 	CodeBusy = "BUSY"
 	// CodeSlotLost: a durable slot exceeded its retention limit.
 	CodeSlotLost = "SLOT_LOST"
-	// CodeInternal: a server failure. After a write, a message starting with
-	// "write outcome unknown" means the write may or may not be applied.
-	// A migration recovery error requires a server restart before retrying
-	// the same named step; its outcome may also be unknown.
+	// CodeInternal reports a server failure. [CodeOutcomeUnknown] identifies
+	// a write whose outcome the server could not determine.
 	CodeInternal = "INTERNAL"
 )
 
@@ -276,19 +274,22 @@ func (e *SchemaMismatchError) Unwrap() error { return e.Err }
 // exist ([CodeNoTable]), not as this error.
 type PermissionDeniedError struct {
 	// Right is the right the statement needs as the server names it: "READ",
-	// "WRITE", "ADMIN", "MANAGES USERS", or alternatives such as "MONITOR or
-	// ADMIN".
+	// "WRITE", "ADMIN", "MANAGES USERS", or an expression such as
+	// "MONITOR or ADMIN". It is empty when the server did not identify a right.
 	Right string
 	// Rights lists the rights of which any one would do, such as MONITOR and
-	// ADMIN for "MONITOR or ADMIN on *".
+	// ADMIN for "MONITOR or ADMIN". A grouped expression is kept together.
 	Rights []string
 	// Table is the table the right is needed on, "*" for every table, and
-	// empty for MANAGES USERS.
+	// empty when there is no specific scope.
 	Table string
 	Err   *Error
 }
 
 func (e *PermissionDeniedError) Error() string {
+	if e.Right == "" {
+		return e.Err.Error()
+	}
 	if e.Table == "" {
 		return fmt.Sprintf("chunkdb: %s: permission denied, %s needed%s", e.Err.Command, e.Right, serverErrorAdvice(e.Err))
 	}
@@ -395,16 +396,16 @@ func replyError(phase Phase, command string, reply Reply) error {
 	base.ServerKeys = maps.Clone(keys)
 	base.Metadata = errorMetadata(keys)
 	if reply.Code == CodePermissionDenied {
-		// "<right> on <table>", or "MANAGES USERS".
-		details, _, _ := strings.Cut(reply.Message, "; ")
-		right, table, _ := strings.Cut(details, " on ")
-		if value, ok := keys["right"]; ok {
-			right = value
+		right, hasRight := keys["right"]
+		table, hasTable := keys["table"]
+		if !hasRight && !hasTable {
+			right, table = legacyPermissionScope(reply.Message)
 		}
-		if value, ok := keys["table"]; ok {
-			table = value
+		rights := permissionAlternatives(right)
+		if rights == nil || (table != "" && table != "*" && !isName(table)) {
+			return &PermissionDeniedError{Err: base}
 		}
-		return &PermissionDeniedError{Right: right, Table: table, Rights: strings.Split(right, " or "), Err: base}
+		return &PermissionDeniedError{Right: right, Table: table, Rights: rights, Err: base}
 	}
 	if reply.Code == CodeConflict && command != "MIGRATE" {
 		// "<reason> <message>".
@@ -428,48 +429,136 @@ func replyError(phase Phase, command string, reply Reply) error {
 	return &VersionMismatchError{Current: current, Err: base}
 }
 
-// closesConnection reports an error reply after which a server without
-// protocol_foundation closes the connection: BAD_REQUEST always, and SYNTAX
-// and NO_TABLE for a statement with parameters, whose frames the server then
-// does not read. It judges by the code alone, so an INVALID_ARGUMENT, which
-// such a server sends both with and without closing, is not counted: a
-// connection it closes fails the requests behind it as lost.
-func closesConnection(reply Reply, withParams bool) bool {
-	switch reply.Code {
+// legacyPermissionScope accepts the old server's simple "<right> on <table>"
+// and unscoped grant forms. A compound diagnostic cannot supply an exact scope.
+func legacyPermissionScope(message string) (string, string) {
+	details, _, _ := strings.Cut(message, "; ")
+	right, table, scoped := strings.Cut(details, " on ")
+	if scoped && table != "*" && !isName(table) {
+		return "", ""
+	}
+	for grant := range strings.SplitSeq(right, " or ") {
+		switch grant {
+		case "READ", "WRITE", "ADMIN", "MONITOR", "BACKUP", "REPLICATION", "MANAGES USERS":
+		default:
+			return "", ""
+		}
+	}
+	return right, table
+}
+
+func permissionAlternatives(right string) []string {
+	var alternatives []string
+	start, depth := 0, 0
+	needGrant := true
+	upper := func(ch byte) bool { return ch >= 'A' && ch <= 'Z' }
+	for i := 0; i < len(right); {
+		if needGrant {
+			if right[i] == '(' {
+				depth++
+				i++
+				continue
+			}
+			if !upper(right[i]) {
+				return nil
+			}
+			i++
+			for i < len(right) && (upper(right[i]) || (right[i] == ' ' && i+1 < len(right) && upper(right[i+1]))) {
+				i++
+			}
+			if strings.HasPrefix(right[i:], " on ") {
+				i += len(" on ")
+				scope := i
+				for i < len(right) && right[i] != ' ' && right[i] != ')' {
+					i++
+				}
+				if name := right[scope:i]; name != "*" && !isName(name) {
+					return nil
+				}
+			}
+			needGrant = false
+			continue
+		}
+		switch {
+		case right[i] == ')' && depth > 0:
+			depth--
+			i++
+		case strings.HasPrefix(right[i:], " or "):
+			if depth == 0 {
+				alternatives = append(alternatives, right[start:i])
+				start = i + len(" or ")
+			}
+			i += len(" or ")
+			needGrant = true
+		case strings.HasPrefix(right[i:], " and "):
+			i += len(" and ")
+			needGrant = true
+		default:
+			return nil
+		}
+	}
+	if needGrant || depth != 0 {
+		return nil
+	}
+	return append(alternatives, right[start:])
+}
+
+// terminalErrorReply uses the server's connection-closing reasons. Older
+// servers use the code alone or repeat it as a generic reason. A repeated
+// HELLO can return generic PROTOCOL after login and leave the session usable.
+func terminalErrorReply(command, code, reason string, keyed bool) bool {
+	switch reason {
+	case "hello_required", "auth_without_hello", "hello_parameter_limit", "hello_timeout",
+		"request_line_limit", "aggregate_input_limit", "parameter_frame_limit",
+		"parameter_framing", "parameter_timeout", "watch_protocol":
+		return code == CodeProtocol
+	case "handshake_limit", "request_line_budget", "input_budget", "closing_reply_budget":
+		return code == CodeBusy
+	case "statement_parameter_limit":
+		return code == CodeInvalidArgument || code == CodeProtocol
+	case "backup_stream_pipeline":
+		return code == CodeInvalidArgument
+	case "auth_failure_limit":
+		return command == "HELLO" || command == "AUTH"
+	case "auth_ban":
+		return code == CodeRateLimited
+	case "user_dropped":
+		return code == CodeAuthRequired
+	case "connection_killed":
+		return code == CodeCancelled
+	case "watch_access_lost":
+		return code == CodeNoTable || code == CodePermissionDenied
+	case "watch_table_dropped":
+		return code == CodeNoTable
+	case "watch_feed_failed":
+		return code == CodeInternal
+	case "slot_watch_failed":
+		return code == CodeInternal || code == CodeNoTable || code == CodeOutOfRange || code == CodeOutcomeUnknown || code == CodeSlotLost
+	case "ack_timeout":
+		return code == CodeTimeout
+	case "slot_takeover":
+		return code == CodeKilled
+	}
+	switch code {
+	case CodeProtocol:
+		return (!keyed || reason == "protocol") && command != "HELLO" && command != "AUTH"
+	case CodeKilled:
+		return !keyed || reason == "killed"
 	case CodeBadRequest:
-		return true
-	case CodeSyntax, CodeNoTable:
-		return withParams
+		return !keyed || reason == "bad_request"
 	}
 	return false
 }
 
-// maxBlockParameterBytes bounds the summed parameter frames of SET BLOCK and
-// DELETE BLOCK on the server; a request over it closes the connection.
-const maxBlockParameterBytes = 67117056
-
-// The server allows one extra message frame at the end of a block write.
-var publishParameterSuffix = regexp.MustCompile(`(?i)\bPUBLISH[ \t]*'[a-z_][a-z0-9_.]{0,62}'[ \t]*\$[0-9]+[ \t]*;?[ \t]*$`)
-
-// foundationCloses reports an error reply after which a protocol_foundation
-// server closes the connection, judged by the code and reason key and by the
-// size of the request's parameters: PROTOCOL, BAD_REQUEST and KILLED,
-// AUTH_REQUIRED reason=user_dropped, BUSY reason=input_budget, and
-// INVALID_ARGUMENT to a SET BLOCK or DELETE BLOCK whose parameterBytes exceed
-// their bound.
-func foundationCloses(reply Reply, command string, parameterBytes int, statement string) bool {
-	switch reply.Code {
-	case CodeProtocol, CodeBadRequest, CodeKilled:
-		return true
-	case CodeAuthRequired:
-		return reply.Keys["reason"] == "user_dropped"
-	case CodeBusy:
-		return reply.Keys["reason"] == "input_budget"
-	case CodeInvalidArgument:
-		if (command != "SET BLOCK" && command != "DELETE BLOCK") || parameterBytes <= maxBlockParameterBytes {
-			return false
-		}
-		return parameterBytes > maxBlockParameterBytes+maxFeedMessageBytes || !publishParameterSuffix.MatchString(statement)
+func terminalReply(command string, reply Reply) bool {
+	if reply.Kind == ReplyError {
+		reason, keyed := reply.Keys["reason"]
+		return terminalErrorReply(command, reply.Code, reason, keyed)
+	}
+	if command == "KILL" && reply.Kind == ReplyMap {
+		reason, _ := reply.Lookup("reason")
+		killed, _ := reply.Lookup("killed")
+		return reason.Kind == ReplyBulk && string(reason.Bulk) == "self_kill" && killed.Kind == ReplyBoolean && killed.Bool
 	}
 	return false
 }

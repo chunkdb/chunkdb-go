@@ -1,6 +1,7 @@
 package chunkdb
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -73,7 +74,7 @@ func genericHandler(_ *fakeServer, conn net.Conn, command string) {
 	case "GET AREA":
 		writeRaw(conn, respArray())
 	case "SCAN CHUNKS":
-		writeRaw(conn, respMap("chunks", respArray(), "more", respBool(false)))
+		writeRaw(conn, scanReply(respArray(), false, respInt(1), 0))
 	case "FLUSH WAL", "CREATE TABLE", "ALTER TABLE", "DROP TABLE":
 		writeSimple(conn, "OK")
 	case "SHOW TABLES":
@@ -199,6 +200,13 @@ func TestClientServerInfo(t *testing.T) {
 	}
 
 	want := ServerInfo{
+		ConnectionID: 1, Features: []string{"protocol_foundation"}, IdleTimeoutMS: 60000,
+		Options: map[string]Reply{}, NotApplied: map[string]string{},
+		Limits: ServerLimits{
+			MaxAreaChunks: 256, MaxAreaResponseBytes: 64 << 20,
+			TxnMaxWrittenChunks: 64, TxnMaxReadChunks: 1024, MaxWatches: 64,
+			MaxReturningRows: 65536, MaxExpressionNodes: 256,
+		},
 		Protocol: 3, ServerVersion: "test", MaxLineBytes: 65536, MaxParameters: 65535,
 		MaxAreaChunks: 256, MaxResponseBytes: 64 << 20, MaxScanLimit: 1024,
 	}
@@ -906,9 +914,9 @@ func TestClientDropsTheConnectionWhenTheServerCloses(t *testing.T) {
 		params bool
 		closes bool
 	}{
-		{"bad request", "ERR BAD_REQUEST line too long", false, true},
-		{"no table with parameters", "ERR NO_TABLE table 'x' does not exist", true, true},
-		{"syntax with parameters", "ERR SYNTAX column 5: a parameter is $ followed by its number", true, true},
+		{"unkeyed framing error", "ERR PROTOCOL line too long", false, true},
+		{"no table with parameters", "ERR NO_TABLE table 'x' does not exist", true, false},
+		{"syntax with parameters", "ERR SYNTAX column 5: a parameter is $ followed by its number", true, false},
 		{"invalid argument with parameters", "ERR INVALID_ARGUMENT the table has no column x", true, false},
 		{"no table without parameters", "ERR NO_TABLE table 'x' does not exist", false, false},
 		{"wrong size", "ERR INVALID_ARGUMENT $1 for column a (u8) must be 8 bytes, got 1", true, false},
@@ -1130,20 +1138,19 @@ func TestClientInFlightRequestsFailWhenConnectionDrops(t *testing.T) {
 	}
 }
 
-// BAD_REQUEST is a closing reply by its code alone, so the client drops the
-// connection before returning it, whether or not it has seen the EOF yet.
+// The framing refusal retires the connection before the reader sees EOF.
 func TestClientReconnectsAfterAClosingErrorReply(t *testing.T) {
 	server := newFakeServer(t, withHello(func(s *fakeServer, conn net.Conn, statement string) {
 		if commandOf(statement) == "SET BLOCK" {
-			writeServerError(conn, "ERR BAD_REQUEST reason=bad_request request line too long")
+			writeServerError(conn, "ERR PROTOCOL reason=parameter_frame_limit frame exceeds its bound")
 			_ = conn.Close()
 			return
 		}
 		genericHandler(s, conn, statement)
 	}))
 	client := newTestClient(t, server, nil)
-	if _, err := client.Do(t.Context(), "SET BLOCK 0 0 IN world nope = $1", []byte{1}); !IsCode(err, CodeBadRequest) {
-		t.Fatalf("got %v, want BAD_REQUEST", err)
+	if _, err := client.Do(t.Context(), "SET BLOCK 0 0 IN world nope = $1", []byte{1}); !IsCode(err, CodeProtocol) {
+		t.Fatalf("got %v, want PROTOCOL", err)
 	}
 	if err := client.Ping(t.Context()); err != nil {
 		t.Fatalf("Ping after closing error: %v", err)
@@ -1178,8 +1185,8 @@ func TestClientReconnectsWhileSocketCloseIsPending(t *testing.T) {
 	}()
 	<-blocked.entered
 	defer func() { close(blocked.release); <-finished }()
-	// Teardown has marked the socket failed but cannot detach it until Close
-	// returns. A plain request must dial without writing into that socket.
+	// Teardown has retired the connection while Close waits. The next request
+	// must dial without writing into that socket.
 	if err := client.Ping(t.Context()); err != nil {
 		t.Fatalf("Ping during teardown: %v", err)
 	}
@@ -1446,7 +1453,10 @@ func TestClientRequestsBehindAClosingReplyWereNotExecuted(t *testing.T) {
 	for _, reply := range []string{
 		"ERR AUTH_REQUIRED reason=user_dropped the user was dropped",
 		"ERR BUSY reason=input_budget input byte budget is full",
-		"ERR KILLED reason=killed the connection was killed",
+		"ERR BUSY reason=request_line_budget incoming requests exceeded the budget",
+		"ERR CANCELLED applied=false reason=connection_killed diagnostic",
+		"ERR INVALID_ARGUMENT reason=statement_parameter_limit diagnostic",
+		"ERR PROTOCOL reason=parameter_frame_limit diagnostic",
 	} {
 		t.Run(reply, func(t *testing.T) {
 			var mu sync.Mutex
@@ -1465,9 +1475,8 @@ func TestClientRequestsBehindAClosingReplyWereNotExecuted(t *testing.T) {
 				case "PING":
 					mu.Lock()
 					if pending == conn {
-						// The server would close the connection now, but the
-						// client must not rely on that.
 						writeServerError(conn, reply)
+						_ = conn.Close()
 						pending = nil
 						mu.Unlock()
 						return
@@ -1503,42 +1512,103 @@ func TestClientRequestsBehindAClosingReplyWereNotExecuted(t *testing.T) {
 	}
 }
 
-func TestFoundationClosingReplies(t *testing.T) {
-	reply := func(code, reason string) Reply {
-		return Reply{Kind: ReplyError, Code: code, Keys: map[string]string{"reason": reason}}
-	}
-	big := maxBlockParameterBytes + 1
-	cases := []struct {
-		reply   Reply
-		command string
-		bytes   int
-		closes  bool
+func TestTerminalReplyCodesAndReasons(t *testing.T) {
+	for _, tc := range []struct {
+		command, code, reason string
+		closes                bool
 	}{
-		{reply(CodeProtocol, "protocol"), "PING", 0, true},
-		{reply(CodeBadRequest, "bad_request"), "PING", 0, true},
-		{reply(CodeKilled, "killed"), "PING", 0, true},
-		{reply(CodeAuthRequired, "user_dropped"), "PING", 0, true},
-		{reply(CodeAuthRequired, "channel_binding"), "PING", 0, false},
-		{reply(CodeBusy, "input_budget"), "SET BLOCK", 0, true},
-		{reply(CodeBusy, "large_chunk_cache_full"), "SET BLOCK", 0, false},
-		{reply(CodeInvalidArgument, "invalid_argument"), "SET BLOCK", big, true},
-		{reply(CodeInvalidArgument, "invalid_argument"), "DELETE BLOCK", big, true},
-		{reply(CodeInvalidArgument, "invalid_argument"), "SET BLOCK", maxBlockParameterBytes, false},
-		{reply(CodeInvalidArgument, "invalid_argument"), "SET CHUNK", big, false},
-		{reply(CodeSyntax, "syntax"), "SET BLOCK", 1, false},
+		{"HELLO", CodeProtocol, "hello_required", true},
+		{"AUTH", CodeProtocol, "auth_without_hello", true},
+		{"HELLO", CodeProtocol, "hello_parameter_limit", true},
+		{"HELLO", CodeProtocol, "hello_timeout", true},
+		{"HELLO", CodeBusy, "handshake_limit", true},
+		{"AUTH", CodeAuthFailed, "auth_failure_limit", true},
+		{"HELLO", CodeRateLimited, "auth_ban", true},
+		{"PING", CodeAuthRequired, "user_dropped", true},
+		{"PING", CodeProtocol, "request_line_limit", true},
+		{"SET BLOCK", CodeBusy, "request_line_budget", true},
+		{"SET BLOCK", CodeBusy, "input_budget", true},
+		{"SET BLOCK", CodeProtocol, "aggregate_input_limit", true},
+		{"SET BLOCK", CodeInvalidArgument, "statement_parameter_limit", true},
+		{"SET BLOCK", CodeProtocol, "statement_parameter_limit", true},
+		{"SET BLOCK", CodeProtocol, "parameter_frame_limit", true},
+		{"SET BLOCK", CodeProtocol, "parameter_framing", true},
+		{"SET BLOCK", CodeProtocol, "parameter_timeout", true},
+		{"KILL", CodeBusy, "closing_reply_budget", true},
+		{"SET BLOCK", CodeCancelled, "connection_killed", true},
+		{"BACKUP STREAM", CodeInvalidArgument, "backup_stream_pipeline", true},
+		{"WATCH", CodeProtocol, "watch_protocol", true},
+		{"WATCH", CodeNoTable, "watch_access_lost", true},
+		{"WATCH", CodePermissionDenied, "watch_access_lost", true},
+		{"WATCH", CodeNoTable, "watch_table_dropped", true},
+		{"WATCH", CodeInternal, "watch_feed_failed", true},
+		{"WATCH", CodeInternal, "slot_watch_failed", true},
+		{"WATCH", CodeNoTable, "slot_watch_failed", true},
+		{"WATCH", CodeOutOfRange, "slot_watch_failed", true},
+		{"WATCH", CodeOutcomeUnknown, "slot_watch_failed", true},
+		{"WATCH", CodeSlotLost, "slot_watch_failed", true},
+		{"WATCH", CodeTimeout, "ack_timeout", true},
+		{"WATCH", CodeKilled, "slot_takeover", true},
+		{"HELLO", CodeProtocol, "", false},
+		{"HELLO", CodeProtocol, "protocol", false},
+		{"SET BLOCK", CodeProtocol, "", true},
+		{"SET BLOCK", CodeProtocol, "protocol", true},
+		{"SET BLOCK", CodeProtocol, "future_reason", false},
+		{"WATCH", CodeKilled, "", true},
+		{"WATCH", CodeKilled, "killed", true},
+		{"SHOW CONNECTIONS", CodeBusy, "reply_budget", false},
+		{"SET BLOCK", CodeInvalidArgument, "invalid_argument", false},
+		{"SET BLOCK", CodeInvalidArgument, "", false},
+		{"SET BLOCK", CodeSyntax, "", false},
+		{"SET BLOCK", CodeCancelled, "cancelled", false},
+		{"SET BLOCK", CodeCancelled, "", false},
+		{"SET BLOCK", CodeBusy, "connection_killed", false},
+		{"SET BLOCK", CodeBusy, "", false},
+	} {
+		t.Run(tc.command+"/"+tc.code+"/"+tc.reason, func(t *testing.T) {
+			line := "-ERR " + tc.code
+			if tc.reason != "" {
+				line += " reason=" + tc.reason
+			}
+			reply := readOne(t, line+" changed diagnostic text\r\n")
+			if got := terminalReply(tc.command, reply); got != tc.closes {
+				t.Fatalf("closes = %t, want %t", got, tc.closes)
+			}
+		})
 	}
-	for _, tc := range cases {
-		if got := foundationCloses(tc.reply, tc.command, tc.bytes, ""); got != tc.closes {
-			t.Errorf("%s %s to %s: got %v, want %v", tc.reply.Code, tc.reply.Keys["reason"], tc.command, got, tc.closes)
-		}
-	}
-	statement := "SET BLOCK 0 0 IN world data = $1 PUBLISH 'world.updated' $2"
-	limit := maxBlockParameterBytes + maxFeedMessageBytes
-	if foundationCloses(reply(CodeInvalidArgument, "invalid_argument"), "SET BLOCK", limit, statement) {
-		t.Fatal("closed on an application error within the publish parameter budget")
-	}
-	if !foundationCloses(reply(CodeInvalidArgument, "invalid_argument"), "SET BLOCK", limit+1, statement) {
-		t.Fatal("kept the connection after the server refused the aggregate input size")
+}
+
+func TestReadLoopRetiresConnectionBeforeReplyIsConsumed(t *testing.T) {
+	for _, tc := range []struct{ command, wire string }{
+		{"SET BLOCK", "-ERR CANCELLED applied=false reason=connection_killed diagnostic\r\n"},
+		{"KILL", respMap("killed", respBool(true), "reason", respBulk("self_kill"))},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			socket, peer := net.Pipe()
+			defer socket.Close()
+			head := &pending{command: tc.command, ch: make(chan result, 1)}
+			follower := &pending{command: "SET BLOCK", ch: make(chan result, 1)}
+			c := &Client{}
+			cn := &conn{client: c, netConn: socket, reader: bufio.NewReader(socket), queue: []*pending{head, follower}}
+			c.active = cn
+			written := make(chan error, 1)
+			go func() {
+				defer peer.Close()
+				_, err := peer.Write([]byte(tc.wire))
+				written <- err
+			}()
+			cn.readLoop()
+			if err := <-written; err != nil {
+				t.Fatal(err)
+			}
+			// No caller consumed the head reply while the reader retired the connection.
+			if got := <-head.ch; got.err != nil || !terminalReply(tc.command, got.reply) {
+				t.Fatalf("head reply: %+v", got)
+			}
+			if got := <-follower.ch; !errors.Is(got.err, errNotExecuted) || c.active != nil {
+				t.Fatalf("follower = %v, active connection = %p", got.err, c.active)
+			}
+		})
 	}
 }
 
@@ -1599,10 +1669,126 @@ func TestClientDoesNotRerunWithAnUnchangedSchema(t *testing.T) {
 
 func TestClientHelloKeepsAKeyedProtocolError(t *testing.T) {
 	server := newFakeServer(t, func(_ *fakeServer, conn net.Conn, _ string) {
-		writeServerError(conn, "ERR PROTOCOL reason=protocol expected HELLO 2")
+		writeServerError(conn, "ERR PROTOCOL reason=hello_required expected HELLO 3")
 	})
 	_, err := Connect(t.Context(), Options{URI: server.uri("")})
 	if !IsCode(err, CodeProtocol) || strings.Contains(err.Error(), "older chunkdb protocol") {
 		t.Fatalf("got %v, want the server's PROTOCOL error", err)
+	}
+}
+
+func TestClosingProtocolRefusalInvalidatesTheSchema(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		write   func(*Client, context.Context, string) (uint64, error)
+	}{
+		{"SET BLOCK", func(c *Client, ctx context.Context, value string) (uint64, error) {
+			return c.SetBlock(ctx, "world", 0, 0, Record{"n": value})
+		}},
+		{"SET CHUNK", func(c *Client, ctx context.Context, value string) (uint64, error) {
+			return c.SetChunkMetadata(ctx, "world", 0, 0, Record{"n": value})
+		}},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			server := newFakeServer(t, withHello(func(s *fakeServer, conn net.Conn, statement string) {
+				switch commandOf(statement) {
+				case "DESCRIBE":
+					width, version := "text(16)", int64(1)
+					if s.acceptedConns() == 2 {
+						width, version = "text(1)", 2
+					}
+					columns := []string{fakeColumn(1, "id", "u8", false, false, respNull)}
+					column := fakeColumn(2, "n", width, false, false, respNull)
+					if tc.command == "SET BLOCK" {
+						columns = append(columns, column)
+					}
+					desc := describeReply("world", version, columns)
+					if tc.command == "SET CHUNK" {
+						desc = strings.Replace(desc, "%6\r\n", "%7\r\n", 1) + respBulk("chunk_columns") + respArray(column)
+					}
+					writeRaw(conn, desc)
+				case tc.command:
+					if string(s.paramsOf(conn)[0]) == "too long" {
+						// The older server repeats the code as its reason.
+						if tc.command == "SET CHUNK" {
+							writeServerError(conn, "ERR PROTOCOL reason=protocol frame overflow")
+						} else {
+							writeServerError(conn, "ERR PROTOCOL reason=parameter_frame_limit frame overflow")
+						}
+						_ = conn.Close()
+						return
+					}
+					writeRaw(conn, respInt(7))
+				}
+			}))
+			c := newTestClient(t, server, nil)
+			if _, err := tc.write(c, t.Context(), "too long"); !IsCode(err, CodeProtocol) {
+				t.Fatalf("first write: %v", err)
+			}
+			if got := server.commands(); len(got) != 3 || c.cachedSchema("world") != nil {
+				t.Fatalf("refused write retried or retained the schema: %v", got)
+			}
+			if version, err := tc.write(c, t.Context(), "x"); err != nil || version != 7 {
+				t.Fatalf("write with a fresh schema: %d, %v", version, err)
+			}
+			if got := server.commands(); len(got) != 6 || got[4] != "DESCRIBE world" || server.acceptedConns() != 2 {
+				t.Fatalf("next write did not reconnect and describe: %v", got)
+			}
+		})
+	}
+}
+
+func TestPipelinedReplySurvivesARejectedPublishWrite(t *testing.T) {
+	// With a raised unparsed-parameter budget, the server can drain an
+	// unknown column's frames and return a nonterminal INVALID_ARGUMENT
+	// even above the old client cutoff, including the PUBLISH allowance.
+	const oldPublishCutoff = 67117056 + maxFeedMessageBytes
+	message := []byte("event")
+	body := make([]byte, oldPublishCutoff+1-len(message))
+	published := make(chan struct{})
+	server := newFakeServer(t, withHello(func(s *fakeServer, conn net.Conn, line string) {
+		switch commandOf(line) {
+		case "PING":
+			writeSimple(conn, "PONG")
+		case "SET BLOCK":
+			if strings.Contains(line, "PUBLISH") {
+				frames := s.paramsOf(conn)
+				if len(frames) != 2 || len(frames[0])+len(frames[1]) <= oldPublishCutoff {
+					t.Error("publish request did not cross the old cutoff")
+				}
+				close(published)
+				return
+			}
+			writeRaw(conn, "-ERR INVALID_ARGUMENT reason=invalid_argument the table has no column missing; use DESCRIBE world to check column names\r\n"+respInt(7))
+		}
+	}))
+	c := newTestClient(t, server, func(opts *Options) {
+		opts.PipelineDepth = 2
+		opts.CommandTimeout = -1
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() {
+		_, err := c.Do(ctx, "SET BLOCK 0 0 IN world missing = $1 PUBLISH 'world.updated' $2", body, message)
+		first <- err
+	}()
+	select {
+	case <-published:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	reply, err := c.Do(ctx, "SET BLOCK 1 0 IN world id = 2")
+	if version, ok := reply.Uint64(); err != nil || !ok || version != 7 {
+		t.Fatalf("later write got %+v, %v", reply, err)
+	}
+	if err := <-first; !IsCode(err, CodeInvalidArgument) {
+		t.Fatalf("published write: %v", err)
+	}
+	if err := c.Ping(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if server.acceptedConns() != 1 {
+		t.Fatal("normal write rejection retired the connection")
 	}
 }

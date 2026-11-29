@@ -118,7 +118,7 @@ func TestTransactionDoesNotReconnectAfterAClosingErrorReply(t *testing.T) {
 		case "BEGIN":
 			writeSimple(conn, "OK")
 		case "SET BLOCK":
-			writeServerError(conn, "ERR INVALID_ARGUMENT the table has no column nope")
+			writeServerError(conn, "ERR PROTOCOL reason=parameter_frame_limit frame exceeds its bound")
 			_ = conn.Close()
 		default:
 			genericHandler(s, conn, statement)
@@ -128,8 +128,8 @@ func TestTransactionDoesNotReconnectAfterAClosingErrorReply(t *testing.T) {
 	attempts := 0
 	_, err := client.Transaction(t.Context(), func(tx *Tx) error {
 		attempts++
-		if _, err := tx.call(t.Context(), "SET BLOCK 0 0 IN world nope = $1", [][]byte{{1}}); !IsCode(err, CodeInvalidArgument) {
-			t.Fatalf("got %v, want INVALID_ARGUMENT", err)
+		if _, err := tx.call(t.Context(), "SET BLOCK 0 0 IN world nope = $1", [][]byte{{1}}); !IsCode(err, CodeProtocol) {
+			t.Fatalf("got %v, want PROTOCOL", err)
 		}
 		err := tx.DeleteBlock(t.Context(), "world", 1, 1)
 		if !errors.Is(err, ErrConnection) || server.acceptedConns() != 1 {

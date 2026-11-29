@@ -82,11 +82,7 @@ func encodeArgs(command string, schema *Schema, args []Arg) ([][]byte, error) {
 		var column Column
 		var ok bool
 		if name, chunk := strings.CutPrefix(arg.Column, "chunk."); chunk {
-			for _, c := range schema.ChunkColumns {
-				if c.Name == name {
-					column, ok = c, true
-				}
-			}
+			column, ok = schema.ChunkColumn(name)
 		} else {
 			column, ok = schema.Column(arg.Column)
 		}

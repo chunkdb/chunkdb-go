@@ -200,9 +200,6 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 		w.cacheSchema(&Schema{Epoch: pos.Epoch, Version: version, Dims: int(dims), Columns: columns, ChunkColumns: chunkColumns})
 		return &SchemaEvent{Position: pos, Version: version, Dims: int(dims), Columns: cloneColumns(columns), ChunkColumns: cloneColumns(chunkColumns)}, nil
 	}
-	if kind == "schema" || (kind == "change" && len(a) == 7) || (kind == "resync" && len(a) == 3) {
-		return w.decodeLegacy(ctx, r)
-	}
 	if len(a) < 3 || a[1].Kind != ReplyBulk || !validEpoch(string(a[1].Bulk)) {
 		return bad()
 	}

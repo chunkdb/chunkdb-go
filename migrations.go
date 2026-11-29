@@ -69,9 +69,6 @@ func (c *Client) MigrateUnit(ctx context.Context, name string, statements ...str
 		if steps[i] == "" || strings.ContainsAny(steps[i], "\r\n\x00") {
 			return MigrationResult{}, requestErrorf("MIGRATE", "statement %d must be a nonempty single line without NUL", i+1)
 		}
-		if table, ok := tableStatementTarget(steps[i]); ok {
-			defer c.forgetSchema(table)
-		}
 	}
 	status, err := c.migrateStep(ctx, Migration{Name: name, Statement: strings.Join(steps, "; ")})
 	if err != nil {

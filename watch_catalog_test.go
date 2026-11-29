@@ -9,7 +9,7 @@ import (
 )
 
 // catalogHello is a HELLO reply that advertises watch_catalog.
-var catalogHello = strings.Replace(helloReply, "%8\r\n", "%9\r\n", 1) + respBulk("features") + respArray(respBulk("watch_catalog"))
+var catalogHello = helloReplyWith(respNull, "watch_catalog")
 
 func catalogEntry(kind, action, name, table, data string) string {
 	return respMap("kind", respBulk(kind), "action", respBulk(action), "name", respBulk(name), "table", table, "data", data)

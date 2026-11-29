@@ -23,27 +23,23 @@ func epochDescription(epoch string, version int64, column string) string {
 		respBulk("dims") + respInt(2) + respBulk("chunk_columns") + respArray()
 }
 
-func epochChange(epoch string, legacy bool) string {
-	fields := []string{respBulk("change"), respBulk(epoch), respInt(11), respInt(123), respNull, respInt(1), respArray(respArray(respInt(0), respInt(0), respNull, respArray(respInt(7))))}
-	if !legacy {
-		fields = append(fields, respNull, respNull, respArray())
-	}
-	return push(fields...)
+func epochChange(epoch string) string {
+	return push(respBulk("change"), respBulk(epoch), respInt(11), respInt(123), respNull, respInt(1),
+		respArray(respArray(respInt(0), respInt(0), respNull, respArray(respInt(7)))), respNull, respNull, respArray())
 }
 
 func TestWatchEpochReplacementWithoutSchemaPush(t *testing.T) {
 	for _, test := range []struct {
 		name, seedEpoch, seedColumn, fallbackEpoch string
 		fallbackVersion                            int64
-		legacyChange, wantError                    bool
+		wantError                                  bool
 		wantDescribes                              int32
 	}{
-		{"modern", watchEpoch, "old", replacementWatchEpoch, 1, false, false, 2},
-		{"legacy_change", watchEpoch, "old", replacementWatchEpoch, 1, true, false, 2},
-		{"wrong_fallback_epoch", watchEpoch, "old", strings.Repeat("f", 32), 1, false, true, 2},
-		{"wrong_fallback_version", watchEpoch, "old", replacementWatchEpoch, 2, false, true, 2},
-		{"legacy_fallback", watchEpoch, "old", "", 1, false, false, 2},
-		{"legacy_seed", "", "new", "", 1, false, false, 1},
+		{"modern", watchEpoch, "old", replacementWatchEpoch, 1, false, 2},
+		{"wrong_fallback_epoch", watchEpoch, "old", strings.Repeat("f", 32), 1, true, 2},
+		{"wrong_fallback_version", watchEpoch, "old", replacementWatchEpoch, 2, true, 2},
+		{"legacy_fallback", watchEpoch, "old", "", 1, false, 2},
+		{"legacy_seed", "", "new", "", 1, false, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -73,7 +69,7 @@ func TestWatchEpochReplacementWithoutSchemaPush(t *testing.T) {
 					case <-attach:
 						// Replace A with B only after DESCRIBE(A) and before
 						// WATCH's reply. No initial schema push hides the race.
-						writeRaw(cn, respMap("epoch", respBulk(replacementWatchEpoch), "revision", respInt(10))+epochChange(replacementWatchEpoch, test.legacyChange))
+						writeRaw(cn, respMap("epoch", respBulk(replacementWatchEpoch), "revision", respInt(10))+epochChange(replacementWatchEpoch))
 					case <-ctx.Done():
 					}
 				case "UNWATCH":
@@ -147,28 +143,21 @@ func TestWatchEpochReplacementWithoutSchemaPush(t *testing.T) {
 }
 
 func TestWatchEpochSchemaPushOwnership(t *testing.T) {
-	for _, legacy := range []bool{false, true} {
-		t.Run(map[bool]string{false: "modern", true: "legacy"}[legacy], func(t *testing.T) {
-			w := &Watch{}
-			for _, owner := range []struct{ epoch, column string }{{watchEpoch, "old"}, {replacementWatchEpoch, "new"}} {
-				columns := respArray(fakeColumn(1, owner.column, "u8", false, false, respNull))
-				frame := push(respBulk("schema"), respMap("epoch", respBulk(owner.epoch), "revision", respInt(10), "schema_version", respInt(1), "dims", respInt(2), "columns", columns, "chunk_columns", respArray()))
-				if legacy {
-					frame = push(respBulk("schema"), respBulk(owner.epoch), respInt(10), respInt(1), columns)
-				}
-				event, err := w.decode(t.Context(), readOne(t, frame))
-				if err != nil {
-					t.Fatal(err)
-				}
-				event.(*SchemaEvent).Columns[0].Name = "caller mutation"
-			}
-			for _, owner := range []struct{ epoch, column string }{{watchEpoch, "old"}, {replacementWatchEpoch, "new"}} {
-				event, err := w.decode(t.Context(), readOne(t, epochChange(owner.epoch, legacy)))
-				if err != nil || !reflect.DeepEqual(event.(*ChangeEvent).Blocks[0].After, Record{owner.column: uint64(7)}) {
-					t.Fatal("schema push overwrote another epoch or retained caller alias", owner, event, err)
-				}
-			}
-		})
+	w := &Watch{}
+	owners := []struct{ epoch, column string }{{watchEpoch, "old"}, {replacementWatchEpoch, "new"}}
+	for _, owner := range owners {
+		frame := watchSchemaPush(owner.epoch, 10, 1, fakeColumn(1, owner.column, "u8", false, false, respNull))
+		event, err := w.decode(t.Context(), readOne(t, frame))
+		if err != nil {
+			t.Fatal(err)
+		}
+		event.(*SchemaEvent).Columns[0].Name = "caller mutation"
+	}
+	for _, owner := range owners {
+		event, err := w.decode(t.Context(), readOne(t, epochChange(owner.epoch)))
+		if err != nil || !reflect.DeepEqual(event.(*ChangeEvent).Blocks[0].After, Record{owner.column: uint64(7)}) {
+			t.Fatal("schema push overwrote another epoch or retained caller alias", owner, event, err)
+		}
 	}
 }
 
@@ -183,7 +172,7 @@ func TestWatchEpochUnknownAfterResync(t *testing.T) {
 			writeRaw(cn, epochDescription(replacementWatchEpoch, 1, "new"))
 		case "WATCH":
 			writeRaw(cn, respMap("epoch", respBulk(watchEpoch), "revision", respInt(5))+
-				push(respBulk("resync"), respBulk(replacementWatchEpoch), respInt(10), respNull, respNull)+epochChange(replacementWatchEpoch, false))
+				push(respBulk("resync"), respBulk(replacementWatchEpoch), respInt(10), respNull, respNull)+epochChange(replacementWatchEpoch))
 		case "UNWATCH":
 			writeSimple(cn, "OK")
 		}

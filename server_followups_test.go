@@ -10,14 +10,6 @@ import (
 	"testing"
 )
 
-func followupHello(features ...string) string {
-	items := make([]string, 0, len(features))
-	for _, feature := range features {
-		items = append(items, respBulk(feature))
-	}
-	return strings.Replace(helloReply, "%8\r\n", "%9\r\n", 1) + respBulk("features") + respArray(items...)
-}
-
 func TestFrozenStatusAndExtendedStatsReplies(t *testing.T) {
 	features := []string{"enabled", respArray(), "compat", respInt(0), "ro_compat", respInt(0), "incompat", respInt(0)}
 	reason := "its slots' durable frontier stopped because durability failure"
@@ -78,7 +70,7 @@ func TestWatchAreaReplacementDrainsOldPushAndKeepsRecoverableError(t *testing.T)
 	server := newFakeServer(t, func(_ *fakeServer, conn net.Conn, line string) {
 		switch line {
 		case "HELLO 3":
-			writeRaw(conn, followupHello("watch_area_replace"))
+			writeRaw(conn, helloReplyWith(respNull, "watch_area_replace"))
 		case "DESCRIBE world":
 			writeRaw(conn, describeReply("world", 1, []string{fakeColumn(1, "n", "u8", false, false, respNull)}))
 		case "WATCH world AREA 0 0 TO 0 0":
@@ -130,7 +122,7 @@ func TestCatalogAfterWire(t *testing.T) {
 	server := newFakeServer(t, func(_ *fakeServer, conn net.Conn, line string) {
 		switch line {
 		case "HELLO 3":
-			writeRaw(conn, followupHello("watch_catalog"))
+			writeRaw(conn, helloReplyWith(respNull, "watch_catalog"))
 		case "UNWATCH":
 			writeSimple(conn, "OK")
 		default:
@@ -223,7 +215,7 @@ func TestPublishRequestAndMessagesPushes(t *testing.T) {
 	server := newFakeServer(t, func(_ *fakeServer, conn net.Conn, line string) {
 		switch commandOf(line) {
 		case "HELLO":
-			writeRaw(conn, followupHello("messages"))
+			writeRaw(conn, helloReplyWith(respNull, "messages"))
 		case "DESCRIBE":
 			writeRaw(conn, describeReply("world", 1, []string{fakeColumn(1, "n", "u8", false, false, respNull)}))
 		case "WATCH":
@@ -284,7 +276,7 @@ func TestSelectionStatementsAndFilteredPageReplies(t *testing.T) {
 	server := newFakeServer(t, func(_ *fakeServer, conn net.Conn, line string) {
 		switch commandOf(line) {
 		case "HELLO":
-			writeRaw(conn, followupHello("area_paging", "scan_area", "block_selection"))
+			writeRaw(conn, helloReplyWith(respNull, "area_paging", "scan_area", "block_selection"))
 		case "DESCRIBE":
 			writeRaw(conn, modelDescription(2, false))
 		case "SCAN CHUNKS":

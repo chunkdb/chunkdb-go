@@ -104,12 +104,12 @@ func TestSlotWatchAckNoReplyAndRecoverableError(t *testing.T) {
 			writeRaw(cn, describeReply("world", 1, []string{fakeColumn(1, "v", "u8", false, false, respNull)}))
 		case "WATCH":
 			commands <- command
-			writeRaw(cn, "+OK "+watchEpoch+" 10\r\n"+changePush(1, respNull, respArray(respInt(2))))
+			writeRaw(cn, watchStartReply(watchEpoch, respInt(10))+changePush(1, respNull, respArray(respInt(2))))
 		case "ACK":
 			commands <- command
 			if command == "ACK 11" {
 				writeServerError(cn, "ERR INVALID_ARGUMENT rejected")
-				writeRaw(cn, push(respBulk("resync"), respBulk(watchEpoch), respInt(12)))
+				writeRaw(cn, push(respBulk("resync"), respBulk(watchEpoch), respInt(12), respNull, respNull))
 			}
 		case "UNWATCH":
 			commands <- command
@@ -170,16 +170,16 @@ func TestSlotWatchAckNoReplyAndRecoverableError(t *testing.T) {
 func TestSlotAckBoundOnlyAdvancesOnChanges(t *testing.T) {
 	commands := make(chan string, 8)
 	columns := []string{fakeColumn(1, "v", "u8", false, false, respNull)}
-	frames := push(respBulk("schema"), respBulk(watchEpoch), respInt(11), respInt(1), respArray(columns...)) +
+	frames := watchSchemaPush(watchEpoch, 11, 1, columns...) +
 		changePush(1, respNull, respArray(respInt(2))) +
-		push(respBulk("resync"), respBulk(watchEpoch), respInt(12)) +
-		push(respBulk("schema"), respBulk(watchEpoch), respInt(13), respInt(2), respArray(columns...))
+		push(respBulk("resync"), respBulk(watchEpoch), respInt(12), respNull, respNull) +
+		watchSchemaPush(watchEpoch, 13, 2, columns...)
 	s := newFakeServer(t, withHello(func(_ *fakeServer, cn net.Conn, command string) {
 		switch verbOf(command) {
 		case "DESCRIBE":
 			writeRaw(cn, describeReply("world", 1, columns))
 		case "WATCH":
-			writeRaw(cn, "+OK "+watchEpoch+" 10\r\n"+frames)
+			writeRaw(cn, watchStartReply(watchEpoch, respInt(10))+frames)
 		case "ACK":
 			commands <- command
 		case "UNWATCH":
@@ -245,7 +245,7 @@ func TestSlotCloseDiscardsAckRejections(t *testing.T) {
 		case "DESCRIBE":
 			writeRaw(cn, describeReply("world", 1, worldColumns))
 		case "WATCH":
-			writeRaw(cn, "+OK "+watchEpoch+" 10\r\n")
+			writeRaw(cn, watchStartReply(watchEpoch, respInt(10)))
 		case "UNWATCH":
 			writeRaw(cn, "-ERR INVALID_ARGUMENT rejected ACK\r\n+OK\r\n")
 		}
@@ -344,7 +344,7 @@ func TestSlotAckUint64AndConcurrentControls(t *testing.T) {
 		case "DESCRIBE":
 			writeRaw(cn, describeReply("world", 1, worldColumns))
 		case "WATCH":
-			writeRaw(cn, "+OK "+watchEpoch+" 18446744073709551615\r\n")
+			writeRaw(cn, watchStartReply(watchEpoch, "(18446744073709551615\r\n"))
 		case "ACK":
 			received <- command
 		case "UNWATCH":
@@ -434,5 +434,46 @@ func TestSlotOwner(t *testing.T) {
 		if _, err := newTestClient(t, server, nil).Slots(t.Context(), ""); !errors.Is(err, ErrProtocol) {
 			t.Fatal(invalid, err)
 		}
+	}
+}
+
+func TestSlotWatchContinuesAfterRateLimitedAck(t *testing.T) {
+	server := newFakeServer(t, withHello(func(_ *fakeServer, conn net.Conn, line string) {
+		switch verbOf(line) {
+		case "DESCRIBE":
+			writeRaw(conn, describeReply("world", 1, worldColumns))
+		case "WATCH":
+			writeRaw(conn, watchStartReply(watchEpoch, respInt(10)))
+		case "ACK":
+			writeRaw(conn, "-ERR RATE_LIMITED reason=statements_per_sec retry_after_ms=25 statement quota reached\r\n"+
+				push(respBulk("progress"), respBulk(watchEpoch), respInt(11)))
+		case "UNWATCH":
+			writeSimple(conn, "OK")
+		}
+	}))
+	c := newTestClient(t, server, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	w, err := c.Watch(ctx, "world", WatchOptions{Slot: "consumer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.Ack(ctx, 10); err != nil {
+		t.Fatal(err)
+	}
+	event, err := w.Next(ctx)
+	var refused *Error
+	if event != nil || !errors.As(err, &refused) || !IsCode(err, CodeRateLimited) || refused.Command != "ACK" ||
+		refused.RetryClass != RetryBackoff || refused.Metadata.RetryAfterMS == nil || *refused.Metadata.RetryAfterMS != 25 {
+		t.Fatalf("ACK refusal: %v, %v", event, err)
+	}
+	event, err = w.Next(ctx)
+	progress, ok := event.(*ProgressEvent)
+	if err != nil || !ok || progress.Position != (Position{watchEpoch, 11}) {
+		t.Fatalf("progress after ACK refusal: %v, %v", event, err)
+	}
+	if err := w.Close(); err != nil || server.lastCommand(t) != "UNWATCH" {
+		t.Fatalf("failed to unwatch on the original socket: %v", err)
 	}
 }

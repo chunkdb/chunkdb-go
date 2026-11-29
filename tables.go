@@ -285,9 +285,8 @@ func (c *Client) DropTable(ctx context.Context, table string, guard ...Guard) er
 
 // tableStatement sends a statement that changes table and drops the cached
 // schema of it, whatever the outcome.
-func (c *Client) tableStatement(ctx context.Context, table, statement string) error {
-	defer c.forgetSchema(table)
-	reply, err := c.call(ctx, statement, nil)
+func (c *Client) tableStatement(ctx context.Context, table, statement string, otherTables ...string) error {
+	reply, err := c.schemaStatement(ctx, statement, nil, append([]string{table}, otherTables...)...)
 	if err != nil {
 		return err
 	}

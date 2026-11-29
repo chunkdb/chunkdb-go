@@ -223,7 +223,7 @@ func TestChunkModelThreeDimensionalFeedFilters(t *testing.T) {
 		case "DESCRIBE":
 			writeRaw(conn, modelDescription(3, false))
 		case "WATCH":
-			writeSimple(conn, "OK "+epoch+" 0")
+			writeRaw(conn, watchStartReply(epoch, respInt(0)))
 		default:
 			writeSimple(conn, "OK")
 		}

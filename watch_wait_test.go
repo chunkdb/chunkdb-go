@@ -89,7 +89,7 @@ func nextExpectedWatch(t *testing.T, w *Watch, kind string, revision, schemaVers
 func TestWatchWaitInterleavedProgress(t *testing.T) {
 	columns := []string{fakeColumn(1, "v", "u8", false, false, respNull)}
 	progress := push(respBulk("progress"), respBulk(watchEpoch), respInt(10))
-	schema := push(respBulk("schema"), respBulk(watchEpoch), respInt(11), respInt(1), respArray(columns...))
+	schema := watchSchemaPush(watchEpoch, 11, 1, columns...)
 	for _, frames := range []string{progress + schema + progress, schema + progress} {
 		_, w := fakeWatch(t, frames+changePush(1, respNull, respArray(respInt(7))), columns)
 		event := nextExpectedWatch(t, w, "change", 11, 1)
@@ -156,7 +156,7 @@ func TestWatchWaitContextBoundsProgress(t *testing.T) {
 func TestWatchWaitSchemaAndResync(t *testing.T) {
 	columns := []string{fakeColumn(1, "v", "u8", false, false, respNull)}
 	progress := push(respBulk("progress"), respBulk(watchEpoch), respInt(10))
-	schema := push(respBulk("schema"), respBulk(watchEpoch), respInt(11), respInt(1), respArray(columns...))
+	schema := watchSchemaPush(watchEpoch, 11, 1, columns...)
 	_, w := fakeWatch(t, progress+schema+progress+changePush(1, respNull, respArray(respInt(7))), columns)
 	if e := nextExpectedWatch(t, w, "schema", 11, 1).(*SchemaEvent); e.Version != 1 {
 		t.Fatal(e)
@@ -165,7 +165,7 @@ func TestWatchWaitSchemaAndResync(t *testing.T) {
 	if e := nextExpectedWatch(t, w, "change", 11, 1).(*ChangeEvent); e.Blocks[0].After["v"] != uint64(7) {
 		t.Fatal(e)
 	}
-	_, resumed := fakeWatch(t, progress+push(respBulk("resync"), respBulk(watchEpoch), respInt(12)), columns)
+	_, resumed := fakeWatch(t, progress+push(respBulk("resync"), respBulk(watchEpoch), respInt(12), respNull, respNull), columns)
 	if e := nextExpectedWatch(t, resumed, "resync", 12, 1).(*ResyncEvent); e.Position.Revision != 12 {
 		t.Fatal(e)
 	}

@@ -54,7 +54,7 @@ func TestWatchProjectionFallbackAfterRename(t *testing.T) {
 }
 
 func TestWatchProjectionEpochBinding(t *testing.T) {
-	for _, mode := range []string{"start_race", "resync", "schema_then_rename", "legacy_schema_then_rename", "unprojected_schema_add"} {
+	for _, mode := range []string{"start_race", "resync", "schema_then_rename", "unprojected_schema_add"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -103,12 +103,7 @@ func TestWatchProjectionEpochBinding(t *testing.T) {
 						if !projected {
 							id = 1
 						}
-						columns := respArray(fakeColumn(id, "id", "u8", false, false, respNull))
-						if mode == "legacy_schema_then_rename" {
-							frames += push(respBulk("schema"), respBulk(newEpoch), respInt(10), respInt(1), columns)
-						} else {
-							frames += push(respBulk("schema"), respMap("epoch", respBulk(newEpoch), "revision", respInt(10), "schema_version", respInt(1), "dims", respInt(2), "columns", columns, "chunk_columns", respArray()))
-						}
+						frames += watchSchemaPush(newEpoch, 10, 1, fakeColumn(id, "id", "u8", false, false, respNull))
 					}
 					row := respArray(respInt(7))
 					if !projected {

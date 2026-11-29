@@ -52,7 +52,7 @@ apply: 7
 Apply changes and save their Position atomically in your destination before acknowledging them.
 After a crash, skip already applied revisions; an ACK alone cannot prevent duplicate external effects.
 `Ack` sends the request without waiting for a success reply; `Close` waits for persistence unless an interrupted write closes the connection.
-`Next` reports recoverable ACK rejections without ending the stream.
+`Next` reports recoverable ACK rejections without ending the stream. If an ACK reaches the user’s statement quota, `Next` returns `CodeRateLimited` with reason `statements_per_sec` and the server’s retry delay.
 
 | Limit or requirement | Value |
 |---|---|

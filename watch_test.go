@@ -15,8 +15,17 @@ import (
 const watchEpoch = "0123456789abcdef0123456789abcdef"
 
 func push(items ...string) string { return ">" + strings.TrimPrefix(respArray(items...), "*") }
+func watchStartReply(epoch, revision string) string {
+	return respMap("epoch", respBulk(epoch), "revision", revision)
+}
+
+func watchSchemaPush(epoch string, revision, version int64, columns ...string) string {
+	return push(respBulk("schema"), respMap("epoch", respBulk(epoch), "revision", respInt(revision),
+		"schema_version", respInt(version), "dims", respInt(2), "columns", respArray(columns...), "chunk_columns", respArray()))
+}
+
 func changePush(version int64, before, after string) string {
-	return push(respBulk("change"), respBulk(watchEpoch), respInt(11), respInt(123), respBulk("writer"), respInt(version), respArray(respArray(respInt(-1), respArray(respInt(math.MaxInt64), respInt(3)), before, after)))
+	return push(respBulk("change"), respBulk(watchEpoch), respInt(11), respInt(123), respBulk("writer"), respInt(version), respArray(respArray(respInt(-1), respArray(respInt(math.MaxInt64), respInt(3)), before, after)), respNull, respNull, respArray())
 }
 func fakeWatch(t *testing.T, frames string, columns []string) (*Client, *Watch) {
 	t.Helper()
@@ -25,7 +34,7 @@ func fakeWatch(t *testing.T, frames string, columns []string) (*Client, *Watch) 
 		case "DESCRIBE":
 			writeRaw(cn, describeReply("world", 1, columns))
 		case "WATCH":
-			writeRaw(cn, "+OK "+watchEpoch+" 10\r\n"+frames)
+			writeRaw(cn, watchStartReply(watchEpoch, respInt(10))+frames)
 		case "UNWATCH":
 			writeSimple(cn, "OK")
 		case "PING":
@@ -52,7 +61,7 @@ func nextWatch(t *testing.T, w *Watch) Event {
 }
 func TestWatchTypedPushes(t *testing.T) {
 	row := respArray(respInt(7), respInt(-2), respBool(true), ",1.25\r\n", ",2.5\r\n", respBulk("\x05"), respBulk("hello"), respBulk("\x00\xff"))
-	frames := changePush(1, respNull, row) + push(respBulk("resync"), respBulk(watchEpoch), respInt(12))
+	frames := changePush(1, respNull, row) + push(respBulk("resync"), respBulk(watchEpoch), respInt(12), respNull, respNull)
 	c, w := fakeWatch(t, frames, worldColumns)
 	if w.Start() != (Position{watchEpoch, 10}) {
 		t.Fatal(w.Start())
@@ -85,7 +94,7 @@ func TestWatchTypedPushes(t *testing.T) {
 func TestWatchSchemaCacheAndCloseDrain(t *testing.T) {
 	old := []string{fakeColumn(1, "v", "u8", false, false, respNull)}
 	changed := []string{fakeColumn(1, "v", "text(16)", false, false, respNull)}
-	frames := changePush(1, respArray(respInt(1)), respArray(respInt(2))) + push(respBulk("schema"), respBulk(watchEpoch), respInt(12), respInt(2), respArray(changed...)) + changePush(2, respArray(respBulk("a")), respArray(respBulk("b")))
+	frames := changePush(1, respArray(respInt(1)), respArray(respInt(2))) + watchSchemaPush(watchEpoch, 12, 2, changed...) + changePush(2, respArray(respBulk("a")), respArray(respBulk("b")))
 	_, w := fakeWatch(t, frames, old)
 	if nextWatch(t, w).(*ChangeEvent).Blocks[0].After["v"] != uint64(2) {
 		t.Fatal("old schema")
@@ -118,7 +127,7 @@ func TestWatchUnknownSchemaFetch(t *testing.T) {
 			mu.Unlock()
 			writeRaw(cn, describeReply("world", int64(n), col))
 		case "WATCH":
-			writeRaw(cn, "+OK "+watchEpoch+" 10\r\n"+changePush(2, respNull, respArray(respInt(-4))))
+			writeRaw(cn, watchStartReply(watchEpoch, respInt(10))+changePush(2, respNull, respArray(respInt(-4))))
 		case "UNWATCH":
 			writeSimple(cn, "OK")
 		}
@@ -193,7 +202,7 @@ func TestWatchLostConnection(t *testing.T) {
 		if verbOf(command) == "DESCRIBE" {
 			writeRaw(cn, describeReply("world", 1, worldColumns))
 		} else if verbOf(command) == "WATCH" {
-			writeRaw(cn, "+OK "+watchEpoch+" 10\r\n")
+			writeRaw(cn, watchStartReply(watchEpoch, respInt(10)))
 			cn.Close()
 		}
 	}))
@@ -235,7 +244,7 @@ func TestWatchHistoricalSchemaUnavailable(t *testing.T) {
 		if verbOf(command) == "DESCRIBE" {
 			writeRaw(cn, describeReply("world", 2, col))
 		} else if verbOf(command) == "WATCH" {
-			writeRaw(cn, "+OK "+watchEpoch+" 10\r\n"+changePush(1, respNull, respArray(respInt(1))))
+			writeRaw(cn, watchStartReply(watchEpoch, respInt(10))+changePush(1, respNull, respArray(respInt(1))))
 		}
 	}))
 	c := newTestClient(t, s, nil)
@@ -258,7 +267,7 @@ func TestWatchNextCancellationThenResume(t *testing.T) {
 		case "DESCRIBE":
 			writeRaw(cn, describeReply("world", 1, worldColumns))
 		case "WATCH":
-			writeRaw(cn, "+OK "+watchEpoch+" 10\r\n")
+			writeRaw(cn, watchStartReply(watchEpoch, respInt(10)))
 			ready <- cn
 		case "UNWATCH":
 			writeSimple(cn, "OK")
@@ -279,7 +288,7 @@ func TestWatchNextCancellationThenResume(t *testing.T) {
 	if err := w.conn.terminalError(); err != nil {
 		t.Fatal(err)
 	}
-	writeRaw(cn, push(respBulk("resync"), respBulk(watchEpoch), respInt(11)))
+	writeRaw(cn, push(respBulk("resync"), respBulk(watchEpoch), respInt(11), respNull, respNull))
 	if nextWatch(t, w).(*ResyncEvent).Position.Revision != 11 {
 		t.Fatal("cancelled wait consumed event")
 	}
@@ -288,7 +297,7 @@ func TestWatchNextCancellationThenResume(t *testing.T) {
 	}
 }
 func TestPushOutsideWatchRejected(t *testing.T) {
-	s := newFakeServer(t, respondWith(push(respBulk("resync"), respBulk(watchEpoch), respInt(11))))
+	s := newFakeServer(t, respondWith(push(respBulk("resync"), respBulk(watchEpoch), respInt(11), respNull, respNull)))
 	c := newTestClient(t, s, nil)
 	if err := c.Ping(t.Context()); !errors.Is(err, ErrProtocol) {
 		t.Fatal(err)
@@ -302,7 +311,7 @@ func TestWatchInvalidSchemaColumns(t *testing.T) {
 		"duplicate_id":   {fakeColumn(1, "a", "u8", false, false, respNull), fakeColumn(1, "b", "u8", false, false, respNull)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, w := fakeWatch(t, push(respBulk("schema"), respBulk(watchEpoch), respInt(11), respInt(2), respArray(columns...)), worldColumns)
+			_, w := fakeWatch(t, watchSchemaPush(watchEpoch, 11, 2, columns...), worldColumns)
 			if _, err := w.Next(t.Context()); !errors.Is(err, ErrProtocol) {
 				t.Fatal(err)
 			}
@@ -337,7 +346,7 @@ func TestWatchCloseCancelsSchemaHandshake(t *testing.T) {
 			mu.Lock()
 			described = true
 			mu.Unlock()
-			writeRaw(cn, "+OK "+watchEpoch+" 10\r\n"+changePush(2, respNull, respArray(respInt(1))))
+			writeRaw(cn, watchStartReply(watchEpoch, respInt(10))+changePush(2, respNull, respArray(respInt(1))))
 		case "UNWATCH":
 			writeSimple(cn, "OK")
 		}
@@ -390,7 +399,7 @@ func TestWatchNextCancellationDuringSchemaLookupKeepsTheStream(t *testing.T) {
 			}
 			writeRaw(cn, describeReply("world", int64(n), col))
 		case "WATCH":
-			writeRaw(cn, "+OK "+watchEpoch+" 10\r\n"+changePush(2, respNull, respArray(respInt(-4))))
+			writeRaw(cn, watchStartReply(watchEpoch, respInt(10))+changePush(2, respNull, respArray(respInt(-4))))
 		case "UNWATCH":
 			writeSimple(cn, "OK")
 		}
@@ -425,5 +434,18 @@ func TestWatchNextCancellationDuringSchemaLookupKeepsTheStream(t *testing.T) {
 	}
 	if err := w.conn.terminalError(); err != nil {
 		t.Fatalf("the watch ended: %v", err)
+	}
+}
+
+func TestWatchRejectsLegacyPushShapes(t *testing.T) {
+	for _, wire := range []string{
+		push(respBulk("schema"), respBulk(watchEpoch), respInt(11), respInt(1), respArray(worldColumns...)),
+		push(respBulk("change"), respBulk(watchEpoch), respInt(11), respInt(123), respNull, respInt(1), respArray()),
+		push(respBulk("resync"), respBulk(watchEpoch), respInt(11)),
+	} {
+		w := &Watch{}
+		if event, err := w.decode(t.Context(), readOne(t, wire)); event != nil || !errors.Is(err, ErrProtocol) {
+			t.Fatalf("legacy push: %v, %v", event, err)
+		}
 	}
 }

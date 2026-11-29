@@ -241,7 +241,6 @@ func TestClientClearsAWriteDeadlineSetAfterTheWrite(t *testing.T) {
 	hooked := &lateCancelConn{Conn: netConn, cancel: cancel}
 	established := &conn{client: client, netConn: hooked, reader: bufio.NewReader(hooked),
 		writer: bufio.NewWriter(hooked), writeTurn: make(chan struct{}, 1)}
-	go established.readLoop()
 	defer func() { _ = established.shutdown(ErrClosed) }()
 
 	// The context ends once the request is written, so its end expires the
@@ -284,5 +283,213 @@ func TestClientRequestWithEndedContextOnAnIdleConnection(t *testing.T) {
 	}
 	if err := client.Ping(t.Context()); err != nil {
 		t.Fatalf("Ping: %v", err)
+	}
+}
+
+type gatedSocketClose struct {
+	net.Conn
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c *gatedSocketClose) Close() error {
+	err := c.Conn.Close()
+	close(c.entered)
+	<-c.release
+	return err
+}
+
+func TestTerminalRefusalSurvivesBlockedFrameWrite(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	socket, peer := net.Pipe()
+	defer socket.Close()
+	defer peer.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = peer.SetDeadline(deadline)
+	}
+
+	blocked := &gatedSocketClose{Conn: socket, entered: make(chan struct{}), release: make(chan struct{})}
+	defer close(blocked.release)
+	client, err := NewClient(Options{CommandTimeout: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema, err := parseSchema(readOne(t, describeReply("world", 1,
+		[]string{fakeColumn(1, "data", "text(32768)", false, false, respNull)})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.schemas["world"] = schema
+	cn := &conn{client: client, netConn: blocked, reader: bufio.NewReader(blocked),
+		writer: bufio.NewWriter(blocked), writeTurn: make(chan struct{}, 1), readerStarted: true}
+	client.active = cn
+	go cn.readLoop()
+
+	refused := make(chan error, 1)
+	go func() {
+		_, err := client.SetBlock(ctx, "world", 0, 0, Record{"data": strings.Repeat("x", 32768)})
+		refused <- err
+	}()
+	reader := bufio.NewReader(peer)
+	if line, err := reader.ReadString('\n'); err != nil || line != "SET BLOCK 0 0 IN world data = $1\r\n" {
+		t.Fatalf("request line: %q, %v", line, err)
+	}
+	if header, err := reader.ReadString('\n'); err != nil || header != "$32768\r\n" {
+		t.Fatalf("parameter header: %q, %v", header, err)
+	}
+
+	// The body remains blocked while the peer refuses the frame. Hold
+	// Close after it interrupts Write so the caller must use a committed reply.
+	if _, err := peer.Write([]byte("-ERR PROTOCOL reason=parameter_frame_limit frame too large\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-blocked.entered:
+	case <-ctx.Done():
+		t.Fatal("socket was not closed", ctx.Err())
+	}
+	select {
+	case err := <-refused:
+		if !IsCode(err, CodeProtocol) || client.cachedSchema("world") != nil {
+			t.Fatalf("write lost the refusal or kept the stale schema: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("writer did not receive the committed refusal", ctx.Err())
+	}
+}
+
+type triggeredDeadline struct {
+	context.Context
+	expired <-chan struct{}
+}
+
+func (d triggeredDeadline) Done() <-chan struct{} { return d.expired }
+
+func (d triggeredDeadline) Err() error {
+	select {
+	case <-d.expired:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+type deadlineOnWriteReturn struct {
+	net.Conn
+	expired <-chan struct{}
+}
+
+func (c *deadlineOnWriteReturn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err == nil && strings.HasPrefix(string(p), "SET BLOCK") {
+		<-c.expired
+		return n, context.DeadlineExceeded
+	}
+	return n, err
+}
+
+func TestQueuedDeadlineRespectsCommittedRetirement(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	socket, peer := net.Pipe()
+	defer socket.Close()
+	defer peer.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = peer.SetDeadline(deadline)
+	}
+
+	expired := make(chan struct{})
+	expire := sync.OnceFunc(func() { close(expired) })
+	defer expire()
+	wire := &deadlineOnWriteReturn{Conn: socket, expired: expired}
+	client := &Client{}
+	cn := &conn{client: client, netConn: wire, reader: bufio.NewReader(wire),
+		writer: bufio.NewWriter(wire), writeTurn: make(chan struct{}, 1), readerStarted: true}
+	client.active = cn
+	// Use the existing teardown signal to observe retirement while
+	// detachment is blocked. The self-KILL map follows the reply queue.
+	retired := make(chan struct{})
+	cn.watch = &Watch{done: retired}
+	go cn.readLoop()
+	first := make(chan error, 1)
+	go func() {
+		_, err := cn.roundTrip(callDeadline{parent: ctx, ctx: ctx, command: "KILL"}, []byte("KILL CONNECTION 1\r\n"))
+		first <- err
+	}()
+	reader := bufio.NewReader(peer)
+	if line, err := reader.ReadString('\n'); err != nil || line != "KILL CONNECTION 1\r\n" {
+		t.Fatalf("head request: %q, %v", line, err)
+	}
+	deadline := triggeredDeadline{Context: ctx, expired: expired}
+	follower := make(chan error, 1)
+	go func() {
+		_, err := cn.roundTrip(callDeadline{parent: deadline, ctx: deadline, command: "SET BLOCK"},
+			[]byte("SET BLOCK 0 0 IN world id = 1\r\n"))
+		follower <- err
+	}()
+	if line, err := reader.ReadString('\n'); err != nil || line != "SET BLOCK 0 0 IN world id = 1\r\n" {
+		t.Fatalf("queued request: %q, %v", line, err)
+	}
+
+	func() {
+		client.mu.Lock()
+		defer client.mu.Unlock()
+		if _, err := peer.Write([]byte(respMap("killed", respBool(true), "reason", respBulk("self_kill")))); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-retired:
+		case <-ctx.Done():
+			t.Fatal("connection was not retired", ctx.Err())
+		}
+		expire()
+		select {
+		case err := <-follower:
+			var typed *Error
+			if !errors.Is(err, errNotExecuted) || !errors.As(err, &typed) || typed.RetryClass != "" {
+				t.Fatalf("queued request lost its committed outcome: %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatal("queued result depended on socket detachment", ctx.Err())
+		}
+	}()
+	select {
+	case err := <-first:
+		if err != nil {
+			t.Fatal("self-KILL did not receive its reply", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func TestHelloRetainsRefusalBeforePeerReadsRequest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	socket, peer := net.Pipe()
+	defer socket.Close()
+	defer peer.Close()
+
+	client, err := NewClient(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cn := &conn{client: client, netConn: socket, reader: bufio.NewReader(socket),
+		writer: bufio.NewWriter(socket), writeTurn: make(chan struct{}, 1)}
+	written := make(chan error, 1)
+	go func() {
+		// There is no reader on the peer; HELLO cannot be written.
+		_, err := peer.Write([]byte("-ERR BUSY reason=handshake_limit handshake slots exhausted\r\n"))
+		written <- err
+	}()
+	err = client.helloOn(ctx, cn)
+	var serverErr *Error
+	if !errors.As(err, &serverErr) || !IsCode(err, CodeBusy) || serverErr.Metadata.Reason != "handshake_limit" ||
+		serverErr.RetryClass != RetryBackoff {
+		t.Fatalf("early HELLO refusal: %+v", err)
+	}
+	if err := <-written; err != nil {
+		t.Fatal(err)
 	}
 }
