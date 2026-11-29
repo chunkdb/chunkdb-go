@@ -9,6 +9,9 @@ uses protocol 3 (CQL); see the engine's
 ## Unreleased
 
 ### Added
+- Add replication watches with typed commit, schema and tombstone events, including commit framing for APPLY. Decode the catalog snapshot completeness flag and support creating, watching and inspecting slot partitions (chunkdb/chunkdb#151).
+- Report migration units with their ordered steps and outcome, and expose continuous WAL archive status in `Status` (chunkdb/chunkdb#151).
+- Add `CheckTable` and `BackupWithOptions` for online chunk verification and backups that report skipped damaged chunks (chunkdb/chunkdb#151).
 - Decode frozen table status, extended table stats, multi-area slot filters, commit-time defaults, follower and expiry options, and structured disk-budget errors (chunkdb/chunkdb#151).
 - Add multi-area slot creation, watch area replacement, catalog resume, spatial scan and aggregate selectors, and filtered area and block pages (chunkdb/chunkdb#151).
 - Add atomic migration units, write publication and message events, follower APPLY helpers, and validated streaming backups (chunkdb/chunkdb#151).

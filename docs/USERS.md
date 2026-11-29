@@ -45,8 +45,8 @@ Use TLS over an untrusted network.
 | `RightAdmin` | Includes `RightWrite`, which includes `RightRead`. |
 | `AllTables` | Grants a right on all tables, including future tables. |
 | Prefix grant | `Grant(ctx, right, "tenant1_*", user)` covers every table whose name starts with `tenant1_`, future tables included; it stays when a table is dropped. |
-| `RightMonitor`, `RightBackup`, `RightReplication` | Server rights, granted on `AllTables` only. MONITOR reads metrics, status, every connection, every table's stats and slots, and the catalog watch. BACKUP takes backups and restores a table under a name it has ADMIN on. REPLICATION is required by APPLY, including `Apply` and `ApplyProgress`, and when creating a follower table. `User.ServerRights` lists these rights. |
-| Table-specific grant | Disappears when that table is dropped. |
+| `RightMonitor`, `RightBackup`, `RightReplication` | Server rights, granted on `AllTables` only. MONITOR can read metrics, status, connections, table stats and slots, watch the catalog and run `CheckTable`. BACKUP takes backups and restores a table under a name it has ADMIN on. REPLICATION permits `WatchReplication`, `Apply`, `ApplyProgress` and follower creation. `User.ServerRights` lists these rights. |
+| Table-specific grant | Disappears when that table is dropped and follows it when renamed. |
 | `Revoke` | Removes the named right and rights above it. |
 | MANAGES USERS | Permits user administration and grants, independently of table rights. |
 | `SetManagesUsers`, `DropUser`, `Users` | Require MANAGES USERS. |

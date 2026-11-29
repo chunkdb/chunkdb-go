@@ -171,7 +171,24 @@ type ServerStatus struct {
 	Tables            []TableFeatureStatus
 	Fenced            []FencedTable
 	ActivationPending bool
-	Fields            map[string]Reply
+	// Archive is present while continuous WAL archiving is enabled.
+	Archive *ArchiveStatus
+	Fields  map[string]Reply
+}
+
+// ArchiveStatus reports the last continuous WAL archiving pass.
+type ArchiveStatus struct {
+	Mode        string // "dir" or "command"
+	LastSealMS  uint64 // capture time in Unix milliseconds, or zero before the first seal
+	Error       *string
+	StagedBytes uint64
+	Tables      []ArchiveTableStatus
+}
+
+// ArchiveTableStatus reports a table's revision in the last published seal.
+type ArchiveTableStatus struct {
+	Name     string
+	Revision uint64
 }
 
 func parseFeatureStatus(r Reply) (FeatureStatus, error) {
@@ -286,6 +303,42 @@ func parseStatus(r Reply) (ServerStatus, error) {
 			}
 			status.Fenced = append(status.Fenced, FencedTable{Name: string(name.Bulk), Reason: string(reason.Bulk)})
 		}
+	}
+	if archive, exists := r.Lookup("archive"); exists {
+		status.Archive, err = parseArchiveStatus(archive)
+		if err != nil {
+			return status, err
+		}
+	}
+	return status, nil
+}
+
+func parseArchiveStatus(r Reply) (*ArchiveStatus, error) {
+	const command = "SHOW STATUS"
+	mode, _ := r.Lookup("mode")
+	seal, _ := r.Lookup("last_seal_ms")
+	passError, _ := r.Lookup("error")
+	staged, _ := r.Lookup("staged_bytes")
+	tables, _ := r.Lookup("tables")
+	lastSealMS, sealOK := seal.Uint64()
+	stagedBytes, stagedOK := staged.Uint64()
+	if r.Kind != ReplyMap || mode.Kind != ReplyBulk || !sealOK || !stagedOK || tables.Kind != ReplyArray {
+		return nil, protocolErrorf(command, "invalid archive status")
+	}
+	status := &ArchiveStatus{Mode: string(mode.Bulk), LastSealMS: lastSealMS, StagedBytes: stagedBytes}
+	var err error
+	if status.Error, err = nullableText(passError); err != nil {
+		return nil, protocolErrorf(command, "invalid archive error")
+	}
+	status.Tables = make([]ArchiveTableStatus, 0, len(tables.Array))
+	for _, table := range tables.Array {
+		name, _ := table.Lookup("name")
+		rev, _ := table.Lookup("revision")
+		revision, ok := rev.Uint64()
+		if table.Kind != ReplyMap || name.Kind != ReplyBulk || !isName(string(name.Bulk)) || !ok {
+			return nil, protocolErrorf(command, "invalid archive table")
+		}
+		status.Tables = append(status.Tables, ArchiveTableStatus{Name: string(name.Bulk), Revision: revision})
 	}
 	return status, nil
 }
@@ -462,6 +515,11 @@ type MigrationRecord struct {
 	// User is the applying user; empty when you lack MANAGES USERS.
 	User      string
 	Statement string
+	// Outcome is "applied" when reported by the server.
+	Outcome string
+	// Steps holds the ordered statement text, including for a one-step unit.
+	// It is nil if the server omits it or cannot parse an older record.
+	Steps []string
 }
 
 func parseMigrations(reply Reply) ([]MigrationRecord, error) {
@@ -490,6 +548,23 @@ func parseMigrations(reply Reply) ([]MigrationRecord, error) {
 		if record.Statement, err = fieldText(command, fields, "statement"); err != nil {
 			return nil, err
 		}
+		if _, exists := fields["outcome"]; exists {
+			if record.Outcome, err = fieldText(command, fields, "outcome"); err != nil {
+				return nil, err
+			}
+		}
+		if steps, exists := fields["steps"]; exists && steps.Kind != ReplyNull {
+			if steps.Kind != ReplyArray {
+				return nil, protocolErrorf(command, "invalid steps")
+			}
+			record.Steps = make([]string, 0, len(steps.Array))
+			for _, step := range steps.Array {
+				if step.Kind != ReplyBulk {
+					return nil, protocolErrorf(command, "invalid step")
+				}
+				record.Steps = append(record.Steps, string(step.Bulk))
+			}
+		}
 		records = append(records, record)
 	}
 	return records, nil
@@ -514,6 +589,8 @@ type BackupCut struct {
 type BackupResult struct {
 	Tables, Files, Bytes uint64
 	Cuts                 []BackupCut
+	// Skipped lists chunks omitted by BACKUP TO ... SKIP DAMAGED.
+	Skipped []SkippedChunk
 }
 
 func parseBackup(reply Reply) (BackupResult, error) {
@@ -549,6 +626,23 @@ func parseBackup(reply Reply) (BackupResult, error) {
 		}
 		result.Cuts = append(result.Cuts, entry)
 	}
+	if skipped, exists := fields["skipped"]; exists {
+		if skipped.Kind != ReplyArray {
+			return BackupResult{}, protocolErrorf(command, "invalid skipped chunks")
+		}
+		result.Skipped = make([]SkippedChunk, 0, len(skipped.Array))
+		for _, item := range skipped.Array {
+			table, _ := item.Lookup("table")
+			if table.Kind != ReplyBulk || !isName(string(table.Bulk)) {
+				return BackupResult{}, protocolErrorf(command, "invalid skipped chunk table")
+			}
+			damage, err := parseChunkDamage(command, item)
+			if err != nil {
+				return BackupResult{}, err
+			}
+			result.Skipped = append(result.Skipped, SkippedChunk{Table: string(table.Bulk), ChunkDamage: damage})
+		}
+	}
 	return result, nil
 }
 
@@ -562,15 +656,34 @@ func quoteName(command, what, value string) (string, error) {
 // Backup writes a backup of every table to destination under the server's
 // --backup-dir (BACKUP TO). It requires BACKUP or MANAGES USERS.
 func (c *Client) Backup(ctx context.Context, destination string) (BackupResult, error) {
+	return c.BackupWithOptions(ctx, destination, BackupOptions{})
+}
+
+// BackupOptions controls a server-side backup.
+type BackupOptions struct {
+	// SkipDamaged allows the backup to omit damaged chunks. The reply lists them.
+	SkipDamaged bool
+}
+
+// BackupWithOptions runs BACKUP TO with optional SKIP DAMAGED.
+func (c *Client) BackupWithOptions(ctx context.Context, destination string, opts BackupOptions) (BackupResult, error) {
 	quoted, err := quoteName("BACKUP", "destination", destination)
 	if err != nil {
 		return BackupResult{}, err
 	}
-	reply, err := c.call(ctx, "BACKUP TO "+quoted, nil)
+	statement := "BACKUP TO " + quoted
+	if opts.SkipDamaged {
+		statement += " SKIP DAMAGED"
+	}
+	reply, err := c.call(ctx, statement, nil)
 	if err != nil {
 		return BackupResult{}, err
 	}
-	return parseBackup(reply)
+	result, err := parseBackup(reply)
+	if err == nil && opts.SkipDamaged && result.Skipped == nil {
+		return BackupResult{}, protocolErrorf("BACKUP", "missing skipped chunks")
+	}
+	return result, err
 }
 
 // RestoreOptions selects the name of a restored table.
@@ -680,6 +793,13 @@ func (p *Pool) Migrations(ctx context.Context) ([]MigrationRecord, error) {
 // Backup runs [Client.Backup] on a leased client.
 func (p *Pool) Backup(ctx context.Context, destination string) (BackupResult, error) {
 	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (BackupResult, error) { return c.Backup(ctx, destination) })
+}
+
+// BackupWithOptions runs [Client.BackupWithOptions] on a leased client.
+func (p *Pool) BackupWithOptions(ctx context.Context, destination string, opts BackupOptions) (BackupResult, error) {
+	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (BackupResult, error) {
+		return c.BackupWithOptions(ctx, destination, opts)
+	})
 }
 
 // RestoreTable runs [Client.RestoreTable] on a leased client.

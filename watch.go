@@ -27,7 +27,9 @@ type Position struct {
 type WatchOptions struct {
 	// Slot selects a durable consumer. Empty keeps an in-memory watch.
 	Slot string
-	Area *Area
+	// Partitions selects zero-based partitions of Slot. An empty list holds all of them.
+	Partitions []int
+	Area       *Area
 	// Area3D selects an explicit three-axis box and cannot be combined with Area.
 	Area3D *Area3D
 	// Areas selects up to 64 two-dimensional areas; a change inside any of
@@ -41,7 +43,7 @@ type WatchOptions struct {
 	Columns  []string
 	NoBefore bool
 	Chunks   bool
-	// Takeover revokes the current owner of Slot.
+	// Takeover closes the current watch holding the requested slot partitions.
 	Takeover bool
 	// AckTimeout requires a slot and a positive whole number of milliseconds.
 	// Zero disables this watch's acknowledgement deadline.
@@ -96,8 +98,8 @@ type SchemaEvent struct {
 func (e *SchemaEvent) GetPosition() Position { return e.Position }
 
 // ResyncEvent asks the consumer to re-read state on another connection. On a
-// [Client.WatchCatalog] stream it means: discard the catalog and rebuild it
-// from the next event, which holds the whole catalog.
+// [Client.WatchCatalog] stream, discard your catalog and rebuild it from the
+// next snapshot on the same connection.
 type ResyncEvent struct {
 	Position     Position
 	ParentEpoch  *string
@@ -140,6 +142,8 @@ type Watch struct {
 	delivered      Position
 	// catalog marks a WATCH CATALOG stream, which has no table schema.
 	catalog bool
+	// replication marks a WATCH REPLICATION stream, which uses parameter rows.
+	replication bool
 }
 
 // Watch opens a stream with the client's endpoint, TLS options and login.
@@ -161,6 +165,24 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 			return nil, err
 		}
 		statement += " SLOT '" + opts.Slot + "'"
+	}
+	if len(opts.Partitions) != 0 {
+		if opts.Slot == "" {
+			return nil, requestErrorf("WATCH", "PARTITION requires a slot")
+		}
+		if len(opts.Partitions) > maxSlotPartitions {
+			return nil, requestErrorf("WATCH", "at most %d partitions are allowed", maxSlotPartitions)
+		}
+		var seen [maxSlotPartitions]bool
+		partitions := make([]string, 0, len(opts.Partitions))
+		for _, id := range opts.Partitions {
+			if id < 0 || id >= maxSlotPartitions || seen[id] {
+				return nil, requestErrorf("WATCH", "invalid or duplicate partition %d", id)
+			}
+			seen[id] = true
+			partitions = append(partitions, strconv.Itoa(id))
+		}
+		statement += " PARTITION " + strings.Join(partitions, ", ")
 	}
 	filters, err := feedFilterClause("WATCH", append(optionalArea(opts.Area), opts.Areas...), append(optionalArea(opts.Area3D), opts.Areas3D...), opts.Columns, opts.NoBefore, opts.Chunks)
 	if err != nil {
@@ -497,8 +519,8 @@ func (w *Watch) ReplaceAreas3D(ctx context.Context, areas ...Area3D) (Position, 
 
 func (w *Watch) replaceAreas(ctx context.Context, areas []Area, areas3D []Area3D) (Position, error) {
 	const command = "WATCH AREA"
-	if w.catalog || w.slot != "" {
-		return Position{}, requestErrorf(command, "requires a table watch without a slot")
+	if w.catalog || w.replication || w.slot != "" {
+		return Position{}, requestErrorf(command, "requires an ordinary table watch without a slot")
 	}
 	if len(areas)+len(areas3D) == 0 {
 		return Position{}, requestErrorf(command, "requires at least one area")
@@ -688,14 +710,17 @@ type CatalogChange struct {
 }
 
 // CatalogEvent is one event of [Client.WatchCatalog]. User names the user
-// whose statement sent it, and is nil in a whole-catalog event and for a watch
-// without MANAGES USERS; Txn is nil.
+// whose statement sent it, and is nil in a snapshot and for a watch
+// without MANAGES USERS. Txn is nil.
 type CatalogEvent struct {
 	Position     Position
 	CommitTimeMs uint64
 	User         *string
 	Events       []CatalogChange
 	Txn          *uint64
+	// Whole reports that this snapshot includes every table identity.
+	// It is false for incremental events, incomplete snapshots and legacy replies.
+	Whole bool
 }
 
 func (e *CatalogEvent) GetPosition() Position { return e.Position }
@@ -807,6 +832,9 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 	if w.catalog && kind != "catalog" && kind != "progress" && kind != "resync" {
 		return bad()
 	}
+	if w.replication && kind != "schema" && kind != "progress" && kind != "resync" {
+		return decodeReplicationPush(r)
+	}
 	if kind == "schema" && len(a) >= 2 && a[1].Kind == ReplyMap {
 		payload := a[1]
 		pos, err := parsePositionMap(payload)
@@ -833,9 +861,14 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 		if err != nil {
 			return nil, err
 		}
+		schema := SchemaEvent{Position: pos, Version: version, Dims: int(dims), Columns: columns, ChunkColumns: chunkColumns}
+		if w.replication {
+			return decodeReplicationSchema(schema, payload)
+		}
 		w.bindProjectionSchema(pos.Epoch, columns)
 		w.cacheSchema(&Schema{Epoch: pos.Epoch, Version: version, Dims: int(dims), Columns: columns, ChunkColumns: chunkColumns})
-		return &SchemaEvent{Position: pos, Version: version, Dims: int(dims), Columns: cloneColumns(columns), ChunkColumns: cloneColumns(chunkColumns)}, nil
+		schema.Columns, schema.ChunkColumns = cloneColumns(columns), cloneColumns(chunkColumns)
+		return &schema, nil
 	}
 	if len(a) < 3 || a[1].Kind != ReplyBulk || !wire.ValidEpoch(string(a[1].Bulk)) {
 		return bad()
@@ -1046,7 +1079,14 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &CatalogEvent{Position: pos, CommitTimeMs: ms, User: user, Events: events, Txn: txn}, nil
+		event := &CatalogEvent{Position: pos, CommitTimeMs: ms, User: user, Events: events, Txn: txn}
+		if len(a) >= 8 {
+			if a[7].Kind != ReplyBoolean {
+				return bad()
+			}
+			event.Whole = a[7].Bool
+		}
+		return event, nil
 	}
 	return bad()
 }
@@ -1069,14 +1109,14 @@ func nullableUint64(r Reply) (*uint64, error) {
 // [ErrProtocol] error before WATCH is sent.
 //
 // [Watch.Start] is the catalog epoch and revision. [Watch.Next] returns
-// [*CatalogEvent] values; the first holds the whole catalog, one create per
-// table, user and slot. A [*ResyncEvent] means the watch fell behind: discard
-// the catalog you built and rebuild it from the next event, which holds the
-// whole catalog again. A [*ProgressEvent] moves the position without a change.
+// [*CatalogEvent] values; the first is a snapshot of available visible
+// tables, users and slots. A [*ResyncEvent] means the watch fell behind:
+// discard the catalog you built and rebuild it from the next snapshot.
+// A [*ProgressEvent] moves the position without a change.
 // Use [Client.WatchCatalogAfter] to resume from a saved event or progress.
 // A catalog watch has no slot, so [Watch.Ack] is refused.
 func (c *Client) WatchCatalog(ctx context.Context) (*Watch, error) {
-	return c.watchCatalog(ctx, "WATCH CATALOG")
+	return c.openWatchWithoutDescribe(ctx, "WATCH CATALOG", "watch_catalog")
 }
 
 // WatchCatalogAfter resumes a catalog view from a saved position. An epoch
@@ -1086,10 +1126,10 @@ func (c *Client) WatchCatalogAfter(ctx context.Context, after Position) (*Watch,
 	if !wire.ValidEpoch(after.Epoch) {
 		return nil, requestErrorf("WATCH CATALOG", "epoch must be 32 hex digits")
 	}
-	return c.watchCatalog(ctx, "WATCH CATALOG AFTER "+after.Epoch+" "+strconv.FormatUint(after.Revision, 10))
+	return c.openWatchWithoutDescribe(ctx, "WATCH CATALOG AFTER "+after.Epoch+" "+strconv.FormatUint(after.Revision, 10), "watch_catalog")
 }
 
-func (c *Client) watchCatalog(ctx context.Context, statement string) (*Watch, error) {
+func (c *Client) openWatchWithoutDescribe(ctx context.Context, statement, feature string) (*Watch, error) {
 	const command = "WATCH"
 	c.mu.Lock()
 	closed := c.closed
@@ -1098,17 +1138,19 @@ func (c *Client) watchCatalog(ctx context.Context, statement string) (*Watch, er
 		return nil, closedError(command)
 	}
 	dedicated := c.copyOptions()
-	w := &Watch{client: dedicated, catalog: true, pushes: make(chan Reply), closing: make(chan struct{}), done: make(chan struct{}), nextGate: make(chan struct{}, 1)}
+	w := &Watch{client: dedicated, catalog: feature == "watch_catalog", replication: feature == "replication_watch", pushes: make(chan Reply), closing: make(chan struct{}), done: make(chan struct{}), nextGate: make(chan struct{}, 1)}
 	w.controlGate = make(chan struct{}, 1)
 	w.ackContext, w.ackCancel = context.WithCancel(context.Background())
 	cn, err := dedicated.connection(ctx)
 	if err != nil {
+		w.ackCancel()
 		_ = dedicated.Close()
 		return nil, err
 	}
-	if !cn.info.Supports("watch_catalog") {
+	if !cn.info.Supports(feature) {
+		w.ackCancel()
 		_ = dedicated.Close()
-		return nil, requestErrorf(command, "the server does not support watch_catalog")
+		return nil, requestErrorf(command, "the server does not support %s", feature)
 	}
 	w.conn = cn
 	cn.mu.Lock()
@@ -1128,6 +1170,7 @@ func (c *Client) watchCatalog(ctx context.Context, statement string) (*Watch, er
 		}
 	}
 	if err != nil {
+		w.ackCancel()
 		_ = dedicated.Close()
 		return nil, err
 	}
@@ -1138,17 +1181,17 @@ func (c *Client) watchCatalog(ctx context.Context, statement string) (*Watch, er
 // WatchCatalog opens a catalog watch on a dedicated connection without
 // consuming a pool lease; see [Client.WatchCatalog].
 func (p *Pool) WatchCatalog(ctx context.Context) (*Watch, error) {
-	return p.watchCatalog(ctx, (*Client).WatchCatalog)
+	return p.openDedicatedWatch(ctx, (*Client).WatchCatalog)
 }
 
 // WatchCatalogAfter opens a dedicated connection as in [Client.WatchCatalogAfter].
 func (p *Pool) WatchCatalogAfter(ctx context.Context, after Position) (*Watch, error) {
-	return p.watchCatalog(ctx, func(c *Client, ctx context.Context) (*Watch, error) {
+	return p.openDedicatedWatch(ctx, func(c *Client, ctx context.Context) (*Watch, error) {
 		return c.WatchCatalogAfter(ctx, after)
 	})
 }
 
-func (p *Pool) watchCatalog(ctx context.Context, open func(*Client, context.Context) (*Watch, error)) (*Watch, error) {
+func (p *Pool) openDedicatedWatch(ctx context.Context, open func(*Client, context.Context) (*Watch, error)) (*Watch, error) {
 	p.mu.Lock()
 	closed := p.closed
 	p.mu.Unlock()

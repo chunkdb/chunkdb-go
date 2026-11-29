@@ -1048,6 +1048,10 @@ func (cn *conn) readLoop() {
 			}
 			switch string(reply.Array[0].Bulk) {
 			case "schema", "change", "progress", "resync", "chunks", "catalog":
+			case "replication", "collect", "compact":
+				if watch == nil || !watch.replication {
+					continue
+				}
 			default:
 				continue // Fully decoded unknown pushes consume no ordinary response.
 			}
