@@ -485,8 +485,9 @@ func fakeCatalogServer(t *testing.T, hello string, frames string) *fakeServer {
 func TestWatchCatalogDecodesEvents(t *testing.T) {
 	user := testfixture.RespMap("name", testfixture.RespBulk("bot"), "manages_users", testfixture.RespBool(false), "grants", testfixture.RespMap("world", testfixture.RespBulk("READ")),
 		"server_rights", testfixture.RespArray(testfixture.RespBulk("MONITOR")), "verifiers", testfixture.RespInt(1))
-	filters := testfixture.RespMap("area", testfixture.RespArray(testfixture.RespInt(0), testfixture.RespInt(0), testfixture.RespInt(1), testfixture.RespInt(1)), "column_ids", testfixture.RespNull, "columns", testfixture.RespNull,
-		"no_before", testfixture.RespBool(true), "chunks", testfixture.RespBool(false))
+	area := testfixture.RespArray(testfixture.RespInt(0), testfixture.RespInt(0), testfixture.RespInt(1), testfixture.RespInt(1))
+	filters := testfixture.RespMap("area", area, "areas", testfixture.RespArray(area), "column_ids", testfixture.RespNull, "columns", testfixture.RespNull,
+		"no_before", testfixture.RespBool(true), "chunks", testfixture.RespBool(false), "channels", testfixture.RespArray(testfixture.RespBulk("world.changes")))
 	slot := testfixture.RespMap("filters", filters, "owner", testfixture.RespBulk("bot"))
 	whole := testfixture.Push(testfixture.RespBulk("catalog"), testfixture.RespBulk(testfixture.WatchEpoch), testfixture.RespInt(6), testfixture.RespInt(1000), testfixture.RespNull, testfixture.RespArray(
 		catalogEntry("table", "create", "world", testfixture.RespNull, describeReply("world", 1, worldColumns)),
@@ -504,7 +505,7 @@ func TestWatchCatalogDecodesEvents(t *testing.T) {
 	progress := testfixture.Push(testfixture.RespBulk("progress"), testfixture.RespBulk(testfixture.WatchEpoch), testfixture.RespInt(8))
 	resync := testfixture.Push(testfixture.RespBulk("resync"), testfixture.RespBulk(testfixture.WatchEpoch), testfixture.RespInt(9), testfixture.RespNull, testfixture.RespNull)
 	tableChange := testfixture.ChangePush(1, testfixture.RespNull, testfixture.RespNull)
-	server := fakeCatalogServer(t, catalogHello, whole+dropped+progress+resync+tableChange)
+	server := fakeCatalogServer(t, helloReplyWith(testfixture.RespNull, "watch_catalog", "watch_channel"), whole+dropped+progress+resync+tableChange)
 	client := newTestClient(t, server, nil)
 	watch, err := client.WatchCatalog(t.Context())
 	if err != nil {
@@ -531,7 +532,8 @@ func TestWatchCatalogDecodesEvents(t *testing.T) {
 		t.Fatalf("%+v %v", bot, err)
 	}
 	consumer, err := event.Events[2].SlotData()
-	if err != nil || *event.Events[2].Table != "world" || *consumer.Owner != "bot" || !consumer.Filters.NoBefore || !slices.Equal(consumer.Filters.Area, []int64{0, 0, 1, 1}) {
+	if err != nil || *event.Events[2].Table != "world" || *consumer.Owner != "bot" || !consumer.Filters.NoBefore ||
+		!slices.Equal(consumer.Filters.Area, []int64{0, 0, 1, 1}) || !slices.Equal(consumer.Filters.Channels, []string{"world.changes"}) {
 		t.Fatalf("%+v %v", consumer, err)
 	}
 
@@ -1301,6 +1303,22 @@ func TestSlotWatchStartupInvalidArgument(t *testing.T) {
 	}
 }
 
+func TestSlotWatchTakeoverPendingWire(t *testing.T) {
+	s := newFakeServer(t, withHello(func(_ *fakeServer, cn net.Conn, command string) {
+		if verbOf(command) == "DESCRIBE" {
+			writeRaw(cn, describeReply("world", 1, worldColumns))
+		} else {
+			writeServerError(cn, "ERR SLOT_BUSY reason=takeover_pending feed slot ownership handoff is pending")
+		}
+	}))
+	c := newTestClient(t, s, nil)
+	_, err := c.Watch(t.Context(), "world", WatchOptions{Slot: "consumer", Takeover: true})
+	var typed *Error
+	if !IsCode(err, CodeSlotBusy) || !errors.As(err, &typed) || typed.Metadata.Reason != "takeover_pending" {
+		t.Fatalf("got %v, want SLOT_BUSY reason=takeover_pending", err)
+	}
+}
+
 type ackBlockingConn struct {
 	net.Conn
 	entered chan struct{}
@@ -1670,15 +1688,15 @@ func TestFoundationProgressDeliveryAckAndFilters(t *testing.T) {
 }
 
 func TestWatchSeveralAreasClause(t *testing.T) {
-	clause, err := feedFilterClause("WATCH", []Area{{0, 0, 1, 1}, {4, 4, 5, 5}}, nil, nil, false, false)
+	clause, err := feedFilterClause("WATCH", []Area{{0, 0, 1, 1}, {4, 4, 5, 5}}, nil, nil, false, false, nil)
 	if err != nil || clause != " AREA 0 0 TO 1 1, AREA 4 4 TO 5 5" {
 		t.Fatalf("%q %v", clause, err)
 	}
-	clause, err = feedFilterClause("WATCH", nil, []Area3D{{0, 0, 0, 1, 1, 1}, {2, 2, 2, 3, 3, 3}}, []string{"a"}, true, false)
+	clause, err = feedFilterClause("WATCH", nil, []Area3D{{0, 0, 0, 1, 1, 1}, {2, 2, 2, 3, 3, 3}}, []string{"a"}, true, false, nil)
 	if err != nil || clause != " AREA 0 0 0 TO 1 1 1, AREA 2 2 2 TO 3 3 3 COLUMNS (a) NO BEFORE" {
 		t.Fatalf("%q %v", clause, err)
 	}
-	if _, err := feedFilterClause("WATCH", []Area{{0, 0, 0, 0}}, []Area3D{{}}, nil, false, false); !errors.Is(err, ErrProtocol) {
+	if _, err := feedFilterClause("WATCH", []Area{{0, 0, 0, 0}}, []Area3D{{}}, nil, false, false, nil); !errors.Is(err, ErrProtocol) {
 		t.Fatal(err)
 	}
 }

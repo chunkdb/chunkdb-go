@@ -154,6 +154,51 @@ func TestIntegrationCatalogAfterRestart(t *testing.T) {
 	})
 }
 
+func TestIntegrationSlotChannelFilter(t *testing.T) {
+	c := testclient.Connect(t, integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{}), nil)
+	ctx := t.Context()
+	createTable(t, c, "events", chunkdb.TableSpec{ChunkWidth: 2, ChunkHeight: 2, Columns: []chunkdb.ColumnDef{
+		{Name: "n", Type: chunkdb.TypeUint(8)},
+	}})
+	if !c.ServerInfo().Supports("watch_channel") {
+		t.Fatal("watch_channel capability missing")
+	}
+	if err := c.CreateSlotWithOptions(ctx, "events", "worker", chunkdb.SlotOptions{
+		Channels: []string{"events.saved", "_alerts", "events.saved"}, Partitions: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	slots, err := c.Slots(ctx, "events")
+	if err != nil || len(slots) != 1 || slots[0].Filters == nil || !reflect.DeepEqual(slots[0].Filters.Channels, []string{"_alerts", "events.saved"}) {
+		t.Fatalf("slot filters: %+v, %v", slots, err)
+	}
+	_, err = c.Watch(ctx, "events", chunkdb.WatchOptions{Slot: "worker", Channels: []string{"events.other"}})
+	var serverErr *chunkdb.Error
+	if !chunkdb.IsCode(err, chunkdb.CodeInvalidArgument) || !errors.As(err, &serverErr) || serverErr.Metadata.Reason != "slot_filters" {
+		t.Fatalf("got %v, want INVALID_ARGUMENT reason=slot_filters", err)
+	}
+	w, err := c.Watch(ctx, "events", chunkdb.WatchOptions{Slot: "worker", Partitions: []int{1, 0}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if _, err := c.SetBlock(ctx, "events", 0, 0, chunkdb.Record{"n": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SetBlock(ctx, "events", 0, 0, chunkdb.Record{"n": 2}, chunkdb.WithPublish("events.other", []byte("skip"))); err != nil {
+		t.Fatal(err)
+	}
+	version, err := c.SetBlock(ctx, "events", 0, 0, chunkdb.Record{"n": 3}, chunkdb.WithPublish("events.saved", []byte{0, 255}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := testclient.NextExpected(t, w, "change", version, 1).(*chunkdb.ChangeEvent)
+	if len(event.Blocks) != 1 || event.Blocks[0].Before["n"] != uint64(2) || event.Blocks[0].After["n"] != uint64(3) ||
+		len(event.Messages) != 1 || event.Messages[0].Channel != "events.saved" || !bytes.Equal(event.Messages[0].Payload, []byte{0, 255}) {
+		t.Fatalf("filtered change: %+v", event)
+	}
+}
+
 func TestIntegrationMessagesCommitTimeExpiryAndDiskBudget(t *testing.T) {
 	c := testclient.Connect(t, integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{}), nil)
 	ctx := t.Context()
@@ -166,7 +211,7 @@ func TestIntegrationMessagesCommitTimeExpiryAndDiskBudget(t *testing.T) {
 		t.Fatal(schema, err)
 	}
 	for _, chunks := range []bool{false, true} {
-		w, err := c.Watch(ctx, "events", chunkdb.WatchOptions{Chunks: chunks})
+		w, err := c.Watch(ctx, "events", chunkdb.WatchOptions{Chunks: chunks, Channels: []string{"events.saved"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -462,11 +507,21 @@ func TestIntegrationFoundationSlotTakeover(t *testing.T) {
 			if err := c.CreateSlot(ctx, "feed", "consumer"); err != nil {
 				t.Fatal(err)
 			}
-			old, err := c.Watch(ctx, "feed", chunkdb.WatchOptions{Slot: "consumer"})
+			initial, err := c.Watch(ctx, "feed", chunkdb.WatchOptions{Slot: "consumer"})
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer initial.Close()
+			// A successful WATCH reply is enough to take over. Leave every push
+			// from the initial watcher unread.
+			old, err := c.Watch(ctx, "feed", chunkdb.WatchOptions{Slot: "consumer", Takeover: true})
+			if err != nil {
+				t.Fatal("takeover immediately after WATCH", err)
+			}
 			defer old.Close()
+			if old.Start() != initial.Start() {
+				t.Fatal("takeover changed the persisted start", old.Start(), initial.Start())
+			}
 			first, err := c.SetBlock(ctx, "feed", 0, 0, chunkdb.Record{"v": 7})
 			if err != nil {
 				t.Fatal(err)

@@ -23,7 +23,7 @@ type Position struct {
 	Revision uint64
 }
 
-// WatchOptions select a slot, area and optional position to resume after.
+// WatchOptions select a slot, filters and an optional position to resume after.
 type WatchOptions struct {
 	// Slot selects a durable consumer. Empty keeps an in-memory watch.
 	Slot string
@@ -43,6 +43,9 @@ type WatchOptions struct {
 	Columns  []string
 	NoBefore bool
 	Chunks   bool
+	// Channels selects mutations that publish to any of up to 64 listed
+	// channels. An empty list omits the filter and inherits a slot's channels.
+	Channels []string
 	// Takeover closes the current watch holding the requested slot partitions.
 	Takeover bool
 	// AckTimeout requires a slot and a positive whole number of milliseconds.
@@ -184,7 +187,7 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 		}
 		statement += " PARTITION " + strings.Join(partitions, ", ")
 	}
-	filters, err := feedFilterClause("WATCH", append(optionalArea(opts.Area), opts.Areas...), append(optionalArea(opts.Area3D), opts.Areas3D...), opts.Columns, opts.NoBefore, opts.Chunks)
+	filters, err := feedFilterClause("WATCH", append(optionalArea(opts.Area), opts.Areas...), append(optionalArea(opts.Area3D), opts.Areas3D...), opts.Columns, opts.NoBefore, opts.Chunks, opts.Channels)
 	if err != nil {
 		return nil, err
 	}
@@ -525,7 +528,7 @@ func (w *Watch) replaceAreas(ctx context.Context, areas []Area, areas3D []Area3D
 	if len(areas)+len(areas3D) == 0 {
 		return Position{}, requestErrorf(command, "requires at least one area")
 	}
-	clause, err := feedFilterClause(command, areas, areas3D, nil, false, false)
+	clause, err := feedFilterClause(command, areas, areas3D, nil, false, false, nil)
 	if err != nil {
 		return Position{}, err
 	}
@@ -1272,7 +1275,7 @@ func (c CatalogChange) expectKind(kind string) error {
 	return nil
 }
 
-func feedFilterClause(command string, areas []Area, areas3D []Area3D, columns []string, noBefore, chunks bool) (string, error) {
+func feedFilterClause(command string, areas []Area, areas3D []Area3D, columns []string, noBefore, chunks bool, channels []string) (string, error) {
 	clause := ""
 	if len(areas)+len(areas3D) > 64 {
 		return "", requestErrorf(command, "at most 64 areas are allowed")
@@ -1320,6 +1323,20 @@ func feedFilterClause(command string, areas []Area, areas3D []Area3D, columns []
 	if chunks {
 		clause += " CHUNKS"
 	}
+	if len(channels) > maxFeedChannels {
+		return "", requestErrorf(command, "at most %d channels are allowed", maxFeedChannels)
+	}
+	for i, channel := range channels {
+		if !validMessageChannel(channel) {
+			return "", requestErrorf(command, "invalid CHANNEL name %q", channel)
+		}
+		if i == 0 {
+			clause += " CHANNEL "
+		} else {
+			clause += ", "
+		}
+		clause += "'" + channel + "'"
+	}
 	return clause, nil
 }
 
@@ -1330,7 +1347,10 @@ func optionalArea[T any](area *T) []T {
 	return []T{*area}
 }
 
-const maxFeedMessageBytes = 16384
+const (
+	maxFeedChannels     = 64
+	maxFeedMessageBytes = 16384
+)
 
 // Message is an application payload delivered with a committed change.
 type Message struct {

@@ -73,20 +73,21 @@ The reply describes each table's cut; different tables need not share one simult
 After connection failure, inspect the server-side result before assuming completion.
 See [Backup](https://github.com/chunkdb/chunkdb/blob/main/docs/BACKUP.md) for verification and restore.
 
-`Backup(ctx, destination)` runs BACKUP TO and returns `BackupResult` with counts and one `BackupCut` per table.
+`Backup(ctx, destination)` runs BACKUP TO and returns `BackupResult` with counts and one `BackupCut` per table. The server captures table data at a common cut, with a separate epoch and revision per table.
 
 `BackupWithOptions(ctx, destination, chunkdb.BackupOptions{SkipDamaged: true})` lets the server leave out chunks whose files fail verification. `BackupResult.Skipped` lists each omitted chunk's table, coordinates, file, code and detail. Restoring the backup leaves those chunks absent.
 
 `BackupStream(ctx, dst)` downloads all tables over a dedicated connection and returns the same counts and cuts. It stages the stream in a private file in the system temporary directory, which needs space for the backup. The destination `io.Writer` receives bytes only after the client validates the file checksums and inventory trailer and reads the RESP terminator. The caller closes the writer and handles publication if it needs an atomic rename. `CommandTimeout` covers the transfer from the server. If the final local copy fails, the destination can contain a partial copy.
 
 `RestoreTable(ctx, backup, table, RestoreOptions{As: name})` restores a table under a new name and returns its epoch and parent position.
+A missing backup under the server's `--backup-dir` returns `CodeInvalidArgument` with the backup name in the diagnostic.
 Restore never replaces a table; `SwapTables(ctx, a, b)` then exchanges the two names atomically.
 
 ## Table maintenance
 
 - `Migrations` lists applied migration units within your rights. Each record has the full `Statement`, the `Outcome` and the ordered `Steps`, including for a one-step unit. `Steps` is nil if the server omits it or cannot parse an older record. `User` is empty without MANAGES USERS.
 - `Status` reports `frozen` when a fenced table’s surviving slots cannot advance their durable frontier until recovery. The table’s `Reason` describes the fence.
-- `TableStats` returns the table’s position, geometry, retained tombstones and counters. `CacheBytes` estimates loaded chunk memory. `HistoryBytes` counts retained transaction state, `OpenTransactions` counts transactions using the table, and `FeedBytes` counts buffered feed changes. The file counters include `ImageBytes`, `WALBytes`, `ArchiveBytes` and `IndexBytes`. The cost grows with the number of files and loaded chunks.
+- `TableStats` returns the table’s position, geometry, retained tombstones and counters. `PresentBlocks` counts present positions, including blocks containing zero or NULL values. Check for `present_blocks` in `Fields` to distinguish a missing count on an older server from zero. `CacheBytes` estimates loaded chunk memory. `HistoryBytes` counts retained transaction state, `OpenTransactions` counts transactions using the table, and `FeedBytes` counts buffered feed changes. The file counters include `ImageBytes`, `WALBytes`, `ArchiveBytes` and `IndexBytes`. The cost grows with the number of files and loaded chunks.
 - `CompactTombstones(ctx, table, before)` forgets retained tombstones below revision `before` and returns the new floor; a scan whose `Since` lies below it receives `RESYNC_REQUIRED`.
 - `RecoverTable` returns a fenced table to service.
 - `CheckTable(ctx, table)` verifies the table's chunk images and WAL files while it serves. An optional `ChunkSelector` checks one chunk, box or radius in chunk coordinates. The result counts checked chunks and lists the damaged chunks with their coordinates, file, code and detail. The server requires ADMIN on the table or MONITOR. `SHOW CONNECTIONS` reports its progress in the file counters.

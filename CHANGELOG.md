@@ -9,6 +9,7 @@ uses protocol 3 (CQL); see the engine's
 ## Unreleased
 
 ### Added
+- Filter ordinary watches and durable slots with `WatchOptions.Channels` and `SlotOptions.Channels`. Show the persisted channels through `Slots` and catalog feeds, and expose `TableStats.PresentBlocks` and `ConflictSnapshotBusy` (chunkdb/chunkdb#151).
 - Add replication watches with typed commit, schema and tombstone events, including commit framing for APPLY. Decode the catalog snapshot completeness flag and support creating, watching and inspecting slot partitions (chunkdb/chunkdb#151).
 - Report migration units with their ordered steps and outcome, and expose continuous WAL archive status in `Status` (chunkdb/chunkdb#151).
 - Add `CheckTable` and `BackupWithOptions` for online chunk verification and backups that report skipped damaged chunks (chunkdb/chunkdb#151).
@@ -53,6 +54,7 @@ uses protocol 3 (CQL); see the engine's
 - An out-of-range integer or `f32` value error names the range of the column type.
 
 ### Documentation
+- Show transactions reading tables at a common snapshot and writing to one table, explain block rebasing, and document immediate slot takeover and server I/O deadlines (chunkdb/chunkdb#151).
 - `Status` needs MONITOR or ADMIN on `*`. Backups take BACKUP or MANAGES USERS. SHOW MIGRATIONS lists the records within your rights. MONITOR lists every connection. When authentication is enabled, APPLY and follower table creation require REPLICATION. `RATE_LIMITED` also names `auth_ban`. `RESYNC_REQUIRED` after COMPACT TOMBSTONES answers scans with `Since` (chunkdb/chunkdb#151).
 - CONNECTIONS.md: a TLS proxy that opens its own TLS connection to the server gets `AUTH_FAILED` with reason `channel_binding`, and one that forwards plain TCP gets `INVALID_ARGUMENT`. (#40)
 - The README runs the world example with `go run github.com/chunkdb/chunkdb-go/v2/examples/world@latest`, without a clone, and shows its `Migrate` call.

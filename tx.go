@@ -27,9 +27,10 @@ type txOptions struct {
 	readOnly bool
 }
 
-// TxReadOnly runs the transaction as BEGIN READ ONLY: it reads one snapshot
-// without a read set, so --txn-max-read-chunks does not bound it and it
-// cannot conflict, and the server refuses its writes. COMMIT returns zero.
+// TxReadOnly runs the transaction as BEGIN READ ONLY. It reads a common
+// snapshot without a chunk read set, so --txn-max-read-chunks does not apply.
+// The server refuses writes and still checks the tables used. COMMIT returns
+// zero on success.
 func TxReadOnly() TxOption {
 	return func(o *txOptions) { o.readOnly = true }
 }
@@ -41,7 +42,7 @@ func TxRetries(n int) TxOption {
 }
 
 // Transaction runs fn atomically and returns the shared version of written chunks, or zero when nothing changes.
-// Reads use one table snapshot and include the transaction's own writes.
+// Reads can span tables at one snapshot cut and include the transaction's own writes to one table.
 // All writes apply together when fn returns nil and commit succeeds.
 //
 // A conflict applies no writes and retries fn up to [DefaultTxRetries] times after the first attempt.
@@ -137,12 +138,14 @@ func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, read
 // Tx is a transaction passed to [Client.Transaction] or [Pool.Transaction].
 // Its methods take the same table and data arguments as Client methods.
 // An empty table argument selects the client's default table.
-// The first data statement selects one table; another table is refused without ending the transaction.
-//
-// Reads see the first statement's snapshot plus the transaction's own writes.
+// The first executable statement captures a common cut for tables the session
+// can read. Their reads see that snapshot plus any staged writes.
+// The first staged write selects the only writable table in this transaction.
+// A write to a second table is refused and the earlier writes stay staged.
 // [Chunk.Version] identifies the chunk state in that snapshot.
 // Writes return no version until commit; [Client.Transaction] returns their shared version.
-// [IfVersion] is unavailable because commit checks every chunk read or written.
+// Commit validates block observations and whole-chunk dependencies.
+// [IfVersion] is unavailable.
 //
 // A Tx supports concurrent use; its statements run one at a time.
 // Stop using it when fn returns.
@@ -308,8 +311,8 @@ func (tx *Tx) GetBlock(ctx context.Context, table string, x, y int64, columns ..
 
 // SetBlock writes block (x, y) like [Client.SetBlock]; the write applies at
 // COMMIT. It takes [If] and [WithArgs]; a condition reads the transaction's
-// view. [IfVersion] and [IfAbsent] are refused, because COMMIT checks every
-// chunk the transaction read or wrote.
+// view. [IfVersion] and [IfAbsent] are refused. COMMIT checks the block's
+// snapshot presence and values.
 func (tx *Tx) SetBlock(ctx context.Context, table string, x, y int64, values Record, opts ...WriteOption) error {
 	clause, err := txBlockClause("SET BLOCK", opts)
 	if err != nil {

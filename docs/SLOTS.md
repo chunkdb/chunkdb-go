@@ -75,9 +75,10 @@ Rebuild your consumer state, drop the lost slot, and create it again before resu
 
 See [Change feed](CHANGE_FEED.md) for events and [server recovery](https://github.com/chunkdb/chunkdb/blob/main/docs/FEED_RESUME.md) for lost slots.
 
-`CreateSlotWithOptions` persists Area, Areas, Area3D or Areas3D along with Columns, NoBefore and Chunks filters. Use up to 64 areas with the same dimensionality.
+`CreateSlotWithOptions` persists Area, Areas, Area3D or Areas3D along with Columns, NoBefore, Chunks and Channels filters. Use up to 64 areas with the same dimensionality.
 Area3D uses explicit three-axis lower and upper corners; supplying both area forms is refused before sending.
 Omitted watch filters inherit the slot's filters; explicitly supplied filters must match.
+For Channels, the server compares distinct names and ignores order and repeats. This also applies to partitioned slots.
 Changing filters requires a different slot, and IfNotExists also checks the existing filters.
 SlotOptions.Owner sets the user the slot belongs to; that user need not exist yet.
 An empty Owner makes the creating user the owner, or records no owner on a server started with `--auth none`.
@@ -85,8 +86,9 @@ A slot without an owner saves the first authenticated watcher's user as its owne
 IfNotExists with a different Owner returns `CodeInvalidArgument` with reason `slot_filters`.
 Dropping a projected column makes the slot lost instead of broadening its projection.
 
-WatchOptions.Takeover requires a slot and closes the watch holding the requested partitions with `KILLED reason=slot_takeover`.
+WatchOptions.Takeover requires a slot and can replace its holder as soon as WATCH succeeds, before the first push. The old connection closes and can receive `KILLED reason=slot_takeover` if its output is at a frame boundary.
 Taking over another user's connection additionally requires ADMIN on `*`.
+If a handoff is pending, the request can return `CodeSlotBusy` with `Error.Metadata.Reason` set to `takeover_pending`.
 WatchOptions.AckTimeout takes positive whole milliseconds; zero disables that watch deadline.
 The deadline starts with the first unacknowledged change or chunks mutation and is not refreshed by later mutations or progress.
 
@@ -102,6 +104,7 @@ Owner is shown to that user, to users who manage users and to everyone on a serv
 Filters.Columns aligns current display names with stable ColumnIDs; a dropped column keeps its ID and has a nil name.
 A rename changes the display name without changing that persisted identity.
 `Filters.Areas` contains distinct areas in coordinate order. Each stores lower coordinates followed by upper coordinates. `Filters.Area` holds the bounds only when the slot has one area.
+`Filters.Channels` lists distinct persisted channels in lexical order. It is nil for an unfiltered slot or an older server. Catalog slot entries expose the same filters through `CatalogChange.SlotData`.
 
 Unknown loss reasons remain diagnostic strings.
 A nil Filters value identifies a legacy response without the added metadata; nil projection lists within Filters mean all columns.

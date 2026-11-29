@@ -283,7 +283,10 @@ type SlotFilters struct {
 	Columns          []*string
 	ColumnIDs        []uint64
 	NoBefore, Chunks bool
-	Fields           map[string]Reply
+	// Channels lists distinct persisted channels in lexical order. It is nil
+	// when there is no channel filter or the server omits it.
+	Channels []string
+	Fields   map[string]Reply
 }
 
 func parseSlotFilters(r Reply) (*SlotFilters, error) {
@@ -377,6 +380,19 @@ func parseSlotFilters(r Reply) (*SlotFilters, error) {
 		}
 		*target = value.Bool
 	}
+	if channels, exists := r.Lookup("channels"); exists && channels.Kind != ReplyNull {
+		if channels.Kind != ReplyArray || len(channels.Array) == 0 || len(channels.Array) > maxFeedChannels {
+			return bad()
+		}
+		filters.Channels = make([]string, len(channels.Array))
+		for i, value := range channels.Array {
+			name := string(value.Bulk)
+			if value.Kind != ReplyBulk || !validMessageChannel(name) || (i > 0 && filters.Channels[i-1] >= name) {
+				return bad()
+			}
+			filters.Channels[i] = name
+		}
+	}
 	return filters, nil
 }
 
@@ -413,6 +429,9 @@ type SlotOptions struct {
 	NoBefore    bool
 	Chunks      bool
 	IfNotExists bool
+	// Channels persists a filter for mutations publishing on any listed
+	// channel. An empty list creates the slot without a channel filter.
+	Channels []string
 	// Owner is the user the slot belongs to; the user need not exist yet.
 	// Empty leaves it to the server: the user running CREATE SLOT, or no
 	// owner on a server started with --auth none.
@@ -435,7 +454,7 @@ func (c *Client) CreateSlotWithOptions(ctx context.Context, table, name string, 
 	if err != nil {
 		return err
 	}
-	filters, err := feedFilterClause(command, append(optionalArea(opts.Area), opts.Areas...), append(optionalArea(opts.Area3D), opts.Areas3D...), opts.Columns, opts.NoBefore, opts.Chunks)
+	filters, err := feedFilterClause(command, append(optionalArea(opts.Area), opts.Areas...), append(optionalArea(opts.Area3D), opts.Areas3D...), opts.Columns, opts.NoBefore, opts.Chunks, opts.Channels)
 	if err != nil {
 		return err
 	}
