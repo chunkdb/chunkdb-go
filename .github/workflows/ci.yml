@@ -97,7 +97,7 @@ jobs:
           sudo apt-get install -y libssl-dev openssl
 
       - name: Build chunkdb server (TLS on)
-        # integration_test.go looks for $CHUNKDB_REPO_ROOT/build-js-tests/chunkdb_server.
+        # internal/integration/server.go looks for $CHUNKDB_REPO_ROOT/build-js-tests/chunkdb_server.
         run: |
           cmake -S chunkdb -B chunkdb/build-js-tests \
             -DCMAKE_BUILD_TYPE=Debug \
@@ -110,7 +110,9 @@ jobs:
           CHUNKDB_REPO_ROOT: ${{ github.workspace }}/chunkdb
         run: |
           set -o pipefail
-          go test -race -count=1 -v ./... 2>&1 | tee test.log
+          CGO_ENABLED=0 go test -count=1 -run '^TestIntegrationDocumentationExamples$/^ExampleClient_SetBlock$' ./internal/integration
+          # The root package includes cases that need private client internals.
+          go test -race -count=1 -v . ./internal/integration 2>&1 | tee test.log
           # A missing binary makes the integration tests skip themselves; that
           # must be a failure here, not a green job.
           if grep -q "server binary not found" test.log; then

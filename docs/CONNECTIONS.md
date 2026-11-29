@@ -50,10 +50,10 @@ Use TLS over an untrusted network because authentication does not encrypt subseq
 - Both default to five seconds; negative values leave deadlines to the context.
 - A Client supports concurrent use; PipelineDepth defaults to one request at a time.
 - Failed requests are never replayed; the next ordinary request reconnects after transport failure.
-- Cancelling an in-flight request closes the connection; queued requests may also fail.
+- Cancelling an in-flight request with no committed reply closes the connection. A reply the reader has committed takes precedence over a write failure or deadline.
 - A request whose connection is lost, or whose deadline or context ends, after it was sent fails with `ErrConnection`, `ErrTLS` or `ErrTimeout` and `Error.RetryClass` `unknown_outcome`: it may have applied, so check before repeating it.
 - Inside a transaction only COMMIT fails that way; the server rolls back the statements before it when the connection closes.
-- Requests pipelined behind a recognized connection-closing reply fail with `ErrConnection` and no retry class because the server did not execute them. The client recognizes the server's [connection-closing codes and reason keys](https://github.com/chunkdb/chunkdb/blob/main/docs/PROTOCOL.md#connection-closing-replies), including self-KILL. For older protocol 3 servers, framing errors with a missing or generic reason still retire the connection. If a server closes without a recognized terminal reply, sent requests whose replies are lost can report `unknown_outcome`.
+- Requests pipelined behind a recognized connection-closing reply fail with `ErrConnection` and no retry class because the server did not execute them. The client recognizes the server's connection-closing codes and reason keys. A successful KILL CONNECTION targeting the negotiated connection ID also retires the socket. For older protocol 3 servers, the client recognizes framing errors and the aggregate parameter limit diagnostic with a missing or generic reason. If a server closes without a recognized terminal reply, sent requests whose replies are lost can report `unknown_outcome`. See [connection-closing replies](https://github.com/chunkdb/chunkdb/blob/main/docs/PROTOCOL.md#connection-closing-replies).
 
 ## TLS
 
@@ -111,7 +111,7 @@ Use `errors.Is` for classification and `errors.As` for typed details.
 `MigrationError` wraps the failed step's cause.
 Common first-run errors end with a next step: the URI form, `chunk://` versus `chunks://`, `Describe` for an unknown column, or the range of a column type.
 A table hidden by permissions returns `CodeNoTable`.
-`PermissionDeniedError` reports the server's `right` and `table` fields when supplied. For older servers it recognizes simple grant diagnostics. More complex legacy diagnostics stay available as `Error.ServerMessage` with empty scope fields.
+`PermissionDeniedError` reports the server's `right` and `table` fields when supplied. For older servers it recognizes simple grant diagnostics. Malformed scope and more complex legacy diagnostics leave the scope fields empty. The original diagnostic and structured keys remain available on `Error`.
 
 ## Session negotiation
 

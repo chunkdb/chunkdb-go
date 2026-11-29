@@ -52,7 +52,8 @@ apply: 7
 Apply changes and save their Position atomically in your destination before acknowledging them.
 After a crash, skip already applied revisions; an ACK alone cannot prevent duplicate external effects.
 `Ack` sends the request without waiting for a success reply; `Close` waits for persistence unless an interrupted write closes the connection.
-`Next` reports recoverable ACK rejections without ending the stream.
+`Next` reports recoverable ACK rejections without ending the stream. If an ACK reaches the user’s statement quota, `Next` returns `CodeRateLimited` with reason `statements_per_sec` and the server’s retry delay.
+If the quota refuses UNWATCH, `Close` returns that refusal and closes the connection.
 
 | Limit or requirement | Value |
 |---|---|
@@ -97,7 +98,7 @@ Takeover resumes from the persisted ACK, so unacknowledged events remain replaya
 
 Slots reports typed Filters, LostReason and Owner metadata.
 Owner is shown to that user, to users who manage users and to everyone on a server started with `--auth none`; it is nil otherwise and for unowned slots.
-Peer is the attached watch's client endpoint when visible to the caller. LastAckMS is the time since that watch's last accepted ACK, or nil before its first ACK. Both are nil when the slot is unattached or the server omits these fields.
+`Slots` and `SlotsWithPrefix` report the attached watch's client endpoint in `Slot.Peer` when visible to the caller. `Slot.LastAckMS` measures the milliseconds since that watch's last accepted ACK. Either field is nil when the server returns NULL or omits it.
 Filters.Columns aligns current display names with stable ColumnIDs; a dropped column keeps its ID and has a nil name.
 A rename changes the display name without changing that persisted identity.
 `Filters.Areas` contains distinct areas in coordinate order. Each stores lower coordinates followed by upper coordinates. `Filters.Area` holds the bounds only when the slot has one area.

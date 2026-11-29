@@ -1,10 +1,90 @@
 package chunkdb
 
 import (
+	"bytes"
 	"context"
+	"math"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/chunkdb/chunkdb-go/v2/internal/wire"
+)
+
+// TableOptions are the options of a table. In a [TableSpec], a zero field
+// takes the server's default.
+type TableOptions struct {
+	// DurabilityMode is "relaxed", "fsync-wal" or "fsync-checkpoint".
+	DurabilityMode        string
+	CheckpointUpdates     uint64
+	CheckpointWalBytes    uint64
+	WalGroupCommitUpdates uint64
+	// CheckpointCompression is "none" or "zrle".
+	CheckpointCompression string
+	// VarMaxChunkBytes is the shared encoded variable-value budget for block and chunk columns, counting 12 bytes per stored value.
+	VarMaxChunkBytes uint64
+	// FeedBufferBytes is the table's in-memory change-feed byte budget.
+	FeedBufferBytes uint64
+	// SlotMaxBytes is the table's durable-slot retained byte budget.
+	SlotMaxBytes uint64
+	// MaxDiskBytes caps the bytes in table files; zero leaves it unset.
+	MaxDiskBytes uint64
+	// ExpireColumn names the u64 block column that holds expiry times.
+	ExpireColumn string
+}
+
+// ColumnDef is a column of [TableSpec] or [Client.AddColumn].
+type ColumnDef struct {
+	Name string
+	Type ColumnType
+	// Null lets the column hold NULL.
+	Null bool
+	// Required makes a new block give the column a value.
+	Required bool
+	// Default is the value a new block takes when it does not give one; nil
+	// means none. It takes the Go types [EncodeValue] lists.
+	Default any
+	// DefaultCommitTime stamps a non-null u64 block column on commit.
+	// It excludes Default.
+	DefaultCommitTime bool
+}
+
+// TableSpec describes a new table for [Client.CreateTable].
+type TableSpec struct {
+	Columns []ColumnDef
+	// ChunkColumns describes one row of values attached to each chunk.
+	ChunkColumns []ColumnDef
+	// ChunkWidth and ChunkHeight are the blocks of a chunk; both are
+	// required.
+	ChunkWidth  int
+	ChunkHeight int
+	// ChunkDepth selects three dimensions when positive; zero selects two.
+	ChunkDepth int
+	// LargeWidth and LargeHeight are the chunks of a large chunk (one file
+	// group on disk); zero takes the server's default.
+	LargeWidth  int
+	LargeHeight int
+	LargeDepth  int
+	Options     TableOptions
+	// FollowerEpoch creates a follower with this primary table epoch.
+	FollowerEpoch string
+}
+
+// Conversion is how [Client.AlterColumnType] converts stored values that the
+// new type cannot hold.
+type Conversion int
+
+const (
+	// ConvertNone widens, or narrows after the server checked every stored
+	// value; the first value that does not fit fails the statement.
+	ConvertNone Conversion = iota
+	// ConvertClamp converts numbers to the nearest value.
+	ConvertClamp
+	// ConvertDefault converts to the column's default.
+	ConvertDefault
+	// ConvertTruncate cuts text, bytes and bits.
+	ConvertTruncate
 )
 
 // Tables lists the table names (SHOW TABLES).
@@ -96,7 +176,7 @@ func (c *Client) CreateTable(ctx context.Context, table string, spec TableSpec, 
 		}
 	}
 	if spec.FollowerEpoch != "" {
-		if !validEpoch(spec.FollowerEpoch) {
+		if !wire.ValidEpoch(spec.FollowerEpoch) {
 			return requestErrorf(command, "follower epoch must be 32 hex digits")
 		}
 		options = append(options, "follower = "+literal(spec.FollowerEpoch))
@@ -291,4 +371,844 @@ func (c *Client) tableStatement(ctx context.Context, table, statement string, ot
 		return err
 	}
 	return expectSimple(reply, commandOf(statement), "OK")
+}
+
+// Column is one column of a [Schema].
+type Column struct {
+	// ID is the column's id, which text and bytes values in a chunk form
+	// carry. It is never reused within a table.
+	ID   uint32
+	Name string
+	Type ColumnType
+	// Null reports whether the column holds NULL.
+	Null bool
+	// Required reports whether a new block must give the column a value.
+	Required bool
+	// Default is the value a new block takes when it gives none, in the Go
+	// type of the column's values, or nil for none.
+	Default any
+	// DefaultCommitTime reports a server-stamped default.
+	DefaultCommitTime bool
+}
+
+// Schema is a table as DESCRIBE reports it.
+type Schema struct {
+	Table string
+	// Epoch identifies the table lifetime. Revision is its completed commit
+	// frontier, or nil when a read-only open cannot establish that frontier.
+	Epoch    string
+	Revision *uint64
+	// Dims is the number of coordinate axes.
+	Dims int
+	// ChunkColumns describe rows attached to chunks.
+	ChunkColumns []Column
+	// Version is the schema version; every column change raises it.
+	Version uint64
+	// Columns are in schema order.
+	Columns []Column
+	// ChunkWidth, ChunkHeight and ChunkDepth are the blocks on each axis.
+	// ChunkDepth is one for a two-dimensional table.
+	ChunkWidth  int
+	ChunkHeight int
+	ChunkDepth  int
+	// LargeWidth, LargeHeight and LargeDepth are the chunks on each axis.
+	LargeWidth  int
+	LargeHeight int
+	LargeDepth  int
+	Options     TableOptions
+	// Follower reports whether the table receives writes through APPLY.
+	Follower bool
+	// Checks are the table's CHECK constraints; nil without any.
+	Checks []Check
+	// Fenced is the reason a fenced table is out of service until RECOVER
+	// TABLE, nil for a table in service; its Revision is then nil.
+	Fenced *string
+}
+
+// Column returns the column called name.
+func (s *Schema) Column(name string) (Column, bool) {
+	if i := s.columnIndex(name); i >= 0 {
+		return s.Columns[i], true
+	}
+	return Column{}, false
+}
+
+func (s *Schema) columnIndex(name string) int {
+	return slices.IndexFunc(s.Columns, func(c Column) bool { return c.Name == name })
+}
+
+// BlockCount is the blocks of one chunk.
+func (s *Schema) BlockCount() int {
+	depth := 1
+	if s.Dims == 3 {
+		depth = s.ChunkDepth
+	}
+	if s.ChunkWidth <= 0 || s.ChunkHeight <= 0 || depth <= 0 ||
+		s.ChunkWidth > 4096 || s.ChunkHeight > 4096 || depth > 4096 {
+		return 0
+	}
+	count := uint64(s.ChunkWidth) * uint64(s.ChunkHeight) * uint64(depth)
+	if count > 1048576 {
+		return 0
+	}
+	return int(count)
+}
+
+// Locate3D returns the chunk and local block coordinates, with floor
+// division for negative coordinates of a three-dimensional table.
+func (s *Schema) Locate3D(x, y, z int64) (cx, cy, cz int64, lx, ly, lz int) {
+	cx, lx = floorDivMod(x, int64(s.ChunkWidth))
+	cy, ly = floorDivMod(y, int64(s.ChunkHeight))
+	cz, lz = floorDivMod(z, int64(s.ChunkDepth))
+	return
+}
+
+// Locate returns the chunk holding block (x, y) and the block's local
+// coordinates in it, as [Chunk.Index] takes them.
+func (s *Schema) Locate(x, y int64) (cx, cy int64, lx, ly int) {
+	cx, lx = floorDivMod(x, int64(s.ChunkWidth))
+	cy, ly = floorDivMod(y, int64(s.ChunkHeight))
+	return cx, cy, lx, ly
+}
+
+func floorDivMod(v, size int64) (int64, int) {
+	q, r := v/size, v%size
+	if r < 0 {
+		q--
+		r += size
+	}
+	return q, int(r)
+}
+
+func (s *Schema) clone() *Schema {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	if s.Revision != nil {
+		revision := *s.Revision
+		out.Revision = &revision
+	}
+	if s.Fenced != nil {
+		reason := *s.Fenced
+		out.Fenced = &reason
+	}
+	out.ChunkColumns = cloneColumns(s.ChunkColumns)
+	out.Columns = make([]Column, len(s.Columns))
+	for i, column := range s.Columns {
+		column.Default = cloneValue(column.Default)
+		out.Columns[i] = column
+	}
+	return &out
+}
+
+func cloneColumns(columns []Column) []Column {
+	out := slices.Clone(columns)
+	for i := range out {
+		out[i].Default = cloneValue(out[i].Default)
+	}
+	return out
+}
+
+func cloneValue(v any) any {
+	switch value := v.(type) {
+	case []byte:
+		return bytes.Clone(value)
+	case Bits:
+		return Bits{N: value.N, Bytes: bytes.Clone(value.Bytes)}
+	}
+	return v
+}
+
+// parseSchema reads a DESCRIBE reply.
+func parseSchema(reply Reply) (*Schema, error) {
+	const command = "DESCRIBE"
+	bad := func(what string) (*Schema, error) {
+		return nil, protocolErrorf(command, "malformed DESCRIBE reply: %s", what)
+	}
+	if reply.Kind != ReplyMap {
+		return bad("not a map")
+	}
+	schema := &Schema{Dims: 2}
+
+	table, ok := reply.Lookup("table")
+	if !ok || table.Kind != ReplyBulk {
+		return bad("table")
+	}
+	schema.Table = string(table.Bulk)
+	version, ok := reply.Lookup("version")
+	if schema.Version, ok = version.Uint64(); !ok {
+		return bad("version")
+	}
+
+	for _, key := range []string{"epoch", "revision", "dims", "chunk_columns", "checks", "fenced"} {
+		value, exists := reply.Lookup(key)
+		if !exists {
+			continue
+		}
+		switch key {
+		case "epoch":
+			if value.Kind != ReplyBulk || !wire.ValidEpoch(string(value.Bulk)) {
+				return bad(key)
+			}
+			schema.Epoch = string(value.Bulk)
+		case "revision":
+			if value.Kind == ReplyNull {
+				break
+			}
+			n, valid := value.Uint64()
+			if !valid {
+				return bad(key)
+			}
+			schema.Revision = &n
+		case "dims":
+			n, valid := value.Int64()
+			if !valid || (n != 2 && n != 3) {
+				return bad(key)
+			}
+			schema.Dims = int(n)
+		case "checks":
+			if value.Kind != ReplyArray {
+				return bad(key)
+			}
+			for _, entry := range value.Array {
+				name, _ := entry.Lookup("name")
+				expression, _ := entry.Lookup("expression")
+				if name.Kind != ReplyBulk || expression.Kind != ReplyBulk {
+					return bad(key)
+				}
+				schema.Checks = append(schema.Checks, Check{Name: string(name.Bulk), Expression: string(expression.Bulk)})
+			}
+		case "fenced":
+			if value.Kind != ReplyBulk {
+				return bad(key)
+			}
+			reason := string(value.Bulk)
+			schema.Fenced = &reason
+		case "chunk_columns":
+			if value.Kind != ReplyArray {
+				return bad(key)
+			}
+			for _, entry := range value.Array {
+				column, err := parseColumn(entry)
+				if err != nil {
+					return nil, err
+				}
+				if column.DefaultCommitTime {
+					return bad("chunk-column default")
+				}
+				schema.ChunkColumns = append(schema.ChunkColumns, column)
+			}
+		}
+	}
+	columns, ok := reply.Lookup("columns")
+	if !ok || columns.Kind != ReplyArray || len(columns.Array) == 0 {
+		return bad("columns")
+	}
+	for _, item := range columns.Array {
+		column, err := parseColumn(item)
+		if err != nil {
+			return nil, err
+		}
+		schema.Columns = append(schema.Columns, column)
+	}
+
+	var err error
+	if schema.ChunkWidth, schema.ChunkHeight, err = parsePair(reply, "chunk"); err != nil {
+		return nil, err
+	}
+	if schema.LargeWidth, schema.LargeHeight, err = parsePair(reply, "large"); err != nil {
+		return nil, err
+	}
+	schema.ChunkDepth, schema.LargeDepth = 1, 1
+	if schema.Dims == 3 {
+		for _, axis := range []struct {
+			key         string
+			destination *int
+		}{{"chunk", &schema.ChunkDepth}, {"large", &schema.LargeDepth}} {
+			axes, _ := reply.Lookup(axis.key)
+			if len(axes.Array) < 3 {
+				return bad(axis.key + " depth")
+			}
+			depth, valid := axes.Array[2].Int64()
+			if !valid || depth <= 0 || depth > math.MaxInt32 {
+				return bad(axis.key + " depth")
+			}
+			*axis.destination = int(depth)
+		}
+	}
+	if schema.BlockCount() == 0 {
+		return bad("chunk geometry")
+	}
+	for _, side := range []int{schema.LargeWidth, schema.LargeHeight, schema.LargeDepth} {
+		if side <= 0 || side > 1000000 {
+			return bad("large geometry")
+		}
+	}
+
+	options, ok := reply.Lookup("options")
+	if !ok || options.Kind != ReplyMap {
+		return bad("options")
+	}
+	for _, entry := range options.Map {
+		if entry.Key.Kind != ReplyBulk {
+			return bad("option name")
+		}
+		value := entry.Value
+		number, validNumber := value.Uint64()
+		text := string(value.Bulk)
+		switch string(entry.Key.Bulk) {
+		case "durability_mode", "checkpoint_compression":
+			if value.Kind != ReplyBulk {
+				return bad("option value")
+			}
+		case "checkpoint_updates", "checkpoint_wal_bytes", "wal_group_commit_updates", "var_max_chunk_bytes", "feed_buffer_bytes", "slot_max_bytes", "max_disk_bytes":
+			if !validNumber {
+				return bad("option value")
+			}
+		}
+		switch string(entry.Key.Bulk) {
+		case "durability_mode":
+			schema.Options.DurabilityMode = text
+		case "checkpoint_compression":
+			schema.Options.CheckpointCompression = text
+		case "checkpoint_updates":
+			schema.Options.CheckpointUpdates = number
+		case "checkpoint_wal_bytes":
+			schema.Options.CheckpointWalBytes = number
+		case "wal_group_commit_updates":
+			schema.Options.WalGroupCommitUpdates = number
+		case "var_max_chunk_bytes":
+			schema.Options.VarMaxChunkBytes = number
+		case "feed_buffer_bytes":
+			schema.Options.FeedBufferBytes = number
+		case "slot_max_bytes":
+			schema.Options.SlotMaxBytes = number
+		case "max_disk_bytes":
+			schema.Options.MaxDiskBytes = number
+		case "expire_column":
+			if value.Kind != ReplyBulk || !isName(text) {
+				return bad("expiry column")
+			}
+			schema.Options.ExpireColumn = text
+		case "follower":
+			if value.Kind != ReplyBoolean || !value.Bool {
+				return bad("follower")
+			}
+			schema.Follower = true
+		}
+	}
+	return schema, nil
+}
+
+func parseColumn(item Reply) (Column, error) {
+	bad := func(what string) (Column, error) {
+		return Column{}, protocolErrorf("DESCRIBE", "malformed DESCRIBE column: %s", what)
+	}
+	if item.Kind != ReplyMap {
+		return bad("not a map")
+	}
+	var column Column
+	id, ok := item.Lookup("id")
+	value, okID := id.Uint64()
+	if !ok || !okID || value == 0 || value > math.MaxUint32 {
+		return bad("id")
+	}
+	column.ID = uint32(value)
+	name, ok := item.Lookup("name")
+	if !ok || name.Kind != ReplyBulk {
+		return bad("name")
+	}
+	column.Name = string(name.Bulk)
+	typeName, ok := item.Lookup("type")
+	if !ok || typeName.Kind != ReplyBulk || len(typeName.Bulk) == 0 {
+		return bad("type")
+	}
+	t, err := ParseColumnType(string(typeName.Bulk))
+	if err != nil {
+		t = ColumnType{Kind: ColumnUnknown, RawType: string(typeName.Bulk)}
+	}
+	column.Type = t
+	null, ok := item.Lookup("null")
+	if !ok || null.Kind != ReplyBoolean {
+		return bad("null")
+	}
+	column.Null = null.Bool
+	required, ok := item.Lookup("required")
+	if !ok || required.Kind != ReplyBoolean {
+		return bad("required")
+	}
+	column.Required = required.Bool
+	def, ok := item.Lookup("default")
+	if !ok {
+		return bad("default")
+	}
+	if t.Kind == ColumnUnsigned && def.Kind == ReplyBulk && string(def.Bulk) == "COMMIT_TIME" {
+		if t.Size != 64 || column.Null {
+			return bad("commit-time default")
+		}
+		column.DefaultCommitTime = true
+	} else if column.Default, err = decodeValue(t, def); err != nil {
+		return bad("default of " + column.Name)
+	}
+	return column, nil
+}
+
+func parsePair(reply Reply, key string) (int, int, error) {
+	pair, ok := reply.Lookup(key)
+	if !ok || pair.Kind != ReplyArray || len(pair.Array) < 2 {
+		return 0, 0, protocolErrorf("DESCRIBE", "malformed DESCRIBE reply: %s", key)
+	}
+	width, okWidth := pair.Array[0].Int64()
+	height, okHeight := pair.Array[1].Int64()
+	if !okWidth || !okHeight || width <= 0 || height <= 0 || width > math.MaxInt32 || height > math.MaxInt32 {
+		return 0, 0, protocolErrorf("DESCRIBE", "malformed DESCRIBE reply: %s", key)
+	}
+	return int(width), int(height), nil
+}
+
+// isName reports whether name is a CQL table, column or option name:
+// [a-z_][a-z0-9_]*.
+func isName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		c := name[i]
+		if c == '_' || (c >= 'a' && c <= 'z') || (i > 0 && c >= '0' && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func checkNames(command, what string, names ...string) error {
+	for _, name := range names {
+		if !isName(name) {
+			return requestErrorf(command, "invalid %s name %q: names are [a-z_][a-z0-9_]*", what, name)
+		}
+	}
+	return nil
+}
+
+func (c *Client) schemaStatement(ctx context.Context, statement string, params [][]byte, tables ...string) (Reply, error) {
+	if len(tables) != 0 {
+		defer c.forgetSchema(tables...)
+	}
+	return c.call(ctx, statement, params)
+}
+
+// tableStatementTargets reads the names needed for cache invalidation. The
+// server still parses the statement. Quoted values are one token so an AS
+// inside a backup path or a semicolon inside a migration value has no effect.
+func tableStatementTargets(statement string) []string {
+	verb := strings.ToUpper(takeSchemaToken(&statement))
+	if verb != "MIGRATE" {
+		return schemaTargets(verb, &statement)
+	}
+	takeSchemaToken(&statement) // Migration name.
+	var tables []string
+	for statement != "" {
+		step := statement
+		verb := strings.ToUpper(takeSchemaToken(&step))
+		tables = append(tables, schemaTargets(verb, &step)...)
+		for statement != "" && takeSchemaToken(&statement) != ";" {
+		}
+	}
+	return tables
+}
+
+func schemaTargets(verb string, statement *string) []string {
+	var object string
+	switch verb {
+	case "CREATE", "ALTER", "DROP", "RESTORE", "RECOVER":
+		object = "TABLE"
+	case "SWAP":
+		object = "TABLES"
+	default:
+		return nil
+	}
+	if !strings.EqualFold(takeSchemaToken(statement), object) {
+		return nil
+	}
+	table := takeSchemaToken(statement)
+	if (verb == "CREATE" || verb == "DROP") && strings.EqualFold(table, "IF") {
+		if verb == "CREATE" && !strings.EqualFold(takeSchemaToken(statement), "NOT") {
+			return nil
+		}
+		if !strings.EqualFold(takeSchemaToken(statement), "EXISTS") {
+			return nil
+		}
+		table = takeSchemaToken(statement)
+	}
+	if !isName(table) {
+		return nil
+	}
+	var second string
+	switch verb {
+	case "ALTER":
+		if strings.EqualFold(takeSchemaToken(statement), "RENAME") && strings.EqualFold(takeSchemaToken(statement), "TO") {
+			second = takeSchemaToken(statement)
+		}
+	case "SWAP":
+		if takeSchemaToken(statement) == "," {
+			second = takeSchemaToken(statement)
+		}
+	case "RESTORE":
+		if strings.EqualFold(takeSchemaToken(statement), "FROM") && takeSchemaToken(statement) != "" && strings.EqualFold(takeSchemaToken(statement), "AS") {
+			if target := takeSchemaToken(statement); isName(target) {
+				return []string{target}
+			}
+		}
+	}
+	if isName(second) {
+		return []string{table, second}
+	}
+	return []string{table}
+}
+
+// takeSchemaToken reads the words, punctuation and quoted values used for
+// schema invalidation. It leaves full CQL validation to the server.
+func takeSchemaToken(statement *string) string {
+	text := strings.TrimLeft(*statement, " \t\r\n")
+	if text == "" {
+		*statement = ""
+		return ""
+	}
+	end := 1
+	switch text[0] {
+	case ',', '(', ')', ';':
+	case '\'', '"':
+		quote := text[0]
+		for end < len(text) {
+			end++
+			if text[end-1] != quote {
+				continue
+			}
+			if end == len(text) || text[end] != quote {
+				break
+			}
+			end++
+		}
+	default:
+		for end < len(text) && !strings.ContainsRune(" \t\r\n,();'\"", rune(text[end])) {
+			end++
+		}
+	}
+	*statement = text[end:]
+	return text[:end]
+}
+
+// ChunkColumn returns a named column of the row attached to a chunk.
+func (s *Schema) ChunkColumn(name string) (Column, bool) {
+	for _, column := range s.ChunkColumns {
+		if column.Name == name {
+			return column, true
+		}
+	}
+	return Column{}, false
+}
+
+// AddChunkColumn adds a field to the row attached to every chunk. With
+// [IfNotExists] an existing field of that name is left as it is.
+func (c *Client) AddChunkColumn(ctx context.Context, table string, column ColumnDef, guard ...Guard) error {
+	if column.DefaultCommitTime {
+		return requestErrorf("ALTER TABLE", "chunk columns cannot use DEFAULT COMMIT_TIME")
+	}
+	name, err := c.tableName("ALTER TABLE", table)
+	if err != nil {
+		return err
+	}
+	clause, err := guardClause("ALTER TABLE", IfNotExists, guard)
+	if err != nil {
+		return err
+	}
+	definition, err := columnDefinition(column)
+	if err != nil {
+		return annotate("ALTER TABLE", err)
+	}
+	return c.tableStatement(ctx, name, "ALTER TABLE "+name+" ADD CHUNK COLUMN"+clause+" "+definition)
+}
+
+// DropChunkColumn removes a chunk field and its values. With [IfExists] an
+// absent field is not an error.
+func (c *Client) DropChunkColumn(ctx context.Context, table, column string, guard ...Guard) error {
+	name, err := c.tableName("ALTER TABLE", table)
+	if err != nil {
+		return err
+	}
+	clause, err := guardClause("ALTER TABLE", IfExists, guard)
+	if err != nil {
+		return err
+	}
+	if err := checkNames("ALTER TABLE", "column", column); err != nil {
+		return err
+	}
+	return c.tableStatement(ctx, name, "ALTER TABLE "+name+" DROP CHUNK COLUMN"+clause+" "+column)
+}
+
+// RenameChunkColumn changes a chunk field's name while preserving its ID.
+func (c *Client) RenameChunkColumn(ctx context.Context, table, oldName, newName string) error {
+	name, err := c.tableName("ALTER TABLE", table)
+	if err != nil {
+		return err
+	}
+	if err := checkNames("ALTER TABLE", "column", oldName, newName); err != nil {
+		return err
+	}
+	return c.tableStatement(ctx, name, "ALTER TABLE "+name+" RENAME CHUNK COLUMN "+oldName+" TO "+newName)
+}
+
+// AddChunkColumn runs Client.AddChunkColumn on a leased client.
+func (p *Pool) AddChunkColumn(ctx context.Context, table string, column ColumnDef, guard ...Guard) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error { return c.AddChunkColumn(ctx, table, column, guard...) })
+}
+
+// DropChunkColumn runs Client.DropChunkColumn on a leased client.
+func (p *Pool) DropChunkColumn(ctx context.Context, table, column string, guard ...Guard) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error { return c.DropChunkColumn(ctx, table, column, guard...) })
+}
+
+// RenameChunkColumn runs Client.RenameChunkColumn on a leased client.
+func (p *Pool) RenameChunkColumn(ctx context.Context, table, oldName, newName string) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error { return c.RenameChunkColumn(ctx, table, oldName, newName) })
+}
+
+// Check is a CHECK constraint of a table: a condition over a block's columns
+// and position that no present block may make false; NULL passes.
+type Check struct {
+	Name, Expression string
+}
+
+func (c *Client) alterColumn(ctx context.Context, table, column, clause string) error {
+	const command = "ALTER TABLE"
+	name, err := c.tableName(command, table)
+	if err != nil {
+		return err
+	}
+	if err := checkNames(command, "column", column); err != nil {
+		return err
+	}
+	return c.tableStatement(ctx, name, "ALTER TABLE "+name+" ALTER COLUMN "+column+" "+clause)
+}
+
+// SetColumnDefault sets the default of a column of table ("" is the default
+// table), the value a new block takes when a write gives none. The value is
+// checked against the column type of the client's cached schema.
+func (c *Client) SetColumnDefault(ctx context.Context, table, column string, value any) error {
+	const command = "ALTER TABLE"
+	name, err := c.tableName(command, table)
+	if err != nil {
+		return err
+	}
+	if value == nil {
+		return requestErrorf(command, "a default needs a value; DropColumnDefault removes it")
+	}
+	schema, err := c.Schema(ctx, name)
+	if err != nil {
+		return err
+	}
+	target, ok := schema.Column(column)
+	if !ok {
+		return requestErrorf(command, "table %s has no column %s", name, column)
+	}
+	normalized, err := normalize(column, target.Type, value)
+	if err != nil {
+		return err
+	}
+	return c.alterColumn(ctx, name, column, "SET DEFAULT "+literal(normalized))
+}
+
+// SetColumnDefaultCommitTime stamps a non-null u64 block column when a
+// commit creates a block or changes another value in it.
+func (c *Client) SetColumnDefaultCommitTime(ctx context.Context, table, column string) error {
+	return c.alterColumn(ctx, table, column, "SET DEFAULT COMMIT_TIME")
+}
+
+// SetExpiryColumn sets the u64 block column used for expiry in Unix milliseconds.
+// An empty column disables expiry.
+func (c *Client) SetExpiryColumn(ctx context.Context, table, column string) error {
+	const command = "ALTER TABLE"
+	name, err := c.tableName(command, table)
+	if err != nil {
+		return err
+	}
+	value := "NULL"
+	if column != "" {
+		if err := checkNames(command, "expiry column", column); err != nil {
+			return err
+		}
+		value = literal(column)
+	}
+	return c.tableStatement(ctx, name, command+" "+name+" SET expire_column = "+value)
+}
+
+// SetMaxDiskBytes caps the space used by the table's files. Zero removes the cap.
+func (c *Client) SetMaxDiskBytes(ctx context.Context, table string, limit uint64) error {
+	return c.SetTableOption(ctx, table, "max_disk_bytes", limit)
+}
+
+// DropColumnDefault removes the default of a column.
+func (c *Client) DropColumnDefault(ctx context.Context, table, column string) error {
+	return c.alterColumn(ctx, table, column, "DROP DEFAULT")
+}
+
+// SetColumnNull lets a column hold NULL (SET NULL), or no longer (DROP NULL,
+// refused while a present block holds NULL in it).
+func (c *Client) SetColumnNull(ctx context.Context, table, column string, null bool) error {
+	if null {
+		return c.alterColumn(ctx, table, column, "SET NULL")
+	}
+	return c.alterColumn(ctx, table, column, "DROP NULL")
+}
+
+// SetColumnRequired makes every write of a new block give the column (SET
+// REQUIRED), or no longer (DROP REQUIRED).
+func (c *Client) SetColumnRequired(ctx context.Context, table, column string, required bool) error {
+	if required {
+		return c.alterColumn(ctx, table, column, "SET REQUIRED")
+	}
+	return c.alterColumn(ctx, table, column, "DROP REQUIRED")
+}
+
+// AddCheck adds a CHECK constraint (ALTER TABLE ... ADD CHECK) to table, named
+// name or by the server when name is empty. It is refused when a present
+// block makes the condition false; later writes that would are refused with
+// [CodeCheckFailed]. The condition is CQL text sent as it is, not a
+// parameter: never build it from untrusted input.
+func (c *Client) AddCheck(ctx context.Context, table, name, condition string) error {
+	const command = "ALTER TABLE"
+	tableName, err := c.tableName(command, table)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(condition) == "" {
+		return requestErrorf(command, "a CHECK needs a condition")
+	}
+	statement := "ALTER TABLE " + tableName + " ADD CHECK "
+	if name != "" {
+		if err := checkNames(command, "check", name); err != nil {
+			return err
+		}
+		statement += name + " "
+	}
+	return c.tableStatement(ctx, tableName, statement+"("+condition+")")
+}
+
+// DropCheck drops a CHECK constraint by name; with ifExists an absent one is
+// no error.
+func (c *Client) DropCheck(ctx context.Context, table, name string, ifExists bool) error {
+	const command = "ALTER TABLE"
+	tableName, err := c.tableName(command, table)
+	if err != nil {
+		return err
+	}
+	if err := checkNames(command, "check", name); err != nil {
+		return err
+	}
+	statement := "ALTER TABLE " + tableName + " DROP CHECK "
+	if ifExists {
+		statement += "IF EXISTS "
+	}
+	return c.tableStatement(ctx, tableName, statement+name)
+}
+
+// RenameTable renames table (ALTER TABLE ... RENAME TO). Its specific grants
+// move to the new name; it needs ADMIN on the table and on the new name.
+func (c *Client) RenameTable(ctx context.Context, table, newName string) error {
+	const command = "ALTER TABLE"
+	name, err := c.tableName(command, table)
+	if err != nil {
+		return err
+	}
+	if err := checkNames(command, "table", newName); err != nil {
+		return err
+	}
+	return c.tableStatement(ctx, name, "ALTER TABLE "+name+" RENAME TO "+newName, newName)
+}
+
+// SetColumnDefault runs [Client.SetColumnDefault] on a leased client.
+func (p *Pool) SetColumnDefault(ctx context.Context, table, column string, value any) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error { return c.SetColumnDefault(ctx, table, column, value) })
+}
+
+// DropColumnDefault runs [Client.DropColumnDefault] on a leased client.
+func (p *Pool) DropColumnDefault(ctx context.Context, table, column string) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error { return c.DropColumnDefault(ctx, table, column) })
+}
+
+// SetColumnNull runs [Client.SetColumnNull] on a leased client.
+func (p *Pool) SetColumnNull(ctx context.Context, table, column string, null bool) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error { return c.SetColumnNull(ctx, table, column, null) })
+}
+
+// SetColumnRequired runs [Client.SetColumnRequired] on a leased client.
+func (p *Pool) SetColumnRequired(ctx context.Context, table, column string, required bool) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error {
+		return c.SetColumnRequired(ctx, table, column, required)
+	})
+}
+
+// AddCheck runs [Client.AddCheck] on a leased client.
+func (p *Pool) AddCheck(ctx context.Context, table, name, condition string) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error { return c.AddCheck(ctx, table, name, condition) })
+}
+
+// DropCheck runs [Client.DropCheck] on a leased client.
+func (p *Pool) DropCheck(ctx context.Context, table, name string, ifExists bool) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error { return c.DropCheck(ctx, table, name, ifExists) })
+}
+
+// RenameTable runs [Client.RenameTable] on a leased client.
+func (p *Pool) RenameTable(ctx context.Context, table, newName string) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error { return c.RenameTable(ctx, table, newName) })
+}
+
+// SetColumnDefaultCommitTime runs [Client.SetColumnDefaultCommitTime] on a leased client.
+func (p *Pool) SetColumnDefaultCommitTime(ctx context.Context, table, column string) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error {
+		return c.SetColumnDefaultCommitTime(ctx, table, column)
+	})
+}
+
+// SetExpiryColumn runs [Client.SetExpiryColumn] on a leased client.
+func (p *Pool) SetExpiryColumn(ctx context.Context, table, column string) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error {
+		return c.SetExpiryColumn(ctx, table, column)
+	})
+}
+
+// SetMaxDiskBytes runs [Client.SetMaxDiskBytes] on a leased client.
+func (p *Pool) SetMaxDiskBytes(ctx context.Context, table string, limit uint64) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error {
+		return c.SetMaxDiskBytes(ctx, table, limit)
+	})
+}
+
+// Guard is the optional existence clause of a create, add or drop helper.
+// [IfNotExists] skips an object that already exists, and [IfExists] one that
+// is absent; the server answers OK either way, still checks rights, and does
+// not compare definitions.
+type Guard string
+
+const (
+	// IfNotExists is the guard of CreateTable, AddColumn, AddChunkColumn and
+	// CreateUser.
+	IfNotExists Guard = "IF NOT EXISTS"
+	// IfExists is the guard of DropTable, DropColumn, DropChunkColumn,
+	// DropUser and DropSlot.
+	IfExists Guard = "IF EXISTS"
+)
+
+// guardClause returns " IF NOT EXISTS" or " IF EXISTS" when guards holds the
+// one guard the statement takes, and "" when it holds none.
+func guardClause(command string, want Guard, guards []Guard) (string, error) {
+	switch {
+	case len(guards) == 0:
+		return "", nil
+	case len(guards) == 1 && guards[0] == want:
+		return " " + string(want), nil
+	}
+	return "", requestErrorf(command, "%s takes no guard but %s, once", command, want)
 }

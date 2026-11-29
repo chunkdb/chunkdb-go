@@ -2,10 +2,12 @@ package chunkdb
 
 import (
 	"context"
-	"encoding/hex"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/chunkdb/chunkdb-go/v2/internal/wire"
 )
 
 // Area is an inclusive rectangle of chunk coordinates.
@@ -179,7 +181,7 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 	}
 
 	if p := opts.After; p != nil {
-		if !validEpoch(p.Epoch) {
+		if !wire.ValidEpoch(p.Epoch) {
 			return nil, requestErrorf("WATCH", "epoch must be 32 hex digits")
 		}
 		statement += " AFTER " + p.Epoch + " " + strconv.FormatUint(p.Revision, 10)
@@ -372,13 +374,6 @@ func (w *Watch) Close() error {
 	return w.closeErr
 }
 
-func validEpoch(s string) bool {
-	if len(s) != 32 {
-		return false
-	}
-	_, err := hex.DecodeString(s)
-	return err == nil
-}
 func decodeCoordinate(r Reply) (Coordinate, error) {
 	if n, ok := r.Int64(); ok {
 		return n, nil
@@ -392,6 +387,7 @@ func decodeCoordinate(r Reply) (Coordinate, error) {
 	}
 	return nil, protocolErrorf("WATCH", "invalid block coordinate")
 }
+
 func decodeWatchRow(columns []Column, r Reply) (Record, error) {
 	if r.Kind == ReplyNull {
 		return nil, nil
@@ -643,4 +639,724 @@ func (w *Watch) Ack(ctx context.Context, revision uint64) error {
 		return wrapped
 	}
 	return nil
+}
+
+// ProgressEvent reports the completed frontier after filtered-out changes or while idle.
+// Returning it from Next makes that position eligible for acknowledgement.
+type ProgressEvent struct{ Position Position }
+
+func (e *ProgressEvent) GetPosition() Position { return e.Position }
+
+// ChunkChange contains chunk-column rows before and after a commit.
+type ChunkChange struct {
+	CX, CY        int64
+	CZ            *int64
+	Before, After Record
+}
+
+// ChunkFrame contains a committed whole-chunk form, or nil for deletion.
+// Form remains raw so future form formats do not require guessed decoding.
+type ChunkFrame struct {
+	CX, CY  int64
+	CZ      *int64
+	Version uint64
+	Form    []byte
+}
+
+// ChunksEvent reports whole-chunk changes in one completed commit.
+type ChunksEvent struct {
+	Position      Position
+	CommitTimeMs  uint64
+	User          *string
+	SchemaVersion uint64
+	Chunks        []ChunkFrame
+	Messages      []Message
+	Tag           []byte
+	Txn           *uint64
+}
+
+func (e *ChunksEvent) GetPosition() Position { return e.Position }
+
+// CatalogChange is one entry of a [CatalogEvent]: Kind is table, user or
+// slot, Action is create, alter or drop, Table names the table of a slot and
+// is nil otherwise, and Data is the object after the change, a null reply for
+// a drop. [CatalogChange.TableSchema], [CatalogChange.UserData] and
+// [CatalogChange.SlotData] decode Data.
+type CatalogChange struct {
+	Kind, Action, Name, Table *string
+	Data                      Reply
+}
+
+// CatalogEvent is one event of [Client.WatchCatalog]. User names the user
+// whose statement sent it, and is nil in a whole-catalog event and for a watch
+// without MANAGES USERS; Txn is nil.
+type CatalogEvent struct {
+	Position     Position
+	CommitTimeMs uint64
+	User         *string
+	Events       []CatalogChange
+	Txn          *uint64
+}
+
+func (e *CatalogEvent) GetPosition() Position { return e.Position }
+
+func parsePositionMap(r Reply) (Position, error) {
+	epoch, _ := r.Lookup("epoch")
+	revision, _ := r.Lookup("revision")
+	n, ok := revision.Uint64()
+	if r.Kind != ReplyMap || epoch.Kind != ReplyBulk || !wire.ValidEpoch(string(epoch.Bulk)) || !ok {
+		return Position{}, protocolErrorf("WATCH", "invalid position map")
+	}
+	return Position{string(epoch.Bulk), n}, nil
+}
+
+func watchColumns(r Reply, nonempty bool) ([]Column, error) {
+	if r.Kind != ReplyArray || (nonempty && len(r.Array) == 0) {
+		return nil, protocolErrorf("WATCH", "invalid schema columns")
+	}
+	columns := make([]Column, 0, len(r.Array))
+	names := map[string]bool{}
+	ids := map[uint32]bool{}
+	for _, entry := range r.Array {
+		col, err := parseColumn(entry)
+		if err != nil {
+			return nil, annotate("WATCH", err)
+		}
+		if names[col.Name] || ids[col.ID] {
+			return nil, protocolErrorf("WATCH", "duplicate schema column")
+		}
+		names[col.Name] = true
+		ids[col.ID] = true
+		columns = append(columns, col)
+	}
+	return columns, nil
+}
+
+func nullableText(r Reply) (*string, error) {
+	if r.Kind == ReplyNull {
+		return nil, nil
+	}
+	if r.Kind != ReplyBulk {
+		return nil, protocolErrorf("WATCH", "expected nullable text")
+	}
+	s := string(r.Bulk)
+	return &s, nil
+}
+
+func nullableTag(r Reply) ([]byte, error) {
+	if r.Kind == ReplyNull {
+		return nil, nil
+	}
+	if r.Kind != ReplyBulk || len(r.Bulk) > 256 {
+		return nil, protocolErrorf("WATCH", "invalid tag")
+	}
+	return append([]byte{}, r.Bulk...), nil
+}
+
+func (w *Watch) cacheSchema(schema *Schema) {
+	if w.schemas == nil {
+		w.schemas = make(map[watchSchemaKey][]Column)
+	}
+	if w.schemaDetails == nil {
+		w.schemaDetails = make(map[watchSchemaKey]*Schema)
+	}
+	key := watchSchemaKey{schema.Epoch, schema.Version}
+	w.schemaDetails[key] = schema
+	w.schemas[key] = schema.Columns
+}
+
+func (w *Watch) eventSchema(ctx context.Context, epoch string, version uint64) (*Schema, error) {
+	// Empty-epoch DESCRIBE is the legacy representation, without epoch proof.
+	// Prefer the actual event epoch whenever the server supplied ownership.
+	for _, key := range []watchSchemaKey{{epoch, version}, {"", version}} {
+		if schema := w.schemaDetails[key]; schema != nil {
+			return schema, nil
+		}
+		if columns, ok := w.schemas[key]; ok {
+			return &Schema{Epoch: key.epoch, Version: version, Dims: 2, Columns: columns}, nil
+		}
+	}
+	// The push is already taken from the stream, so the caller's cancellation
+	// must not end the lookup and with it the stream; the command timeout and
+	// Close still do.
+	schema, err := w.describe(context.WithoutCancel(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if schema.Version != version {
+		return nil, protocolErrorf("WATCH", "schema version %d unavailable (DESCRIBE returned %d); resume or rebuild state", version, schema.Version)
+	}
+	if schema.Epoch != "" && schema.Epoch != epoch {
+		return nil, protocolErrorf("WATCH", "schema epoch %s unavailable (DESCRIBE returned %s); resume or rebuild state", epoch, schema.Epoch)
+	}
+	schema, err = w.projectSchema(schema, epoch)
+	if err != nil {
+		return nil, err
+	}
+	w.cacheSchema(schema)
+	return schema, nil
+}
+
+func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
+	bad := func() (Event, error) { return nil, protocolErrorf("WATCH", "malformed push") }
+	if r.Kind != ReplyPush || len(r.Array) == 0 || r.Array[0].Kind != ReplyBulk {
+		return bad()
+	}
+	a := r.Array
+	kind := string(a[0].Bulk)
+	if w.catalog && kind != "catalog" && kind != "progress" && kind != "resync" {
+		return bad()
+	}
+	if kind == "schema" && len(a) >= 2 && a[1].Kind == ReplyMap {
+		payload := a[1]
+		pos, err := parsePositionMap(payload)
+		if err != nil {
+			return nil, err
+		}
+		v, _ := payload.Lookup("schema_version")
+		version, ok := v.Uint64()
+		if !ok {
+			return bad()
+		}
+		d, _ := payload.Lookup("dims")
+		dims, ok := d.Int64()
+		if !ok || (dims != 2 && dims != 3) {
+			return bad()
+		}
+		cols, _ := payload.Lookup("columns")
+		columns, err := watchColumns(cols, true)
+		if err != nil {
+			return nil, err
+		}
+		chunks, _ := payload.Lookup("chunk_columns")
+		chunkColumns, err := watchColumns(chunks, false)
+		if err != nil {
+			return nil, err
+		}
+		w.bindProjectionSchema(pos.Epoch, columns)
+		w.cacheSchema(&Schema{Epoch: pos.Epoch, Version: version, Dims: int(dims), Columns: columns, ChunkColumns: chunkColumns})
+		return &SchemaEvent{Position: pos, Version: version, Dims: int(dims), Columns: cloneColumns(columns), ChunkColumns: cloneColumns(chunkColumns)}, nil
+	}
+	if len(a) < 3 || a[1].Kind != ReplyBulk || !wire.ValidEpoch(string(a[1].Bulk)) {
+		return bad()
+	}
+	revision, ok := a[2].Uint64()
+	if !ok {
+		return bad()
+	}
+	pos := Position{string(a[1].Bulk), revision}
+	switch kind {
+	case "progress":
+		return &ProgressEvent{pos}, nil
+	case "resync":
+		if len(a) < 5 {
+			return bad()
+		}
+		parent, err := nullableText(a[3])
+		if err != nil || (parent != nil && !wire.ValidEpoch(*parent)) {
+			return bad()
+		}
+		var fork *uint64
+		if a[4].Kind != ReplyNull {
+			n, ok := a[4].Uint64()
+			if !ok {
+				return bad()
+			}
+			fork = &n
+		}
+		if (parent == nil) != (fork == nil) {
+			return bad()
+		}
+		return &ResyncEvent{Position: pos, ParentEpoch: parent, ForkRevision: fork}, nil
+	case "change", "chunks":
+		minimum := 10
+		if kind == "chunks" {
+			minimum = 9
+		}
+		if len(a) < minimum {
+			return bad()
+		}
+		var messages []Message
+		if len(a) > minimum && w.conn != nil && w.conn.info.Supports("messages") {
+			var err error
+			messages, err = parseMessages(a[minimum])
+			if err != nil {
+				return nil, err
+			}
+		}
+		ms, ok := a[3].Uint64()
+		if !ok {
+			return bad()
+		}
+		user, err := nullableText(a[4])
+		if err != nil {
+			return nil, err
+		}
+		version, ok := a[5].Uint64()
+		if !ok || a[6].Kind != ReplyArray {
+			return bad()
+		}
+		schema, err := w.eventSchema(ctx, pos.Epoch, version)
+		if err != nil {
+			return nil, err
+		}
+		tag, err := nullableTag(a[7])
+		if err != nil {
+			return nil, err
+		}
+		txn, err := nullableUint64(a[8])
+		if err != nil {
+			return nil, err
+		}
+		if kind == "chunks" {
+			frames := make([]ChunkFrame, 0, len(a[6].Array))
+			for _, entry := range a[6].Array {
+				if entry.Kind != ReplyArray || len(entry.Array) < schema.Dims+2 {
+					return bad()
+				}
+				b := entry.Array
+				x, xok := b[0].Int64()
+				y, yok := b[1].Int64()
+				if !xok || !yok {
+					return bad()
+				}
+				frame := ChunkFrame{CX: x, CY: y}
+				if schema.Dims == 3 {
+					z, ok := b[2].Int64()
+					if !ok {
+						return bad()
+					}
+					frame.CZ = &z
+				}
+				v, ok := b[schema.Dims].Uint64()
+				if !ok {
+					return bad()
+				}
+				frame.Version = v
+				form := b[schema.Dims+1]
+				if form.Kind == ReplyBulk {
+					frame.Form = append([]byte{}, form.Bulk...)
+				} else if form.Kind != ReplyNull {
+					return bad()
+				}
+				frames = append(frames, frame)
+			}
+			return &ChunksEvent{Position: pos, CommitTimeMs: ms, User: user, SchemaVersion: version, Chunks: frames, Messages: messages, Tag: tag, Txn: txn}, nil
+		}
+		blocks := make([]BlockChange, 0, len(a[6].Array))
+		for _, entry := range a[6].Array {
+			if entry.Kind != ReplyArray || len(entry.Array) < schema.Dims+2 {
+				return bad()
+			}
+			b := entry.Array
+			x, err := decodeCoordinate(b[0])
+			if err != nil {
+				return nil, err
+			}
+			y, err := decodeCoordinate(b[1])
+			if err != nil {
+				return nil, err
+			}
+			block := BlockChange{X: x, Y: y}
+			if schema.Dims == 3 {
+				block.Z, err = decodeCoordinate(b[2])
+				if err != nil {
+					return nil, err
+				}
+			}
+			block.Before, err = decodeWatchRow(schema.Columns, b[schema.Dims])
+			if err != nil {
+				return nil, err
+			}
+			block.After, err = decodeWatchRow(schema.Columns, b[schema.Dims+1])
+			if err != nil {
+				return nil, err
+			}
+			blocks = append(blocks, block)
+		}
+		if a[9].Kind != ReplyArray {
+			return bad()
+		}
+		changes := make([]ChunkChange, 0, len(a[9].Array))
+		for _, entry := range a[9].Array {
+			if entry.Kind != ReplyArray || len(entry.Array) < schema.Dims+2 {
+				return bad()
+			}
+			b := entry.Array
+			x, xok := b[0].Int64()
+			y, yok := b[1].Int64()
+			if !xok || !yok {
+				return bad()
+			}
+			change := ChunkChange{CX: x, CY: y}
+			if schema.Dims == 3 {
+				z, ok := b[2].Int64()
+				if !ok {
+					return bad()
+				}
+				change.CZ = &z
+			}
+			change.Before, err = decodeWatchRow(schema.ChunkColumns, b[schema.Dims])
+			if err != nil {
+				return nil, err
+			}
+			change.After, err = decodeWatchRow(schema.ChunkColumns, b[schema.Dims+1])
+			if err != nil {
+				return nil, err
+			}
+			changes = append(changes, change)
+		}
+		return &ChangeEvent{Position: pos, CommitTimeMs: ms, User: user, SchemaVersion: version, Blocks: blocks, Tag: tag, Txn: txn, ChunkChanges: changes, Messages: messages}, nil
+	case "catalog":
+		if len(a) < 7 || a[5].Kind != ReplyArray {
+			return bad()
+		}
+		ms, ok := a[3].Uint64()
+		if !ok {
+			return bad()
+		}
+		user, err := nullableText(a[4])
+		if err != nil {
+			return nil, err
+		}
+		events := make([]CatalogChange, 0, len(a[5].Array))
+		for _, entry := range a[5].Array {
+			if entry.Kind != ReplyMap {
+				return bad()
+			}
+			change := CatalogChange{}
+			for key, target := range map[string]**string{"kind": &change.Kind, "action": &change.Action, "name": &change.Name, "table": &change.Table} {
+				value, exists := entry.Lookup(key)
+				if !exists {
+					return bad()
+				}
+				*target, err = nullableText(value)
+				if err != nil {
+					return nil, err
+				}
+			}
+			data, exists := entry.Lookup("data")
+			if !exists || (data.Kind != ReplyMap && data.Kind != ReplyNull) {
+				return bad()
+			}
+			change.Data = cloneReply(data)
+			events = append(events, change)
+		}
+		txn, err := nullableUint64(a[6])
+		if err != nil {
+			return nil, err
+		}
+		return &CatalogEvent{Position: pos, CommitTimeMs: ms, User: user, Events: events, Txn: txn}, nil
+	}
+	return bad()
+}
+
+func nullableUint64(r Reply) (*uint64, error) {
+	if r.Kind == ReplyNull {
+		return nil, nil
+	}
+	n, ok := r.Uint64()
+	if !ok {
+		return nil, protocolErrorf("WATCH", "expected nullable unsigned integer")
+	}
+	return &n, nil
+}
+
+// WatchCatalog opens a stream of catalog changes (WATCH CATALOG): tables,
+// columns, CHECK constraints, users, grants and slots. It needs MONITOR or
+// ADMIN on *; users, grants and slot owners appear only with MANAGES USERS.
+// The server must advertise the watch_catalog feature; otherwise it returns an
+// [ErrProtocol] error before WATCH is sent.
+//
+// [Watch.Start] is the catalog epoch and revision. [Watch.Next] returns
+// [*CatalogEvent] values; the first holds the whole catalog, one create per
+// table, user and slot. A [*ResyncEvent] means the watch fell behind: discard
+// the catalog you built and rebuild it from the next event, which holds the
+// whole catalog again. A [*ProgressEvent] moves the position without a change.
+// Use [Client.WatchCatalogAfter] to resume from a saved event or progress.
+// A catalog watch has no slot, so [Watch.Ack] is refused.
+func (c *Client) WatchCatalog(ctx context.Context) (*Watch, error) {
+	return c.watchCatalog(ctx, "WATCH CATALOG")
+}
+
+// WatchCatalogAfter resumes a catalog view from a saved position. An epoch
+// mismatch or unavailable history produces a resync and a fresh catalog.
+// With the catalog_revision storage feature, the current position survives a restart.
+func (c *Client) WatchCatalogAfter(ctx context.Context, after Position) (*Watch, error) {
+	if !wire.ValidEpoch(after.Epoch) {
+		return nil, requestErrorf("WATCH CATALOG", "epoch must be 32 hex digits")
+	}
+	return c.watchCatalog(ctx, "WATCH CATALOG AFTER "+after.Epoch+" "+strconv.FormatUint(after.Revision, 10))
+}
+
+func (c *Client) watchCatalog(ctx context.Context, statement string) (*Watch, error) {
+	const command = "WATCH"
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		return nil, closedError(command)
+	}
+	dedicated := c.copyOptions()
+	w := &Watch{client: dedicated, catalog: true, pushes: make(chan Reply), closing: make(chan struct{}), done: make(chan struct{}), nextGate: make(chan struct{}, 1)}
+	w.controlGate = make(chan struct{}, 1)
+	w.ackContext, w.ackCancel = context.WithCancel(context.Background())
+	cn, err := dedicated.connection(ctx)
+	if err != nil {
+		_ = dedicated.Close()
+		return nil, err
+	}
+	if !cn.info.Supports("watch_catalog") {
+		_ = dedicated.Close()
+		return nil, requestErrorf(command, "the server does not support watch_catalog")
+	}
+	w.conn = cn
+	cn.mu.Lock()
+	if cn.failed {
+		err = cn.termErr
+	} else {
+		cn.watch = w
+	}
+	cn.mu.Unlock()
+	if err == nil {
+		if err = checkLimits(cn.info, command, statement, nil); err == nil {
+			var reply Reply
+			reply, err = dedicated.execOn(ctx, cn, command, statement, nil)
+			if err == nil {
+				w.start, err = parsePositionMap(reply)
+			}
+		}
+	}
+	if err != nil {
+		_ = dedicated.Close()
+		return nil, err
+	}
+	w.delivered = w.start
+	return w, nil
+}
+
+// WatchCatalog opens a catalog watch on a dedicated connection without
+// consuming a pool lease; see [Client.WatchCatalog].
+func (p *Pool) WatchCatalog(ctx context.Context) (*Watch, error) {
+	return p.watchCatalog(ctx, (*Client).WatchCatalog)
+}
+
+// WatchCatalogAfter opens a dedicated connection as in [Client.WatchCatalogAfter].
+func (p *Pool) WatchCatalogAfter(ctx context.Context, after Position) (*Watch, error) {
+	return p.watchCatalog(ctx, func(c *Client, ctx context.Context) (*Watch, error) {
+		return c.WatchCatalogAfter(ctx, after)
+	})
+}
+
+func (p *Pool) watchCatalog(ctx context.Context, open func(*Client, context.Context) (*Watch, error)) (*Watch, error) {
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return nil, closedError("WATCH")
+	}
+	c, err := NewClient(p.clientOpts)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	return open(c, ctx)
+}
+
+// TableSchema decodes the data of a table entry: its DESCRIBE map without
+// revision. It returns nil for a drop and an error for an entry of another
+// kind.
+func (c CatalogChange) TableSchema() (*Schema, error) {
+	if err := c.expectKind("table"); err != nil || c.Data.Kind == ReplyNull {
+		return nil, err
+	}
+	schema, err := parseSchema(c.Data)
+	if err != nil {
+		return nil, annotate("WATCH", err)
+	}
+	return schema, nil
+}
+
+// UserData decodes the data of a user entry: its SHOW USERS map. It returns nil
+// for a drop and an error for an entry of another kind.
+func (c CatalogChange) UserData() (*User, error) {
+	if err := c.expectKind("user"); err != nil || c.Data.Kind == ReplyNull {
+		return nil, err
+	}
+	user, err := parseUser("WATCH", c.Data)
+	if err != nil {
+		return nil, err
+	}
+	return &user, nil
+}
+
+// CatalogSlot is the data of a slot entry of a catalog event.
+type CatalogSlot struct {
+	// Filters are the slot's persisted filters, as SHOW SLOTS reports them.
+	Filters *SlotFilters
+	// Owner is the user the slot belongs to; nil without MANAGES USERS or for
+	// a slot without a recorded owner.
+	Owner *string
+}
+
+// SlotData decodes the data of a slot entry: its SHOW SLOTS filters and owner.
+// The entry's Table names the slot's table. It returns nil for a drop and an
+// error for an entry of another kind.
+func (c CatalogChange) SlotData() (*CatalogSlot, error) {
+	if err := c.expectKind("slot"); err != nil || c.Data.Kind == ReplyNull {
+		return nil, err
+	}
+	filters, hasFilters := c.Data.Lookup("filters")
+	owner, hasOwner := c.Data.Lookup("owner")
+	if c.Data.Kind != ReplyMap || !hasFilters || !hasOwner {
+		return nil, protocolErrorf("WATCH", "a catalog slot needs filters and owner")
+	}
+	parsed, err := parseSlotFilters(filters)
+	if err != nil {
+		return nil, annotate("WATCH", err)
+	}
+	slot := &CatalogSlot{Filters: parsed}
+	if slot.Owner, err = nullableText(owner); err != nil {
+		return nil, err
+	}
+	return slot, nil
+}
+
+func (c CatalogChange) expectKind(kind string) error {
+	if c.Kind == nil || *c.Kind != kind {
+		return requestErrorf("WATCH", "the catalog entry is not a %s", kind)
+	}
+	return nil
+}
+
+func feedFilterClause(command string, areas []Area, areas3D []Area3D, columns []string, noBefore, chunks bool) (string, error) {
+	clause := ""
+	if len(areas)+len(areas3D) > 64 {
+		return "", requestErrorf(command, "at most 64 areas are allowed")
+	}
+	if len(areas) > 0 && len(areas3D) > 0 {
+		return "", requestErrorf(command, "AREA needs either two or three dimensions")
+	}
+	for _, area3D := range areas3D {
+		if len(clause) > 0 {
+			clause += ","
+		}
+		if area3D.CX0 > area3D.CX1 || area3D.CY0 > area3D.CY1 || area3D.CZ0 > area3D.CZ1 {
+			return "", requestErrorf(command, "inverted area")
+		}
+		clause += " AREA " + areaRange3D(area3D.CX0, area3D.CY0, area3D.CZ0, area3D.CX1, area3D.CY1, area3D.CZ1)
+	}
+	for _, area := range areas {
+		if len(clause) > 0 {
+			clause += ","
+		}
+		if area.CX0 > area.CX1 || area.CY0 > area.CY1 {
+			return "", requestErrorf(command, "inverted area")
+		}
+		clause += " AREA " + areaRange(area.CX0, area.CY0, area.CX1, area.CY1)
+	}
+	if columns != nil {
+		if len(columns) == 0 {
+			return "", requestErrorf(command, "COLUMNS requires at least one column")
+		}
+		if err := checkNames(command, "column", columns...); err != nil {
+			return "", err
+		}
+		seen := map[string]bool{}
+		for _, column := range columns {
+			if seen[column] {
+				return "", requestErrorf(command, "duplicate column %s", column)
+			}
+			seen[column] = true
+		}
+		clause += " COLUMNS (" + strings.Join(columns, ", ") + ")"
+	}
+	if noBefore {
+		clause += " NO BEFORE"
+	}
+	if chunks {
+		clause += " CHUNKS"
+	}
+	return clause, nil
+}
+
+func optionalArea[T any](area *T) []T {
+	if area == nil {
+		return nil
+	}
+	return []T{*area}
+}
+
+const maxFeedMessageBytes = 16384
+
+// Message is an application payload delivered with a committed change.
+type Message struct {
+	Channel string
+	Payload []byte
+}
+
+// WithPublish adds a message to a SET BLOCK, DELETE BLOCK or SET CHUNK commit.
+// The payload must be non-nil and may be empty. The table must have the
+// messages feature. A transaction can publish at most one message.
+func WithPublish(channel string, payload []byte) WriteOption {
+	return func(o *writeOptions) {
+		o.publish = &Message{Channel: channel, Payload: payload}
+	}
+}
+
+func validMessageChannel(channel string) bool {
+	if len(channel) == 0 || len(channel) > 63 {
+		return false
+	}
+	for i := range len(channel) {
+		c := channel[i]
+		if c != '_' && (c < 'a' || c > 'z') && (i == 0 || (c != '.' && (c < '0' || c > '9'))) {
+			return false
+		}
+	}
+	return true
+}
+
+func validatePublish(command string, message *Message) error {
+	if message == nil {
+		return nil
+	}
+	if !validMessageChannel(message.Channel) {
+		return requestErrorf(command, "invalid PUBLISH channel")
+	}
+	if message.Payload == nil || len(message.Payload) > maxFeedMessageBytes {
+		return requestErrorf(command, "PUBLISH needs a non-NULL payload of at most %d bytes", maxFeedMessageBytes)
+	}
+	return nil
+}
+
+func callPublished(ctx context.Context, s session, statement string, params [][]byte, message *Message) (Reply, error) {
+	if message != nil {
+		statement += " PUBLISH '" + message.Channel + "' $" + strconv.Itoa(len(params)+1)
+		params = append(params, message.Payload)
+	}
+	return s.call(ctx, statement, params)
+}
+
+func parseMessages(r Reply) ([]Message, error) {
+	if r.Kind != ReplyArray {
+		return nil, protocolErrorf("WATCH", "invalid messages array")
+	}
+	messages := make([]Message, 0, len(r.Array))
+	for _, item := range r.Array {
+		if item.Kind != ReplyArray || len(item.Array) != 2 || item.Array[0].Kind != ReplyBulk ||
+			!validMessageChannel(string(item.Array[0].Bulk)) || item.Array[1].Kind != ReplyBulk || len(item.Array[1].Bulk) > maxFeedMessageBytes {
+			return nil, protocolErrorf("WATCH", "invalid published message")
+		}
+		messages = append(messages, Message{Channel: string(item.Array[0].Bulk), Payload: append([]byte{}, item.Array[1].Bulk...)})
+	}
+	return messages, nil
+}
+
+func txChunkClause(opts []WriteOption) (blockClause, error) {
+	resolved := resolveWriteOptions(opts)
+	if resolved.ifAbsent || resolved.ifVersion != nil || resolved.condition != nil || len(resolved.args) != 0 {
+		return blockClause{}, requestErrorf("SET CHUNK", "only PUBLISH is supported on transaction chunk writes")
+	}
+	return blockClause{publish: resolved.publish}, validatePublish("SET CHUNK", resolved.publish)
 }

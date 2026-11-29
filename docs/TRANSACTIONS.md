@@ -63,8 +63,10 @@ Use only `tx` methods inside the callback; the originating client's other reques
 The first data statement selects the table; the server refuses another table.
 Stop using `Tx` when its callback returns.
 
-Tx supports block, chunk and area methods, including block writes with `RETURNING`, and the `Aggregate` and `AggregateByChunk` families.
-`ScanChunksWithOptions` and `ScanChunks3DWithOptions` page through a `TxReadOnly()` snapshot. Leave `Since` unset and use the returned `After` for filtered pages.
+`Tx` supports block, chunk and area reads. The `Tx.Aggregate` and `Tx.AggregateByChunk` families summarize the snapshot and staged writes.
+`Tx` supports 2D and 3D block writes with `RETURNING`. A staged chunk's `WriteResult.Version` is nil. Read the committed version from the return value of `Transaction`.
+`Pool` also provides the 2D and 3D `RETURNING` methods.
+`Tx.ScanChunksWithOptions` and `Tx.ScanChunks3DWithOptions` page through a `TxReadOnly()` snapshot. Leave `Since` unset. For a filtered scan, pass the returned `After` while `More` is true, including when the page is empty.
 It omits `IfVersion` because commit checks every chunk you read or write.
 Server limits bound duration, write size, and retained history.
 See [Transactions](https://github.com/chunkdb/chunkdb/blob/main/docs/TRANSACTIONS.md) for those limits and guarantees.

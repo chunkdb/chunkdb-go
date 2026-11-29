@@ -117,6 +117,7 @@ chunks: 1
 `GetAreaAroundPage` selects a disc; `GetAreaPage3D` and `GetAreaAroundPage3D` use `AreaPageOptions3D` for boxes and balls.
 `Scale` and `Reduction` in the page options read each chunk downsampled, as `GET AREA ... SCALE k USING`: every `Scale` blocks on each axis become one sample, and `ReduceMax`, `ReduceMin`, `ReduceMode`, `ReduceFirst` or `ReduceAny` picks its values from the group's present blocks.
 A downsampled `Chunk` has `Scale` and `Reduction` set and `Width`, `Height` and `Depth` counted in samples; `Scale` must divide every chunk side, the server must offer `area_scale`, and `SetChunk` refuses such a chunk.
+For a raw GET AREA SCALE reply from `Do`, pass each form's bytes, the source schema and any projected column names to `DecodeScaledChunk(schema, form, columns...)`.
 See the server's [downsampled areas](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/CHUNKS.md#downsampled-areas) for the reductions' column types and NULL handling.
 Client, Pool and Tx expose these methods and require the advertised `area_paging` feature.
 Each page contains `Chunks`, `SchemaVersion`, `More` and `After`; pass its cursor with the same selector and projection to continue.
@@ -199,9 +200,11 @@ Standalone encoding uses the supplied schema's configured budget.
 
 ## Scans and schemas
 
+A typed scan adds one DESCRIBE round trip for a table with no cached schema. An unpinned scan refreshes stale schema metadata once if the table has been replaced. An iterator binds to the epoch of its first page.
+
 | Method | Result or behavior |
 |---|---|
-| `ScanChunks` | One two-dimensional page ordered by CX, then CY. Pass the last coordinate as `after`. |
+| `ScanChunks` | One two-dimensional page of populated chunks, including metadata-only chunks, ordered by CX, then CY. Pass the last coordinate as `after`. |
 | `AllChunks` | Iterates two-dimensional pages within one table epoch and stops if the table is recreated. Zero uses the server's maximum page size. |
 | `ScanChunks3D`, `AllChunks3D` | Preserve all three coordinates and reject a nonadvancing page. |
 | `ScanChunksWithOptions`, `ScanChunks3DWithOptions` | Retained versions, optional data, and table lifetime/frontier metadata. |
@@ -228,7 +231,7 @@ Set `Selector` to an `Area` or `Around` to narrow a scan in chunk coordinates, o
 Where and Blocks keep only matching blocks. Continue from the returned After while More is true, including when the page is empty.
 With Since, these filters need WithData, and a changed chunk inside the selection without a matching block reports Deleted.
 
-Use `GetBlocksPage` or `GetBlocksPage3D` to read clipped forms. Their limits count chunks and their cursors use chunk coordinates. Set `AreaPageOptions.Where` or `AreaPageOptions3D.Where` to filter blocks in any GET AREA or GET BLOCKS page. For aggregates over a block range, use `ChunkSelector.Blocks` or `Blocks3D`.
+Use `GetBlocksPage` or `GetBlocksPage3D` to clip the returned forms to an inclusive range of block coordinates. Their limits count chunks and their cursors use chunk coordinates. Set `AreaPageOptions.Where` or `AreaPageOptions3D.Where` to filter blocks in any GET AREA or GET BLOCKS page. For aggregates over a block range, use `ChunkSelector.Blocks` or `Blocks3D`.
 Ordinary scans omit tombstones, while GET CHUNK still returns their retained empty form and version.
 The client refreshes schemas after its own table changes and when a typed write detects stale column sizes.
 `SetChunk` re-encodes once after a schema mismatch; `SetChunkRaw` returns `SchemaMismatchError`.

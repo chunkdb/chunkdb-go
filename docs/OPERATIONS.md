@@ -45,7 +45,7 @@ notes_label skipped
 | Server | One process, read-write mode; no enclosing transaction. |
 | `SHOW MIGRATIONS` | Lists the records within your rights; the applying user shows only with MANAGES USERS. |
 
-`MigrateUnit(ctx, name, statements...)` groups up to 64 statements into one migration record and one durable decision. Each step sees the changes of earlier steps in the unit. A refusal before the decision discards the whole unit. Retry with the same name and statements in the same order. See [MIGRATE](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/MIGRATIONS.md#steps) for allowed steps and targets.
+`MigrateUnit(ctx, name, statements...)` applies up to 64 changes on one table or grant target atomically under one migration name. Each step sees the changes of earlier steps in the unit. A refusal before the decision discards the whole unit. Retry with the same name and statements in the same order. See [MIGRATE](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/MIGRATIONS.md#steps) for allowed schema, slot and rights changes.
 
 ## Online backup
 
@@ -75,7 +75,7 @@ See [Backup](https://github.com/chunkdb/chunkdb/blob/main/docs/BACKUP.md) for ve
 
 `Backup(ctx, destination)` runs BACKUP TO and returns `BackupResult` with counts and one `BackupCut` per table.
 
-`BackupStream(ctx, dst)` downloads all tables to an `io.Writer` and returns the same counts and cuts. It stages the stream in a private file in the system temporary directory, which needs space for the backup. The destination receives bytes only after the client validates the container checksums and trailer and reads the RESP terminator. The caller closes the writer and handles publication if it needs an atomic rename. CommandTimeout covers the transfer from the server. If the final local copy fails, the destination can contain a partial copy.
+`BackupStream(ctx, dst)` downloads all tables over a dedicated connection and returns the same counts and cuts. It stages the stream in a private file in the system temporary directory, which needs space for the backup. The destination `io.Writer` receives bytes only after the client validates the file checksums and inventory trailer and reads the RESP terminator. The caller closes the writer and handles publication if it needs an atomic rename. `CommandTimeout` covers the transfer from the server. If the final local copy fails, the destination can contain a partial copy.
 
 `RestoreTable(ctx, backup, table, RestoreOptions{As: name})` restores a table under a new name and returns its epoch and parent position.
 Restore never replaces a table; `SwapTables(ctx, a, b)` then exchanges the two names atomically.
@@ -91,7 +91,7 @@ Restore never replaces a table; `SwapTables(ctx, a, b)` then exchanges the two n
 
 ## Followers
 
-Create an empty follower with the primary’s schema and `TableSpec.FollowerEpoch` set to the primary’s epoch. `Schema.Follower` reports this state. The primary and its follower live on different servers. The follower rejects local data writes.
+Create an empty follower with the primary’s schema and `TableSpec.FollowerEpoch` set to the primary’s epoch. `Schema.Follower` reports this state. The primary and its follower live on different servers. The follower rejects local data writes. Authenticated clients need REPLICATION to create a follower table or send APPLY.
 
 `Apply(ctx, push)` sends the RESP3 bytes of one replication or progress push and returns `ApplyApplied` or `ApplySkipped`. An applied replication commit preserves the primary’s revision, versions and commit time and is durable when APPLY replies. Use `ApplyProgress` with a `Position` to advance the in-memory frontier. After restart, it resumes at the last durable commit. See [APPLY](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#apply) for the wire payload and required rights.
 

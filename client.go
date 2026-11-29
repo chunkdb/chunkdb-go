@@ -2,6 +2,7 @@ package chunkdb
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/hmac"
@@ -12,12 +13,120 @@ import (
 	"math"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
+
+// DefaultTimeout is used for connect and command deadlines when [Options]
+// leaves them at zero.
+const DefaultTimeout = 5 * time.Second
+
+const (
+	defaultHost = "127.0.0.1"
+	// DefaultPort is the chunkdb server port used when a URI omits one.
+	DefaultPort = 4242
+	// DefaultTableName is a conventional table name retained for compatibility.
+	// Clients never select it implicitly.
+	DefaultTableName = "default"
+)
+
+// Options configure a [Client].
+//
+// Explicit fields win over values taken from URI. A zero Host, Port, User or
+// Password falls back to URI and then to the package default.
+type Options struct {
+	// SessionOptions negotiates HELLO WITH keys. Unknown keys are reported as not applied.
+	SessionOptions map[string]any
+
+	// URI is a chunk:// or chunks:// endpoint, optionally carrying the user
+	// and password as its userinfo component
+	// (chunk://user:password@host:4242/) and the default table as its path.
+	URI string
+
+	Host string
+	Port int
+	// User and Password authenticate each connection with SCRAM-SHA-256.
+	// The password never crosses the network.
+	// Omitting User requires a server started with --auth none.
+	User     string
+	Password string
+	// VerifierIterations is the PBKDF2 iteration count of the verifiers
+	// [Client.CreateUser] and [Client.SetPassword] compute. Zero means
+	// [DefaultVerifierIterations]; fewer are refused.
+	VerifierIterations int
+
+	// ConnectTimeout bounds establishing the socket and the TLS handshake.
+	// Zero means [DefaultTimeout]; a negative value disables the
+	// client-side deadline and leaves cancellation to the caller's context.
+	ConnectTimeout time.Duration
+	// CommandTimeout bounds sending one request and waiting for its reply.
+	// Zero means [DefaultTimeout]; a negative value disables the client-side
+	// deadline.
+	CommandTimeout time.Duration
+
+	// TLS forces a TLS transport. A chunks:// URI enables it as well.
+	TLS bool
+	// TLSInsecure skips certificate verification. Local testing only.
+	TLSInsecure bool
+	// TLSServerName overrides the SNI and hostname-verification target.
+	TLSServerName string
+	// CA, Cert, and Key hold PEM material for custom trust roots and client
+	// certificates.
+	CA   []byte
+	Cert []byte
+	Key  []byte
+	// ChannelBinding binds each login made over TLS to its connection, so a
+	// login relayed by something that ends TLS fails. Empty means
+	// [ChannelBindingAuto]; use [ChannelBindingOff] when TLS ends at a load
+	// balancer in front of the server, and [ChannelBindingRequire] to refuse
+	// connections whose login cannot be bound.
+	ChannelBinding ChannelBinding
+
+	// PipelineDepth caps concurrent in-flight requests on one connection.
+	// Zero and one both mean sequential request/reply.
+	PipelineDepth int
+
+	// Table is the client's default table: the one a method uses when its
+	// table argument is "". Empty means the URI path
+	// (chunk://host:4242/terrain). Without either, table methods require
+	// an explicit table argument. Every statement
+	// names its table on the wire.
+	Table string
+}
+
+// ServerInfo holds server details and limits established when a connection opens.
+type ServerInfo struct {
+	ConnectionID uint64
+	Features     []string
+	// Options contains effective applied values; NotApplied maps other requested keys to reasons.
+	Options       map[string]Reply
+	NotApplied    map[string]string
+	IdleTimeoutMS uint64
+	Limits        ServerLimits
+
+	// Protocol is the protocol version, always 3.
+	Protocol      int
+	ServerVersion string
+	// MaxLineBytes bounds one statement line, CRLF included.
+	MaxLineBytes int
+	// MaxParameters is the most parameters one statement takes.
+	MaxParameters int
+	// MaxAreaChunks is the most chunks one [Client.GetArea] or
+	// [Client.GetAreaAround] covers.
+	MaxAreaChunks int
+	// MaxResponseBytes caps the reply of one area read.
+	MaxResponseBytes int
+	// MaxScanLimit is the largest [Client.ScanChunks] limit.
+	MaxScanLimit int
+	// ServerSignature is the SCRAM server-final message (v=...) the client
+	// checked when it logged in with a user; empty without a user.
+	ServerSignature string
+}
 
 // protocolVersion is the chunkdb protocol this client speaks.
 const protocolVersion = 3
@@ -180,8 +289,9 @@ type Client struct {
 	hello   *ServerInfo
 
 	// schemas caches DESCRIBE replies by table name.
-	schemaMu sync.Mutex
-	schemas  map[string]*Schema
+	schemaMu      sync.Mutex
+	schemas       map[string]*Schema
+	schemaFetches map[string]schemaFetchState
 
 	// loginMu guards opts.uri.Password, which RotatePassword replaces, and
 	// the salt and iterations of the verifier the most recent login used.
@@ -422,8 +532,6 @@ func (c *Client) dial(ctx context.Context, backupStream bool) (*conn, error) {
 		writeTurn:    make(chan struct{}, 1),
 		backupStream: backupStream,
 	}
-	go established.readLoop()
-
 	// A failed handshake closes the socket: the caller never gets the
 	// connection, so nothing else would.
 	if err := c.helloOn(ctx, established); err != nil {
@@ -733,6 +841,10 @@ type pending struct {
 	limits  *areaReplyLimits
 }
 
+// commandOf reports KILL for every target. The queued request records the
+// full command name only when the target is this connection.
+const selfKillCommand = "KILL CONNECTION"
+
 type result struct {
 	reply Reply
 	err   error
@@ -758,12 +870,13 @@ type conn struct {
 	// BEGIN and COMMIT or ROLLBACK.
 	inTransaction atomic.Bool
 
-	mu           sync.Mutex
-	queue        []*pending
-	failed       bool
-	termErr      error
-	watch        *Watch
-	watchStarted bool
+	mu            sync.Mutex
+	queue         []*pending
+	readerStarted bool
+	failed        bool
+	termErr       error
+	watch         *Watch
+	watchStarted  bool
 
 	// backupStream is immutable and marks a dedicated backup connection.
 	backupStream bool
@@ -781,6 +894,9 @@ func (cn *conn) roundTrip(deadline callDeadline, wire []byte, limits ...*areaRep
 		written = func(err error) error { return unknownOutcome(err, deadline.command) }
 	}
 	waiter := &pending{command: deadline.command, ch: make(chan result, 1)}
+	if deadline.command == "KILL" && cn.info != nil && cn.info.ConnectionID != 0 && killsConnection(wire, cn.info.ConnectionID) {
+		waiter.command = selfKillCommand
+	}
 	if len(limits) != 0 {
 		waiter.limits = limits[0]
 	}
@@ -799,6 +915,11 @@ func (cn *conn) roundTrip(deadline callDeadline, wire []byte, limits ...*areaRep
 		return Reply{}, err
 	}
 	cn.queue = append(cn.queue, waiter)
+	if !cn.readerStarted {
+		// A server can refuse the handshake before reading HELLO.
+		cn.readerStarted = true
+		go cn.readLoop()
+	}
 	cn.mu.Unlock()
 
 	// A peer that stops reading blocks the write once the socket buffers are
@@ -820,21 +941,14 @@ func (cn *conn) roundTrip(deadline callDeadline, wire []byte, limits ...*areaRep
 	cn.unlockWrite()
 
 	if err != nil {
-		// Closing the socket can interrupt a write after the reader has
-		// already learned its outcome.
-		select {
-		case res := <-waiter.ch:
-			return res.reply, written(res.err)
-		default:
-		}
 		var wrapped error
 		if deadline.ctx.Err() != nil {
 			wrapped = deadline.err()
 		} else {
 			wrapped = newError(KindConnection, PhaseRequest, deadline.command, "write request: "+err.Error(), err)
 		}
-		_ = cn.shutdown(wrapped)
-		return Reply{}, written(wrapped)
+		res := cn.abandon(waiter, wrapped)
+		return res.reply, written(res.err)
 	}
 
 	select {
@@ -844,17 +958,27 @@ func (cn *conn) roundTrip(deadline callDeadline, wire []byte, limits ...*areaRep
 		}
 		return res.reply, nil
 	case <-deadline.ctx.Done():
-		select {
-		case res := <-waiter.ch:
-			return res.reply, written(res.err)
-		default:
-		}
 		// The response for this request may still arrive, and without request
 		// identifiers it cannot be skipped without desynchronizing every later
 		// response. Dropping the connection is the only safe recovery.
-		err := deadline.err()
-		_ = cn.shutdown(err)
-		return Reply{}, written(err)
+		res := cn.abandon(waiter, deadline.err())
+		return res.reply, written(res.err)
+	}
+}
+
+// abandon returns an outcome the reader has committed, or retires the
+// connection before a reply can be committed for the abandoned request.
+func (cn *conn) abandon(waiter *pending, cause error) result {
+	cn.mu.Lock()
+	select {
+	case res := <-waiter.ch:
+		cn.mu.Unlock()
+		return res
+	default:
+		cn.retireLocked(cause)
+		cn.mu.Unlock()
+		_ = cn.closeSocket()
+		return result{err: cause}
 	}
 }
 
@@ -908,10 +1032,15 @@ func (cn *conn) readLoop() {
 		cn.mu.Lock()
 		watch := cn.watch
 		streaming := cn.watchStarted
-		areaControl := watch != nil && reply.Kind == ReplyError && len(cn.queue) > 0 &&
-			cn.queue[0].command == "WATCH AREA" && (reply.Code == CodeInvalidArgument || reply.Code == CodeRateLimited) &&
-			!terminalReply("WATCH AREA", reply)
+		var watchControl string
+		if watch != nil && reply.Kind == ReplyError && len(cn.queue) > 0 {
+			watchControl = cn.queue[0].command
+		}
 		cn.mu.Unlock()
+		areaControl := watchControl == "WATCH AREA" && (reply.Code == CodeInvalidArgument || reply.Code == CodeRateLimited) &&
+			!terminalReply("WATCH AREA", reply)
+		quotaRefusal := watch != nil && reply.Code == CodeRateLimited && reply.Keys["reason"] == "statements_per_sec"
+		unwatchRefused := watchControl == "UNWATCH" && quotaRefusal
 		if reply.Kind == ReplyPush {
 			if len(reply.Array) == 0 || reply.Array[0].Kind != ReplyBulk {
 				_ = cn.shutdown(protocolErrorf("", "push has no string kind"))
@@ -927,11 +1056,13 @@ func (cn *conn) readLoop() {
 			_ = cn.shutdown(protocolErrorf("", "push outside a watch"))
 			return
 		}
-		if watch != nil && (reply.Kind == ReplyPush || (reply.Kind == ReplyError && !areaControl)) {
-			if reply.Kind == ReplyError && !(streaming && watch.slot != "" && reply.Code == CodeInvalidArgument &&
-				!terminalReply("WATCH", reply)) {
-				_ = cn.shutdown(replyError(PhaseResponse, "WATCH", reply))
-				return
+		if watch != nil && (reply.Kind == ReplyPush || (reply.Kind == ReplyError && !areaControl && !unwatchRefused)) {
+			if reply.Kind == ReplyError {
+				ackRefused := reply.Code == CodeInvalidArgument || quotaRefusal
+				if !streaming || watch.slot == "" || !ackRefused || terminalReply("WATCH", reply) {
+					_ = cn.shutdown(replyError(PhaseResponse, "WATCH", reply))
+					return
+				}
 			}
 			select {
 			case watch.pushes <- reply:
@@ -941,30 +1072,9 @@ func (cn *conn) readLoop() {
 			}
 			continue
 		}
-		waiter := cn.popPending()
-		if waiter == nil {
-			_ = cn.shutdown(protocolErrorf("", "unsolicited response from server"))
+		if !cn.deliverReply(reply) {
 			return
 		}
-		if terminalReply(waiter.command, reply) {
-			// Retire the connection before delivering the reply or reading EOF.
-			// Only the head request receives the reply. The server did not
-			// execute any request behind it.
-			cause := reply.Code
-			if cause == "" {
-				cause = waiter.command
-			}
-			_ = cn.shutdown(connectionErrorf("", errNotExecuted,
-				"the server closed the connection after %s to an earlier request; this request was not executed", cause))
-			waiter.ch <- result{reply: reply}
-			return
-		}
-		if waiter.command == "WATCH" && reply.Kind == ReplyMap {
-			cn.mu.Lock()
-			cn.watchStarted = true
-			cn.mu.Unlock()
-		}
-		waiter.ch <- result{reply: reply}
 	}
 }
 
@@ -988,15 +1098,43 @@ func (cn *conn) terminalError() error {
 	return cn.termErr
 }
 
-func (cn *conn) popPending() *pending {
+// deliverReply commits the head reply and any known unexecuted outcomes
+// under the same lock used by write failure and cancellation.
+func (cn *conn) deliverReply(reply Reply) bool {
 	cn.mu.Lock()
-	defer cn.mu.Unlock()
+	if cn.failed {
+		cn.mu.Unlock()
+		return false
+	}
 	if len(cn.queue) == 0 {
-		return nil
+		cn.retireLocked(protocolErrorf("", "unsolicited response from server"))
+		cn.mu.Unlock()
+		_ = cn.closeSocket()
+		return false
 	}
 	waiter := cn.queue[0]
 	cn.queue = cn.queue[1:]
-	return waiter
+	closes := terminalReply(waiter.command, reply)
+	if waiter.command == selfKillCommand && reply.Kind == ReplyMap {
+		killed, _ := reply.Lookup("killed")
+		closes = killed.Kind == ReplyBoolean && killed.Bool
+	}
+	if closes {
+		cause := reply.Code
+		if cause == "" {
+			cause = waiter.command
+		}
+		cn.retireLocked(connectionErrorf("", errNotExecuted,
+			"the server closed the connection after %s to an earlier request; this request was not executed", cause))
+	} else if waiter.command == "WATCH" && reply.Kind == ReplyMap {
+		cn.watchStarted = true
+	}
+	waiter.ch <- result{reply: reply}
+	cn.mu.Unlock()
+	if closes {
+		_ = cn.closeSocket()
+	}
+	return !closes
 }
 
 // shutdown tears the connection down exactly once: it records the cause,
@@ -1010,27 +1148,29 @@ func (cn *conn) shutdown(cause error) error {
 	cn.mu.Lock()
 	if cn.failed {
 		cn.mu.Unlock()
-		// Another teardown may still be closing the socket. Complete detaching
-		// before returning a closing error reply to the caller.
-		cn.client.detach(cn)
 		return nil
 	}
+	cn.retireLocked(cause)
+	cn.mu.Unlock()
+	return cn.closeSocket()
+}
+
+// retireLocked marks the connection failed and publishes every queued
+// outcome before releasing the lock. Each waiter owns a single buffered slot.
+func (cn *conn) retireLocked(cause error) {
 	cn.failed = true
-	if cn.termErr == nil {
-		cn.termErr = cause
+	cn.termErr = cause
+	for _, waiter := range cn.queue {
+		waiter.ch <- result{err: cause}
 	}
-	err := cn.termErr
-	queued := cn.queue
 	cn.queue = nil
 	if cn.watch != nil {
 		close(cn.watch.done)
 	}
-	cn.mu.Unlock()
+}
 
+func (cn *conn) closeSocket() error {
 	cn.client.detach(cn)
-	for _, waiter := range queued {
-		waiter.ch <- result{err: err}
-	}
 	closeErr := cn.netConn.Close()
 
 	if errors.Is(closeErr, net.ErrClosed) {
@@ -1078,4 +1218,389 @@ func parseServerInfo(reply Reply) (*ServerInfo, error) {
 		return nil, err
 	}
 	return info, nil
+}
+
+// ConnectionInfo is one live connection visible to the requesting user.
+// User and Statement are nil when the connection has no authenticated user or active statement.
+type ConnectionInfo struct {
+	ID        uint64
+	User      *string
+	Peer      string
+	State     string
+	Statement *string
+	// Progress reports file and byte counts while RESTORE TABLE copies or
+	// awaits publication, or while BACKUP STREAM sends the file inventory and
+	// contents. It is nil when the server reports no progress.
+	Progress *RestoreProgress
+}
+
+// RestoreProgress counts the files and bytes copied by RESTORE TABLE or
+// sent by BACKUP STREAM.
+type RestoreProgress struct {
+	FilesDone, FilesTotal, BytesDone, BytesTotal uint64
+}
+
+// ShowConnections lists connections owned by the current user incarnation.
+// MONITOR or ADMIN on * permits listing other users' connections.
+func (c *Client) ShowConnections(ctx context.Context) ([]ConnectionInfo, error) {
+	reply, err := c.call(ctx, "SHOW CONNECTIONS", nil)
+	if err != nil {
+		return nil, err
+	}
+	return parseConnections(reply)
+}
+
+func parseConnections(reply Reply) ([]ConnectionInfo, error) {
+	bad := func() error { return protocolErrorf("SHOW CONNECTIONS", "invalid connection listing") }
+	if reply.Kind != ReplyArray {
+		return nil, bad()
+	}
+	connections := make([]ConnectionInfo, 0, len(reply.Array))
+	seen := make(map[uint64]struct{}, len(reply.Array))
+	for _, item := range reply.Array {
+		id, exists := item.Lookup("id")
+		n, valid := id.Uint64()
+		if item.Kind != ReplyMap || !exists || !valid || n == 0 {
+			return nil, bad()
+		}
+		if _, duplicate := seen[n]; duplicate {
+			return nil, bad()
+		}
+		seen[n] = struct{}{}
+		connection := ConnectionInfo{ID: n}
+		for _, field := range []struct {
+			name   string
+			target **string
+		}{{"user", &connection.User}, {"statement", &connection.Statement}} {
+			value, exists := item.Lookup(field.name)
+			if !exists || (value.Kind != ReplyNull && (value.Kind != ReplyBulk || !utf8.Valid(value.Bulk))) {
+				return nil, bad()
+			}
+			if value.Kind == ReplyBulk {
+				text := string(value.Bulk)
+				*field.target = &text
+			}
+		}
+		for _, field := range []struct {
+			name   string
+			target *string
+		}{{"peer", &connection.Peer}, {"state", &connection.State}} {
+			value, exists := item.Lookup(field.name)
+			if !exists || value.Kind != ReplyBulk || !utf8.Valid(value.Bulk) {
+				return nil, bad()
+			}
+			*field.target = string(value.Bulk)
+		}
+		if progress, exists := item.Lookup("progress"); exists && progress.Kind != ReplyNull {
+			if progress.Kind != ReplyMap {
+				return nil, bad()
+			}
+			connection.Progress = &RestoreProgress{}
+			for key, target := range map[string]*uint64{"files_done": &connection.Progress.FilesDone, "files_total": &connection.Progress.FilesTotal, "bytes_done": &connection.Progress.BytesDone, "bytes_total": &connection.Progress.BytesTotal} {
+				value, exists := progress.Lookup(key)
+				n, ok := value.Uint64()
+				if !exists || !ok {
+					return nil, bad()
+				}
+				*target = n
+			}
+		}
+		connections = append(connections, connection)
+	}
+	return connections, nil
+}
+
+// Cancel asks the server to cancel the target connection's current statement.
+// False means no cancellable statement was found, including one past its decision boundary.
+func (c *Client) Cancel(ctx context.Context, connectionID uint64) (bool, error) {
+	return c.controlConnection(ctx, "CANCEL", "cancelled", connectionID)
+}
+
+// KillConnection closes the target connection after its current work is stopped safely.
+// Killing the calling connection returns the acknowledgment before the socket closes.
+func (c *Client) KillConnection(ctx context.Context, connectionID uint64) (bool, error) {
+	return c.controlConnection(ctx, "KILL CONNECTION", "killed", connectionID)
+}
+
+// killsConnection recognizes the target of a framed KILL CONNECTION,
+// including statements sent through Do.
+func killsConnection(frame []byte, connectionID uint64) bool {
+	line := strings.TrimSuffix(strings.TrimSpace(string(frame)), ";")
+	words := strings.Fields(line)
+	if len(words) != 3 || !strings.EqualFold(words[0], "KILL") || !strings.EqualFold(words[1], "CONNECTION") {
+		return false
+	}
+	target, err := strconv.ParseUint(words[2], 10, 64)
+	return err == nil && target == connectionID
+}
+
+func (c *Client) controlConnection(ctx context.Context, command, field string, id uint64) (bool, error) {
+	if id == 0 {
+		return false, requestErrorf(command, "connection ID must be positive")
+	}
+	reply, err := c.call(ctx, command+" "+strconv.FormatUint(id, 10), nil)
+	if err != nil {
+		return false, err
+	}
+	value, exists := reply.Lookup(field)
+	if reply.Kind != ReplyMap || !exists || value.Kind != ReplyBoolean {
+		return false, protocolErrorf(command, "invalid %s acknowledgment", field)
+	}
+	return value.Bool, nil
+}
+
+// ShowConnections lists live connections using a leased client.
+func (p *Pool) ShowConnections(ctx context.Context) ([]ConnectionInfo, error) {
+	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) ([]ConnectionInfo, error) { return c.ShowConnections(ctx) })
+}
+
+// Cancel cancels the target connection's active statement using a leased client.
+func (p *Pool) Cancel(ctx context.Context, id uint64) (bool, error) {
+	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (bool, error) { return c.Cancel(ctx, id) })
+}
+
+// KillConnection closes the target connection using a leased client.
+func (p *Pool) KillConnection(ctx context.Context, id uint64) (bool, error) {
+	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (bool, error) { return c.KillConnection(ctx, id) })
+}
+
+// ServerLimits reports negotiated ceilings without implying feature support.
+type ServerLimits struct {
+	MaxAreaChunks, MaxAreaResponseBytes              uint64
+	TxnMaxWrittenChunks, TxnMaxReadChunks            uint64
+	MaxWatches, MaxReturningRows, MaxExpressionNodes uint64
+	MaxMessageBytes                                  uint64
+}
+
+// Supports reports a protocol capability advertised by the server.
+func (i *ServerInfo) Supports(feature string) bool {
+	return i != nil && slices.Contains(i.Features, feature)
+}
+
+func sessionOptions(options map[string]any) (map[string]any, error) {
+	normalized := make(map[string]any, len(options))
+	for key, value := range options {
+		name := strings.ToLower(key)
+		if !isName(name) {
+			return nil, requestErrorf("HELLO", "invalid option name %q", key)
+		}
+		if _, exists := normalized[name]; exists {
+			return nil, requestErrorf("HELLO", "duplicate option %s", name)
+		}
+		switch name {
+		case "client_name":
+			text, ok := value.(string)
+			if !ok || !utf8.ValidString(text) {
+				return nil, requestErrorf("HELLO", "client_name requires UTF-8 text")
+			}
+		case "statement_timeout_ms":
+			negative, magnitude, ok := integerOf(value)
+			if !ok || negative || magnitude > 86400000 {
+				return nil, requestErrorf("HELLO", "statement_timeout_ms requires milliseconds from 0 through 86400000")
+			}
+		case "default_tag":
+			data, ok := value.([]byte)
+			if !ok || len(data) > 256 {
+				return nil, requestErrorf("HELLO", "default_tag requires at most 256 bytes")
+			}
+		}
+		switch v := value.(type) {
+		case []byte:
+			normalized[name] = append([]byte{}, v...)
+		case string:
+			if !utf8.ValidString(v) {
+				return nil, requestErrorf("HELLO", "option %s requires valid UTF-8", name)
+			}
+			normalized[name] = v
+		case bool, nil:
+			normalized[name] = v
+		default:
+			if _, _, ok := integerOf(value); !ok {
+				return nil, requestErrorf("HELLO", "unsupported option value for %s", name)
+			}
+			normalized[name] = value
+		}
+	}
+	return normalized, nil
+}
+
+func helloOptions(statement string, params [][]byte, options map[string]any) (string, [][]byte) {
+	if len(options) == 0 {
+		return statement, params
+	}
+	names := slices.Sorted(maps.Keys(options))
+	assignments := make([]string, 0, len(names))
+	for _, name := range names {
+		var value string
+		switch v := options[name].(type) {
+		case string:
+			params = append(params, []byte(v))
+			value = "$" + strconv.Itoa(len(params))
+		case []byte:
+			params = append(params, v)
+			value = "$" + strconv.Itoa(len(params))
+		case bool:
+			if v {
+				value = "TRUE"
+			} else {
+				value = "FALSE"
+			}
+		case nil:
+			value = "NULL"
+		default:
+			negative, magnitude, _ := integerOf(v)
+			value = formatInteger(negative, magnitude)
+		}
+		assignments = append(assignments, name+" = "+value)
+	}
+	return statement + " WITH " + strings.Join(assignments, ", "), params
+}
+
+func parseHelloExtensions(reply Reply, info *ServerInfo) error {
+	bad := func(key string) error { return protocolErrorf("HELLO", "invalid %s", key) }
+	features, hasFeatures := reply.Lookup("features")
+	if hasFeatures {
+		if features.Kind != ReplyArray {
+			return bad("features")
+		}
+		for _, feature := range features.Array {
+			if feature.Kind != ReplyBulk || !utf8.Valid(feature.Bulk) {
+				return bad("features")
+			}
+			info.Features = append(info.Features, string(feature.Bulk))
+		}
+	}
+	required := info.Supports("protocol_foundation")
+	for key, target := range map[string]*uint64{"connection_id": &info.ConnectionID, "idle_timeout_ms": &info.IdleTimeoutMS} {
+		r, exists := reply.Lookup(key)
+		if !exists {
+			if required {
+				return bad(key)
+			}
+			continue
+		}
+		n, ok := r.Uint64()
+		if !ok || (key == "connection_id" && n == 0) {
+			return bad(key)
+		}
+		*target = n
+	}
+	options, exists := reply.Lookup("options")
+	if exists {
+		if options.Kind != ReplyMap {
+			return bad("options")
+		}
+		info.Options = make(map[string]Reply, len(options.Map))
+		for _, pair := range options.Map {
+			if pair.Key.Kind != ReplyBulk {
+				return bad("options key")
+			}
+			name := string(pair.Key.Bulk)
+			if _, found := info.Options[name]; found {
+				return bad("duplicate options key")
+			}
+			switch name {
+			case "client_name":
+				if pair.Value.Kind != ReplyBulk || !utf8.Valid(pair.Value.Bulk) {
+					return bad(name)
+				}
+			case "statement_timeout_ms":
+				if n, ok := pair.Value.Uint64(); !ok || n > 86400000 {
+					return bad(name)
+				}
+			case "default_tag":
+				if pair.Value.Kind != ReplyBulk || len(pair.Value.Bulk) > 256 {
+					return bad(name)
+				}
+			}
+			info.Options[name] = pair.Value
+		}
+	} else if required {
+		return bad("options")
+	}
+	notApplied, exists := reply.Lookup("not_applied")
+	if exists {
+		if notApplied.Kind != ReplyMap {
+			return bad("not_applied")
+		}
+		info.NotApplied = make(map[string]string, len(notApplied.Map))
+		for _, pair := range notApplied.Map {
+			if pair.Key.Kind != ReplyBulk || pair.Value.Kind != ReplyMap {
+				return bad("not_applied entry")
+			}
+			reason, found := pair.Value.Lookup("reason")
+			if !found || reason.Kind != ReplyBulk {
+				return bad("not_applied reason")
+			}
+			name := string(pair.Key.Bulk)
+			if _, found := info.NotApplied[name]; found {
+				return bad("duplicate not_applied key")
+			}
+			info.NotApplied[name] = string(reason.Bulk)
+		}
+	} else if required {
+		return bad("not_applied")
+	}
+	limits, exists := reply.Lookup("limits")
+	if exists {
+		if limits.Kind != ReplyMap {
+			return bad("limits")
+		}
+		for key, target := range map[string]*uint64{"max_area_chunks": &info.Limits.MaxAreaChunks, "max_area_response_bytes": &info.Limits.MaxAreaResponseBytes, "txn_max_written_chunks": &info.Limits.TxnMaxWrittenChunks, "txn_max_read_chunks": &info.Limits.TxnMaxReadChunks, "max_watches": &info.Limits.MaxWatches, "max_returning_rows": &info.Limits.MaxReturningRows, "max_expression_nodes": &info.Limits.MaxExpressionNodes} {
+			r, exists := limits.Lookup(key)
+			n, ok := r.Uint64()
+			if !exists || !ok || n == 0 {
+				return bad("limits " + key)
+			}
+			*target = n
+		}
+		if value, exists := limits.Lookup("max_message_bytes"); exists {
+			n, ok := value.Uint64()
+			if !ok || n == 0 {
+				return bad("limits max_message_bytes")
+			}
+			info.Limits.MaxMessageBytes = n
+		}
+	} else if required {
+		return bad("limits")
+	}
+	return nil
+}
+
+func cloneReply(r Reply) Reply {
+	r.Bulk = bytes.Clone(r.Bulk)
+	r.Keys = maps.Clone(r.Keys)
+	if r.BigNumber != nil {
+		r.BigNumber, _ = r.BigInt()
+	}
+	r.Array = slices.Clone(r.Array)
+	for i := range r.Array {
+		r.Array[i] = cloneReply(r.Array[i])
+	}
+	r.Map = slices.Clone(r.Map)
+	for i := range r.Map {
+		r.Map[i].Key = cloneReply(r.Map[i].Key)
+		r.Map[i].Value = cloneReply(r.Map[i].Value)
+	}
+	return r
+}
+
+// EnableFeature explicitly enables a monotonic storage feature in the server's
+// data directory. It requires ADMIN on * and cannot disable a feature.
+// Unknown names are sent to the server and rejected as INVALID_ARGUMENT.
+func (c *Client) EnableFeature(ctx context.Context, name string) error {
+	const command = "ENABLE FEATURE"
+	if err := checkNames(command, "feature", name); err != nil {
+		return err
+	}
+	reply, err := c.call(ctx, command+" "+name, nil)
+	if err != nil {
+		return err
+	}
+	return expectSimple(reply, command, "OK")
+}
+
+// EnableFeature runs Client.EnableFeature on a leased client.
+func (p *Pool) EnableFeature(ctx context.Context, name string) error {
+	return p.WithClient(ctx, func(ctx context.Context, c *Client) error { return c.EnableFeature(ctx, name) })
 }

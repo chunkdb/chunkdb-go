@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/chunkdb/chunkdb-go/v2/internal/testfixture"
 )
 
 // txServer is a fake server with transactions: BEGIN, COMMIT and ROLLBACK
@@ -72,7 +74,7 @@ func (s *txServer) handle(server *fakeServer, conn net.Conn, statement string) {
 		reply = "+OK\r\n"
 	case command == "COMMIT":
 		delete(s.inTx, conn)
-		reply = respInt(42)
+		reply = testfixture.RespInt(42)
 		if len(s.commits) > 0 {
 			reply, s.commits = s.commits[0], s.commits[1:]
 		}
@@ -82,7 +84,7 @@ func (s *txServer) handle(server *fakeServer, conn net.Conn, statement string) {
 			s.conflicted[conn] = reply
 		}
 	case inTx && (command == "SET BLOCK" || command == "DELETE BLOCK" || command == "SET CHUNK"):
-		reply = respNull
+		reply = testfixture.RespNull
 	}
 	s.mu.Unlock()
 
@@ -147,7 +149,7 @@ func TestTransactionDoesNotReconnectAfterAClosingErrorReply(t *testing.T) {
 
 func TestTransactionRetriesAfterAConflict(t *testing.T) {
 	server, state := newTxServer(t)
-	state.commits = []string{conflictReply, respInt(42)}
+	state.commits = []string{conflictReply, testfixture.RespInt(42)}
 	client := newTestClient(t, server, nil)
 
 	attempts := 0
@@ -328,7 +330,7 @@ func TestTransactionConflictAtAStatement(t *testing.T) {
 
 func TestTransactionWithoutWritesHasNoVersion(t *testing.T) {
 	server, state := newTxServer(t)
-	state.commits = []string{respNull}
+	state.commits = []string{testfixture.RespNull}
 	client := newTestClient(t, server, nil)
 
 	version, err := client.Transaction(t.Context(), func(tx *Tx) error {
@@ -340,7 +342,7 @@ func TestTransactionWithoutWritesHasNoVersion(t *testing.T) {
 	}
 
 	// A write inside a transaction must answer _, not a version.
-	state.replies["SET BLOCK"] = []string{respInt(7)}
+	state.replies["SET BLOCK"] = []string{testfixture.RespInt(7)}
 	_, err = client.Transaction(t.Context(), func(tx *Tx) error {
 		return tx.SetBlock(t.Context(), "world", 0, 0, Record{"id": 1})
 	})
@@ -616,7 +618,7 @@ func TestTransactionLostReplyIsUnknownOnlyForCommit(t *testing.T) {
 				case "BEGIN":
 					writeSimple(conn, "OK")
 				case "SET BLOCK":
-					writeRaw(conn, respNull)
+					writeRaw(conn, testfixture.RespNull)
 				default:
 					genericHandler(s, conn, statement)
 				}
@@ -639,5 +641,42 @@ func TestTransactionLostReplyIsUnknownOnlyForCommit(t *testing.T) {
 				t.Fatalf("got retry class %q, want %q: %v", typed.RetryClass, want, err)
 			}
 		})
+	}
+}
+
+func TestFoundationTransactionPrivateReadMetadata(t *testing.T) {
+	server, state := newTxServer(t)
+	state.replies["GET BLOCK"] = []string{testfixture.RespArray(testfixture.RespInt(5), testfixture.RespInt(1), testfixture.RespArray(testfixture.RespInt(7))), testfixture.RespArray(testfixture.RespNull, testfixture.RespInt(1), testfixture.RespArray(testfixture.RespInt(9)))}
+	state.replies["GET AREA"] = []string{testfixture.RespArray(testfixture.RespInt(1), testfixture.RespArray())}
+	c := newTestClient(t, server, nil)
+	_, err := c.Transaction(t.Context(), func(tx *Tx) error {
+		snapshot, err := tx.GetBlockWithMetadata(t.Context(), "world", 0, 0, "id")
+		if err != nil {
+			return err
+		}
+		if snapshot.Version == nil || *snapshot.Version != 5 || snapshot.Record["id"] != uint64(7) {
+			t.Fatal(snapshot)
+		}
+		if err := tx.SetBlock(t.Context(), "world", 0, 0, Record{"id": 9}); err != nil {
+			return err
+		}
+		private, err := tx.GetBlockWithMetadata(t.Context(), "world", 0, 0, "id")
+		if err != nil {
+			return err
+		}
+		if private.Version != nil || private.SchemaVersion != 1 || private.Record["id"] != uint64(9) {
+			t.Fatal(private)
+		}
+		area, err := tx.GetAreaWithSchema(t.Context(), "world", 0, 0, 1, 1)
+		if err != nil {
+			return err
+		}
+		if area.SchemaVersion != 1 || area.Chunks == nil || len(area.Chunks) != 0 {
+			t.Fatal(area)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

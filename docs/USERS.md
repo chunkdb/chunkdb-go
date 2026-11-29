@@ -45,7 +45,7 @@ Use TLS over an untrusted network.
 | `RightAdmin` | Includes `RightWrite`, which includes `RightRead`. |
 | `AllTables` | Grants a right on all tables, including future tables. |
 | Prefix grant | `Grant(ctx, right, "tenant1_*", user)` covers every table whose name starts with `tenant1_`, future tables included; it stays when a table is dropped. |
-| `RightMonitor`, `RightBackup`, `RightReplication` | Server rights, granted on `AllTables` only: MONITOR reads metrics, status, every connection, every table's stats and slots, and the catalog watch; BACKUP takes backups and restores a table under a name it has ADMIN on; REPLICATION is stored and listed, and no statement requires it. `User.ServerRights` lists them. |
+| `RightMonitor`, `RightBackup`, `RightReplication` | Server rights, granted on `AllTables` only. MONITOR reads metrics, status, every connection, every table's stats and slots, and the catalog watch. BACKUP takes backups and restores a table under a name it has ADMIN on. REPLICATION is required by APPLY, including `Apply` and `ApplyProgress`, and when creating a follower table. `User.ServerRights` lists these rights. |
 | Table-specific grant | Disappears when that table is dropped. |
 | `Revoke` | Removes the named right and rights above it. |
 | MANAGES USERS | Permits user administration and grants, independently of table rights. |
@@ -53,6 +53,9 @@ Use TLS over an untrusted network.
 | `SetPassword` | Changes your password; another user's requires MANAGES USERS. |
 | `RequiresChannelBinding`, `SetRequiresChannelBinding` | The user logs in only with a login bound to its TLS connection; an unbound login fails like a wrong password. |
 | `SetUserLimits` | Sets `MaxConnections` and `StatementsPerSec` (ALTER USER ... LIMIT); a nil field keeps its limit and zero disables it. Requires MANAGES USERS. |
+
+`GrantRights` and `RevokeRights` take several `Right` values in one statement.
+`Users` reports table and prefix grants in `User.Grants` and server-wide grants in `User.ServerRights`.
 
 ## Rotate a password
 
@@ -85,6 +88,7 @@ Run `DropOldVerifier` once every other client, pool and watch has moved.
 The last manager cannot be dropped or lose that capability.
 Already authenticated connections remain logged in after password changes.
 The client sends verifiers when creating users or changing passwords.
+A client with an existing SCRAM verifier can pass it directly to `CreateUserWithVerifier` or `SetVerifier`.
 A local `--auth none` server grants all rights to connections without credentials.
 
 ## If it fails

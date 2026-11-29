@@ -12,6 +12,10 @@ import (
 	"unicode/utf8"
 )
 
+// Record is one block: column name to value. See [EncodeValue] for the Go
+// types each column type takes and returns.
+type Record map[string]any
+
 // ColumnKind is the family of a [ColumnType].
 type ColumnKind int
 
