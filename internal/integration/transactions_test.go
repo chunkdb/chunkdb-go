@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -118,7 +119,7 @@ func TestIntegrationTransactionSnapshotAndConflict(t *testing.T) {
 		t.Fatalf("SetBlock: %v", err)
 	}
 
-	// The first attempt reads chunk (0, 0), then another client changes it:
+	// The first attempt reads block (0, 0), then another client changes it:
 	// the transaction keeps reading its snapshot, and COMMIT answers CONFLICT.
 	// The second attempt reads the new value and commits.
 	attempts := 0
@@ -191,6 +192,99 @@ func TestIntegrationTransactionSnapshotAndConflict(t *testing.T) {
 	}
 }
 
+func TestIntegrationTransactionCommonCut(t *testing.T) {
+	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{})
+	client := testclient.Connect(t, server, nil)
+	other := testclient.Connect(t, server, nil)
+	ctx := t.Context()
+	createTable(t, client, "things", typesSpec)
+	createTable(t, client, "inputs", typesSpec)
+	for _, table := range []string{"things", "inputs"} {
+		if _, err := client.SetBlock(ctx, table, 0, 0, chunkdb.Record{"id": 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var seen []uint64
+	version, err := client.Transaction(ctx, func(tx *chunkdb.Tx) error {
+		if _, err := tx.GetBlock(ctx, "things", 0, 0, "id"); err != nil {
+			return err
+		}
+		// Change inputs before its first read, after the common cut was captured.
+		if len(seen) == 0 {
+			if _, err := other.SetBlock(ctx, "inputs", 0, 0, chunkdb.Record{"id": 2}); err != nil {
+				return err
+			}
+		}
+		input, err := tx.GetBlock(ctx, "inputs", 0, 0, "id")
+		if err != nil {
+			return err
+		}
+		id, ok := input["id"].(uint64)
+		if !ok {
+			return fmt.Errorf("missing input id: %v", input)
+		}
+		seen = append(seen, id)
+		return tx.SetBlock(ctx, "things", 0, 0, chunkdb.Record{"id": id + 10})
+	}, chunkdb.TxRetries(1))
+	if err != nil || version == 0 || !slices.Equal(seen, []uint64{1, 2}) {
+		t.Fatalf("Transaction saw %v and returned %d, %v; want [1 2] and a commit", seen, version, err)
+	}
+	if got, err := other.GetBlock(ctx, "things", 0, 0, "id"); err != nil || got["id"] != uint64(12) {
+		t.Fatalf("got %v, %v; want the retried result 12", got, err)
+	}
+}
+
+func TestIntegrationTransactionBlockRebase(t *testing.T) {
+	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{})
+	client := testclient.Connect(t, server, nil)
+	other := testclient.Connect(t, server, nil)
+	ctx := t.Context()
+	createTable(t, client, "things", typesSpec)
+	for _, x := range []int64{0, 1} {
+		if _, err := client.SetBlock(ctx, "things", x, 0, chunkdb.Record{"id": 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	version, err := client.Transaction(ctx, func(tx *chunkdb.Tx) error {
+		if err := tx.SetBlock(ctx, "things", 0, 0, chunkdb.Record{"id": 2}); err != nil {
+			return err
+		}
+		_, err := other.SetBlock(ctx, "things", 1, 0, chunkdb.Record{"id": 3})
+		return err
+	}, chunkdb.TxRetries(0))
+	if err != nil || version == 0 {
+		t.Fatalf("disjoint edits in the same chunk: %d, %v", version, err)
+	}
+	for x, want := range []uint64{2, 3} {
+		got, err := client.GetBlock(ctx, "things", int64(x), 0, "id")
+		if err != nil || got["id"] != want {
+			t.Fatalf("after rebase, block %d: got %v, %v; want id %d", x, got, err, want)
+		}
+	}
+
+	_, err = client.Transaction(ctx, func(tx *chunkdb.Tx) error {
+		if _, err := tx.GetChunk(ctx, "things", 0, 0); err != nil {
+			return err
+		}
+		if err := tx.SetBlock(ctx, "things", 0, 0, chunkdb.Record{"id": 4}); err != nil {
+			return err
+		}
+		_, err := other.SetBlock(ctx, "things", 1, 0, chunkdb.Record{"id": 5})
+		return err
+	}, chunkdb.TxRetries(0))
+	var conflict *chunkdb.ConflictError
+	if !errors.As(err, &conflict) || conflict.Reason != chunkdb.ConflictChunkChanged {
+		t.Fatalf("whole-chunk dependency: got %v, want chunk_changed", err)
+	}
+	for x, want := range []uint64{2, 5} {
+		got, err := client.GetBlock(ctx, "things", int64(x), 0, "id")
+		if err != nil || got["id"] != want {
+			t.Fatalf("block %d: got %v, %v; want id %d", x, got, err, want)
+		}
+	}
+}
+
 func TestIntegrationTransactionRollback(t *testing.T) {
 	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{})
 	client := testclient.Connect(t, server, func(o *chunkdb.Options) { o.Table = "things" })
@@ -214,8 +308,8 @@ func TestIntegrationTransactionRollback(t *testing.T) {
 		t.Fatalf("a rolled back write applied: %v, %v", got, err)
 	}
 
-	// A failed statement leaves the transaction open, also one on another
-	// table, whose schema the transaction fetches on its own connection.
+	// Failed statements leave the transaction open, including an attempt to
+	// write to a second table. Its schema and reads work on the same connection.
 	version, err := client.Transaction(ctx, func(tx *chunkdb.Tx) error {
 		if err := tx.SetBlock(ctx, "", 0, 0, chunkdb.Record{"id": 1, "small": 8}); !errors.Is(err, chunkdb.ErrProtocol) {
 			t.Errorf("got %v, want a request error", err)
@@ -223,16 +317,27 @@ func TestIntegrationTransactionRollback(t *testing.T) {
 		if err := tx.SetBlock(ctx, "", 0, 0, chunkdb.Record{"small": 1}); !chunkdb.IsCode(err, chunkdb.CodeInvalidArgument) {
 			t.Errorf("got %v, want INVALID_ARGUMENT for a missing REQUIRED column", err)
 		}
-		if _, err := tx.GetBlock(ctx, "others", 0, 0); !chunkdb.IsCode(err, chunkdb.CodeInvalidArgument) {
-			t.Errorf("got %v, want INVALID_ARGUMENT for another table", err)
+		if err := tx.SetBlock(ctx, "", 0, 0, chunkdb.Record{"id": 3}); err != nil {
+			return err
 		}
-		return tx.SetBlock(ctx, "", 0, 0, chunkdb.Record{"id": 3})
+		if got, err := tx.GetBlock(ctx, "others", 0, 0, "id"); err != nil || got != nil {
+			t.Errorf("second-table read: got %v, %v; want an absent block", got, err)
+		}
+		err := tx.SetBlock(ctx, "others", 0, 0, chunkdb.Record{"id": 4})
+		var refusal *chunkdb.Error
+		if !chunkdb.IsCode(err, chunkdb.CodeInvalidArgument) || !errors.As(err, &refusal) || refusal.Metadata.Reason != "invalid_argument" {
+			t.Errorf("second-table write: got %v, want INVALID_ARGUMENT reason=invalid_argument", err)
+		}
+		return nil
 	})
 	if err != nil || version == 0 {
 		t.Fatalf("Transaction: %d, %v", version, err)
 	}
 	if got, _ := client.GetBlock(ctx, "", 0, 0, "id"); got["id"] != uint64(3) {
 		t.Fatalf("got %v", got)
+	}
+	if got, err := client.GetBlock(ctx, "others", 0, 0, "id"); err != nil || got != nil {
+		t.Fatalf("refused write applied: %v, %v", got, err)
 	}
 
 	// A Tx used after its function returned refuses statements.

@@ -1,7 +1,6 @@
 # Write blocks together
 
-A transaction reads one table snapshot and publishes its writes together.
-You can update two distant blocks without exposing half the change.
+A transaction reads several tables at one snapshot cut and publishes its writes to one table together.
 
 Use `ctx` and a connected `client` from [Connections](CONNECTIONS.md).
 Run the [world example](../examples/world/main.go) first to create `world_go`.
@@ -9,9 +8,29 @@ Imports are in the [checked examples](../example_test.go).
 
 ## Commit a transaction
 
+Read the increment from `tile_settings` and use it to update two blocks in `world_go`.
+
 <!-- go-example: ExampleClient_Transaction -->
 ```go
+settings := chunkdb.TableSpec{
+	Columns:    []chunkdb.ColumnDef{{Name: "increment", Type: chunkdb.TypeUint(8)}},
+	ChunkWidth: 2, ChunkHeight: 2,
+}
+if err := client.CreateTable(ctx, "tile_settings", settings, chunkdb.IfNotExists); err != nil {
+	log.Fatal(err)
+}
+if _, err := client.SetBlock(ctx, "tile_settings", 0, 0, chunkdb.Record{"increment": 1}); err != nil {
+	log.Fatal(err)
+}
 version, err := client.Transaction(ctx, func(tx *chunkdb.Tx) error {
+	rule, err := tx.GetBlock(ctx, "tile_settings", 0, 0, "increment")
+	if err != nil {
+		return err
+	}
+	if rule == nil {
+		return fmt.Errorf("missing tile settings")
+	}
+	increment := rule["increment"].(uint64)
 	for _, x := range []int64{0, 2} {
 		block, err := tx.GetBlock(ctx, "world_go", x, 0)
 		if err != nil {
@@ -21,7 +40,7 @@ version, err := client.Transaction(ctx, func(tx *chunkdb.Tx) error {
 			return fmt.Errorf("missing block at %d", x)
 		}
 		if err := tx.SetBlock(ctx, "world_go", x, 0,
-			chunkdb.Record{"tile": block["tile"].(uint64) + 1}); err != nil {
+			chunkdb.Record{"tile": block["tile"].(uint64) + increment}); err != nil {
 			return err
 		}
 	}
@@ -37,11 +56,12 @@ fmt.Println("committed:", version > 0)
 committed: true
 ```
 
-- Reads see the snapshot plus your transaction's writes.
+- The first executable statement captures the cut. Each readable table has its own revision in that snapshot. Reads include your transaction's staged writes.
+- The first staged write selects the writable table. A write to a second table returns `CodeInvalidArgument` and leaves the earlier writes staged.
 - `Transaction` returns the shared version of written chunks, or zero when nothing changes.
 - A conflict applies no writes and retries the callback up to five times after the first attempt.
 - `TxRetries(n)` changes that retry limit.
-- `TxReadOnly()` sends BEGIN READ ONLY: the transaction reads one snapshot without a read set, so it is not bounded by `--txn-max-read-chunks` and cannot conflict, and the server refuses its writes.
+- `TxReadOnly()` sends BEGIN READ ONLY. It keeps no chunk read set, so `--txn-max-read-chunks` does not apply. The server refuses writes and still checks the tables used.
 - Keep external effects outside the callback because it can run again.
 - Return statement errors; other callback errors roll back without retrying.
 
@@ -53,20 +73,20 @@ committed: true
 | `ErrConnection`, `ErrTimeout` | Check application state before retrying; a completed commit can have lost its reply. |
 | Another callback error | Correct the cause; the callback's writes roll back. |
 
-Conflict reasons are `chunk_changed`, `duration`, `history_limit`, and `table_changed`.
+Conflict reasons include `snapshot_busy` if a table could not join the common cut, `table_changed` if a table was absent at capture or changed, and `duration` and `history_limit` when server bounds are reached.
+A COMMIT with writes checks dependencies on every table the transaction used. For a block dependency it compares the block's presence and exact values with the snapshot, so disjoint block edits in a chunk can both commit. Whole-chunk reads and writes, area reads, aggregates and expressions that read chunk columns depend on chunk revisions. A changed dependency returns `chunk_changed`.
 A dropped connection rolls back an open transaction; it cannot undo a completed commit.
 
 ## Connection use
 
 Use only `tx` methods inside the callback; the originating client's other requests wait for the transaction.
 `Pool.Transaction` leases one connection while other pool connections remain available.
-The first data statement selects the table; the server refuses another table.
 Stop using `Tx` when its callback returns.
 
 `Tx` supports block, chunk and area reads. The `Tx.Aggregate` and `Tx.AggregateByChunk` families summarize the snapshot and staged writes.
 `Tx` supports 2D and 3D block writes with `RETURNING`. A staged chunk's `WriteResult.Version` is nil. Read the committed version from the return value of `Transaction`.
 `Pool` also provides the 2D and 3D `RETURNING` methods.
 `Tx.ScanChunksWithOptions` and `Tx.ScanChunks3DWithOptions` page through a `TxReadOnly()` snapshot. Leave `Since` unset. For a filtered scan, pass the returned `After` while `More` is true, including when the page is empty.
-It omits `IfVersion` because commit checks every chunk you read or write.
+`Tx` omits `IfVersion`. COMMIT performs the dependency checks.
 Server limits bound duration, write size, and retained history.
 See [Transactions](https://github.com/chunkdb/chunkdb/blob/main/docs/TRANSACTIONS.md) for those limits and guarantees.

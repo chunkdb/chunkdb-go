@@ -48,6 +48,7 @@ Use TLS over an untrusted network because authentication does not encrypt subseq
 - `NewClient` connects on its first request; `Connect` and `ConnectURI` connect immediately.
 - ConnectTimeout bounds dialing and TLS; CommandTimeout bounds authentication, sending each statement and its reply.
 - Both default to five seconds; negative values leave deadlines to the context.
+- The server applies its own `--client-io-timeout-ms` limits. An incomplete parameter frame can receive `CodeProtocol` with reason `protocol` before closure. A stalled reply can close the connection partway through a response, including during a backup stream.
 - A Client supports concurrent use; PipelineDepth defaults to one request at a time.
 - Failed requests are never replayed; the next ordinary request reconnects after transport failure.
 - Cancelling an in-flight request with no committed reply closes the connection. A reply the reader has committed takes precedence over a write failure or deadline.

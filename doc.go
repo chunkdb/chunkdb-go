@@ -32,7 +32,7 @@
 // Network methods take a context; an interrupted in-flight request closes its connection.
 // The next ordinary request reconnects without replaying the failed request; a failed write's outcome can be unknown.
 //
-// [Client.Transaction] reads one table snapshot and publishes writes together.
+// [Client.Transaction] reads several tables at one snapshot and publishes writes to one table together.
 // Conflict retries can repeat its callback; keep external effects outside it.
 // [Client.FlushWAL] makes previously acknowledged writes durable.
 // [Client.CreateUser] and [Client.Grant] manage users and table access.

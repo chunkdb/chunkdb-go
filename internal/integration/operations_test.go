@@ -79,6 +79,11 @@ func TestIntegrationTableAdminStatements(t *testing.T) {
 	if err != nil || backup.Tables != 2 || len(backup.Cuts) != 2 || backup.Files == 0 {
 		t.Fatalf("%+v %v", backup, err)
 	}
+	_, err = c.RestoreTable(ctx, "missing", "first", chunkdb.RestoreOptions{As: "first_copy"})
+	var missing *chunkdb.Error
+	if !chunkdb.IsCode(err, chunkdb.CodeInvalidArgument) || !errors.As(err, &missing) || missing.Metadata.Reason != "invalid_argument" {
+		t.Fatalf("missing backup: got %v, want INVALID_ARGUMENT reason=invalid_argument", err)
+	}
 	restored, err := c.RestoreTable(ctx, "snapshot", "first", chunkdb.RestoreOptions{As: "first_copy"})
 	if err != nil || restored.Table != "first_copy" || restored.Parent.Epoch != stats.Epoch || restored.Epoch == stats.Epoch {
 		t.Fatalf("%+v %v", restored, err)
@@ -418,9 +423,11 @@ func TestIntegrationStatusStatsAndSlotFields(t *testing.T) {
 	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{})
 	c := testclient.Connect(t, server, nil)
 	ctx := t.Context()
-	createTable(t, c, "fields", chunkdb.TableSpec{ChunkWidth: 2, ChunkHeight: 2, Columns: []chunkdb.ColumnDef{{Name: "n", Type: chunkdb.TypeUint(8)}}})
+	createTable(t, c, "fields", chunkdb.TableSpec{ChunkWidth: 2, ChunkHeight: 2, Columns: []chunkdb.ColumnDef{
+		{Name: "n", Type: chunkdb.TypeUint(8)}, {Name: "maybe", Type: chunkdb.TypeUint(8), Null: true},
+	}})
 	for _, x := range []int64{0, 4} {
-		if _, err := c.SetBlock(ctx, "fields", x, 0, chunkdb.Record{"n": 1}); err != nil {
+		if _, err := c.SetBlock(ctx, "fields", x, 0, chunkdb.Record{"n": 0, "maybe": nil}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -440,8 +447,16 @@ func TestIntegrationStatusStatsAndSlotFields(t *testing.T) {
 	}
 
 	stats, err := c.TableStats(ctx, "fields")
-	if err != nil || stats.Chunks != 2 || stats.Files == 0 || stats.DiskBytes == 0 || stats.Slots != 0 || stats.Watches != 0 {
+	if err != nil || stats.Chunks != 2 || stats.PresentBlocks != 2 || stats.Files == 0 || stats.DiskBytes == 0 || stats.Slots != 0 || stats.Watches != 0 {
 		t.Fatalf("%+v %v", stats, err)
+	}
+	if _, err := c.Transaction(ctx, func(tx *chunkdb.Tx) error {
+		return tx.SetBlock(ctx, "fields", 1, 0, chunkdb.Record{"n": 1})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if stats, err = c.TableStats(ctx, "fields"); err != nil || stats.Chunks != 2 || stats.PresentBlocks != 3 {
+		t.Fatalf("after inserting a block into a populated chunk: %+v %v", stats, err)
 	}
 
 	for _, name := range []string{"app_one", "app_two", "other"} {

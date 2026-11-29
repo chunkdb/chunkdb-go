@@ -1489,6 +1489,7 @@ func TestClientRequestsBehindAClosingReplyWereNotExecuted(t *testing.T) {
 		"ERR CANCELLED applied=false reason=connection_killed diagnostic",
 		"ERR INVALID_ARGUMENT reason=statement_parameter_limit diagnostic",
 		"ERR PROTOCOL reason=parameter_frame_limit diagnostic",
+		"ERR PROTOCOL reason=protocol incomplete parameter frame",
 	} {
 		t.Run(reply, func(t *testing.T) {
 			var mu sync.Mutex

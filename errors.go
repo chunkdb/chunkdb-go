@@ -164,7 +164,7 @@ const (
 	CodeOutcomeUnknown = "OUTCOME_UNKNOWN"
 	// CodeMigrationMismatch: a recorded migration name has different statement text.
 	CodeMigrationMismatch = "MIGRATION_MISMATCH"
-	// CodeSlotBusy: a durable slot already has an active watcher.
+	// CodeSlotBusy: a requested slot partition is held or a handoff is pending.
 	CodeSlotBusy       = "SLOT_BUSY"
 	CodeCheckFailed    = "CHECK_FAILED"
 	CodeCancelled      = "CANCELLED"
@@ -309,8 +309,8 @@ func serverErrorAdvice(err *Error) string {
 
 // The reasons of a [ConflictError].
 const (
-	// ConflictChunkChanged: another write changed a chunk the transaction
-	// read or wrote after its snapshot.
+	// ConflictChunkChanged: a block's presence or values differ from the
+	// snapshot, or a whole-chunk dependency now has a newer revision.
 	ConflictChunkChanged = "chunk_changed"
 	// ConflictDuration: the transaction was open longer than the server
 	// allows.
@@ -318,7 +318,10 @@ const (
 	// ConflictHistoryLimit: the table kept too many earlier chunk states for
 	// open transactions.
 	ConflictHistoryLimit = "history_limit"
-	// ConflictTableChanged: the table was altered or dropped.
+	// ConflictSnapshotBusy: a table could not join the common snapshot cut.
+	ConflictSnapshotBusy = "snapshot_busy"
+	// ConflictTableChanged: a table was absent at capture or changed identity
+	// or schema during the transaction.
 	ConflictTableChanged = "table_changed"
 )
 
@@ -330,7 +333,8 @@ const (
 // [ErrServer].
 type ConflictError struct {
 	// Reason is why the transaction ended: [ConflictChunkChanged],
-	// [ConflictDuration], [ConflictHistoryLimit] or [ConflictTableChanged].
+	// [ConflictDuration], [ConflictHistoryLimit], [ConflictSnapshotBusy] or
+	// [ConflictTableChanged].
 	Reason string
 	Err    *Error
 }

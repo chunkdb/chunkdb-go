@@ -371,6 +371,9 @@ type TableStats struct {
 	// Slots counts durable slots and Watches open watches. They are zero for
 	// servers that do not report them.
 	Chunks, LoadedChunks, Files, DiskBytes, Slots, Watches uint64
+	// PresentBlocks counts present block positions, including those with
+	// zero or NULL values. It is zero for servers that omit the field.
+	PresentBlocks uint64
 	// CacheBytes estimates loaded chunk memory. HistoryBytes measures chunk
 	// states retained for OpenTransactions. FeedBytes measures buffered changes.
 	CacheBytes, HistoryBytes, OpenTransactions, FeedBytes uint64
@@ -439,7 +442,7 @@ func parseTableStats(reply Reply) (TableStats, error) {
 		return TableStats{}, err
 	}
 	for key, target := range map[string]*uint64{"chunks": &stats.Chunks, "loaded_chunks": &stats.LoadedChunks, "files": &stats.Files, "disk_bytes": &stats.DiskBytes, "slots": &stats.Slots, "watches": &stats.Watches,
-		"cache_bytes": &stats.CacheBytes, "history_bytes": &stats.HistoryBytes, "open_transactions": &stats.OpenTransactions,
+		"present_blocks": &stats.PresentBlocks, "cache_bytes": &stats.CacheBytes, "history_bytes": &stats.HistoryBytes, "open_transactions": &stats.OpenTransactions,
 		"feed_bytes": &stats.FeedBytes, "image_bytes": &stats.ImageBytes, "wal_bytes": &stats.WALBytes,
 		"archive_bytes": &stats.ArchiveBytes, "index_bytes": &stats.IndexBytes,
 	} {

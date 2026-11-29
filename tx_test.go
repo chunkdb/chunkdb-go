@@ -173,6 +173,25 @@ func TestTransactionRetriesAfterAConflict(t *testing.T) {
 	}
 }
 
+func TestTransactionSnapshotBusyWire(t *testing.T) {
+	server, state := newTxServer(t)
+	state.replies["DESCRIBE"] = []string{"-ERR CONFLICT reason=snapshot_busy table 'world' could not join the completed snapshot cut\r\n"}
+	client := newTestClient(t, server, nil)
+	_, err := client.Transaction(t.Context(), func(tx *Tx) error {
+		_, err := tx.GetBlock(t.Context(), "world", 0, 0, "id")
+		return err
+	}, TxReadOnly(), TxRetries(0))
+	var conflict *ConflictError
+	if !errors.As(err, &conflict) || conflict.Reason != ConflictSnapshotBusy ||
+		conflict.Err.Metadata.Reason != ConflictSnapshotBusy || conflict.Err.RetryClass != RetryRerun {
+		t.Fatalf("got %v, want retryable CONFLICT reason=snapshot_busy", err)
+	}
+	want := []string{"BEGIN READ ONLY", "DESCRIBE world", "ROLLBACK"}
+	if got := state.statements(); !slices.Equal(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestTransactionRollsBackOnACallbackError(t *testing.T) {
 	server, state := newTxServer(t)
 	client := newTestClient(t, server, nil)

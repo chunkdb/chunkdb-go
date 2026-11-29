@@ -9,6 +9,7 @@ import (
 	"math"
 	"net"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -388,6 +389,34 @@ func TestFrozenStatusAndExtendedStatsReplies(t *testing.T) {
 	}
 	if _, err := parseTableStats(readOne(t, strings.Replace(statsWire, testfixture.RespInt(700), testfixture.RespInt(-1), 1))); !errors.Is(err, ErrProtocol) {
 		t.Fatal("accepted a negative byte count", err)
+	}
+}
+
+func TestTableStatsPresentBlocks(t *testing.T) {
+	// SHOW TABLE STATS emits a 20-key map. Large unsigned values use RESP bignums.
+	fields := []string{
+		"epoch", testfixture.RespBulk(testfixture.WatchEpoch), "revision", testfixture.RespInt(9), "dims", testfixture.RespInt(2),
+		"chunks", testfixture.RespInt(2), "present_blocks", "(9223372036854775808\r\n",
+		"tombstones", testfixture.RespInt(0), "retained_deletion_floor", testfixture.RespInt(0), "loaded_chunks", testfixture.RespInt(1),
+		"cache_bytes", testfixture.RespInt(200), "history_bytes", testfixture.RespInt(0), "open_transactions", testfixture.RespInt(0),
+		"files", testfixture.RespInt(3), "disk_bytes", testfixture.RespInt(1000), "image_bytes", testfixture.RespInt(700),
+		"wal_bytes", testfixture.RespInt(200), "archive_bytes", testfixture.RespInt(0), "index_bytes", testfixture.RespInt(100),
+		"slots", testfixture.RespInt(0), "watches", testfixture.RespInt(0), "feed_bytes", testfixture.RespInt(0),
+	}
+	stats, err := parseTableStats(readOne(t, testfixture.RespMap(fields...)))
+	if err != nil || stats.Chunks != 2 || stats.PresentBlocks != uint64(1)<<63 {
+		t.Fatalf("%+v, %v", stats, err)
+	}
+	for _, invalid := range []string{testfixture.RespInt(-1), testfixture.RespBulk("12"), testfixture.RespNull} {
+		fields[9] = invalid
+		if _, err := parseTableStats(readOne(t, testfixture.RespMap(fields...))); !errors.Is(err, ErrProtocol) {
+			t.Fatalf("invalid present_blocks %q: %v", invalid, err)
+		}
+	}
+	legacy := slices.Concat(fields[:8], fields[10:])
+	stats, err = parseTableStats(readOne(t, testfixture.RespMap(legacy...)))
+	if err != nil || stats.Chunks != 2 || stats.PresentBlocks != 0 {
+		t.Fatalf("legacy stats: %+v, %v", stats, err)
 	}
 }
 

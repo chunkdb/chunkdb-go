@@ -77,7 +77,25 @@ func ExampleClient_Transaction() {
 	ctx, client, close := documentationClient()
 	defer close()
 	// docs:begin ExampleClient_Transaction
+	settings := chunkdb.TableSpec{
+		Columns:    []chunkdb.ColumnDef{{Name: "increment", Type: chunkdb.TypeUint(8)}},
+		ChunkWidth: 2, ChunkHeight: 2,
+	}
+	if err := client.CreateTable(ctx, "tile_settings", settings, chunkdb.IfNotExists); err != nil {
+		log.Fatal(err)
+	}
+	if _, err := client.SetBlock(ctx, "tile_settings", 0, 0, chunkdb.Record{"increment": 1}); err != nil {
+		log.Fatal(err)
+	}
 	version, err := client.Transaction(ctx, func(tx *chunkdb.Tx) error {
+		rule, err := tx.GetBlock(ctx, "tile_settings", 0, 0, "increment")
+		if err != nil {
+			return err
+		}
+		if rule == nil {
+			return fmt.Errorf("missing tile settings")
+		}
+		increment := rule["increment"].(uint64)
 		for _, x := range []int64{0, 2} {
 			block, err := tx.GetBlock(ctx, "world_go", x, 0)
 			if err != nil {
@@ -87,7 +105,7 @@ func ExampleClient_Transaction() {
 				return fmt.Errorf("missing block at %d", x)
 			}
 			if err := tx.SetBlock(ctx, "world_go", x, 0,
-				chunkdb.Record{"tile": block["tile"].(uint64) + 1}); err != nil {
+				chunkdb.Record{"tile": block["tile"].(uint64) + increment}); err != nil {
 				return err
 			}
 		}

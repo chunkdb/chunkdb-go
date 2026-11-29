@@ -84,6 +84,10 @@ For an ordinary table watch without a slot, call `ReplaceAreas` or `ReplaceAreas
 
 `WithPublish("world.updated", payload)` attaches a byte payload to SET BLOCK, DELETE BLOCK or SET CHUNK and publishes it with the commit. It requires the table’s `messages` feature. The write takes a revision even if its data are unchanged. For transaction chunk writes, use the `Tx.SetChunkWithOptions` family. COMMIT publishes the staged message, and each transaction may publish one message.
 
+Set `WatchOptions.Channels` to receive mutations whose commits publish to any listed channel. Use up to 64 names matching `[a-z_][a-z0-9_.]*`, each 1 to 63 bytes. Check `ServerInfo().Supports("watch_channel")` when connecting to older servers.
+
+A matching mutation keeps its message and the data selected by the other watch filters. An area filter drops the message when the change has no data in its areas. Without an area, a matching message can arrive from an unchanged write. Skipped mutations can still advance progress. Replacing areas keeps the channel filter.
+
 ChangeEvent exposes nullable Tag and Txn, plus ChunkChanges for chunk-column rows.
 ChunksEvent carries raw forms or nil deletion forms. Both event types expose published channel and payload pairs in `Messages`.
 Txn is a nullable exact uint64; empty tags remain distinct from nil tags.
