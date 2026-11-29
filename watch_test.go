@@ -569,9 +569,11 @@ func TestCatalogCompletenessLegacyAndMalformed(t *testing.T) {
 	if err != nil || event.(*CatalogEvent).Whole {
 		t.Fatal(event, err)
 	}
-	event, err = w.decode(t.Context(), readOne(t, testfixture.Push(append(legacy, testfixture.RespInt(1))...)))
-	if event != nil || !errors.Is(err, ErrProtocol) {
-		t.Fatal(event, err)
+	for _, invalid := range []string{testfixture.RespNull, testfixture.RespInt(1)} {
+		event, err = w.decode(t.Context(), readOne(t, testfixture.Push(append(legacy, invalid)...)))
+		if event != nil || !errors.Is(err, ErrProtocol) {
+			t.Fatalf("whole field %q: %v, %v", invalid, event, err)
+		}
 	}
 }
 
@@ -1571,9 +1573,21 @@ func TestFoundationFeedPrefixes(t *testing.T) {
 		}
 	}
 	w := &Watch{}
-	catalog, err := w.decode(t.Context(), readOne(t, testfixture.Push(testfixture.RespBulk("catalog"), testfixture.RespBulk(testfixture.WatchEpoch), testfixture.RespInt(14), testfixture.RespInt(125), testfixture.RespNull, testfixture.RespArray(testfixture.RespMap("kind", testfixture.RespBulk("table"), "action", testfixture.RespBulk("create"), "name", testfixture.RespBulk("world"), "table", testfixture.RespNull, "data", testfixture.RespMap("future", testfixture.RespNull), "extra", testfixture.RespNull)), "(18446744073709551615\r\n", testfixture.RespNull)))
-	if err != nil || *catalog.(*CatalogEvent).Txn != math.MaxUint64 {
+	catalog, err := w.decode(t.Context(), readOne(t, testfixture.Push(
+		testfixture.RespBulk("catalog"), testfixture.RespBulk(testfixture.WatchEpoch), testfixture.RespInt(14),
+		testfixture.RespInt(125), testfixture.RespNull, testfixture.RespArray(testfixture.RespMap(
+			"kind", testfixture.RespBulk("table"), "action", testfixture.RespBulk("create"),
+			"name", testfixture.RespBulk("world"), "table", testfixture.RespNull,
+			"data", testfixture.RespMap("future", testfixture.RespNull), "extra", testfixture.RespNull,
+		)),
+		"(18446744073709551615\r\n", testfixture.RespBool(true), testfixture.RespNull,
+	)))
+	if err != nil {
 		t.Fatal(catalog, err)
+	}
+	ce := catalog.(*CatalogEvent)
+	if ce.Txn == nil || *ce.Txn != math.MaxUint64 || !ce.Whole {
+		t.Fatalf("catalog prefix: %+v", ce)
 	}
 	for _, wire := range []string{testfixture.RespInt(-1), "(18446744073709551616\r\n", testfixture.RespBulk("1")} {
 		if _, err := nullableUint64(readOne(t, wire)); !errors.Is(err, ErrProtocol) {
