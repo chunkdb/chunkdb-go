@@ -447,13 +447,14 @@ func (c *Client) RotatePassword(ctx context.Context, newPassword string) error {
 	if newPassword == "" {
 		return requestErrorf(command, "empty password; a user logs in with a password")
 	}
-	if _, err := c.connection(ctx); err != nil {
+	cn, err := c.connection(ctx)
+	if err != nil {
 		return err
 	}
-	c.loginMu.Lock()
-	salt, iterations := c.loginSalt, c.loginIterations
-	c.loginMu.Unlock()
-	verifier, err := ComputeVerifierWithSalt(newPassword, salt, iterations)
+	if len(c.opts.addresses) != 0 {
+		ctx = context.WithValue(ctx, connectionContextKey{}, cn)
+	}
+	verifier, err := ComputeVerifierWithSalt(newPassword, cn.loginSalt, cn.loginIterations)
 	if err != nil {
 		return annotate(command, err)
 	}

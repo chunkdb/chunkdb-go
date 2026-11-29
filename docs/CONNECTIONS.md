@@ -43,6 +43,38 @@ URI-escape reserved password characters, or supply unescaped credentials through
 Every connection authenticates separately with SCRAM-SHA-256.
 Use TLS over an untrusted network because authentication does not encrypt subsequent data.
 
+## Connect to several addresses
+
+Use a comma-separated authority and select the table whose primary the client should find.
+
+```text
+chunks://app:password@db-a.example:4242,db-b.example,[2001:db8::1]:5151/terrain
+```
+
+Set endpoints directly with `Options{Addresses: []string{"db-a.example:4242", "db-b.example"}, Table: "terrain"}`.
+`Addresses` replaces the URI's endpoints and is mutually exclusive with `Host` and `Port`. The URI still supplies credentials, the TLS scheme and the table unless the corresponding options override them. Each address defaults to port 4242. Put brackets around IPv6 addresses.
+A single address uses the ordinary direct connection behavior, including when supplied through `Addresses`.
+
+A client or pool with several addresses resolves one table. Set it in the URI path or through `Options.Table`. Typed reads and writes use that table, including when given an explicit name. Table and replication watches resolve their own table when named. Catalog watches use the configured table to choose the source directory. Raw `Do` statements and server-wide commands run on the selected server. Use a client for each independently promoted write target. Connect directly to a specific server for work such as creating the table or running `PROMOTE TABLE`.
+
+Each discovery pass tries the addresses in list order. Every candidate uses the same TLS and login settings. TLS verifies the individual dial hostname unless `TLSServerName` overrides it. The client requires the `failover` capability and its HELLO replication map. It skips read-only servers and servers reporting only followers, then checks the named table with `DESCRIBE`, which requires READ on the table. When DESCRIBE reports a missing table or denies access, the client can use `SHOW STATUS` with MONITOR or ADMIN on `*`. The table must be a serving primary. A multi-address `WatchReplication` requires one of those discovery grants in addition to REPLICATION on `*`. A direct replication watch uses REPLICATION alone.
+
+The client keeps a confirmed primary while it checks the remaining addresses. Two live, confirmed writable copies in one pass cause an error. If the first pass finds no stable primary, including when one confirmed candidate disconnects before another is confirmed, the client waits 50 ms and makes one fresh pass. Each socket and TLS handshake uses `ConnectTimeout`. Each login or discovery statement uses `CommandTimeout`, and the caller's context bounds the full discovery. Fence the former primary before promotion. HELLO and the table probes report local state, so an unreachable old primary must be fenced by the operator.
+
+`Client.URI().Addresses()` gives the configured order. `ServerInfo().Address` gives the most recently selected endpoint. `ServerInfo().ReplicationRole` and `ReadOnly` report its HELLO values. `Status` exposes each inspected table's `Role` and `Epoch`.
+
+After a lost connection or a write rejected with `INVALID_ARGUMENT reason=follower`, the next request rediscovers the primary and refreshes the schema cache. The rejected request returns the server's error. A sent write with a lost reply still reports `unknown_outcome`, including a pending pipelined write whose reply is lost when the client retires the follower connection. Neither error triggers a write replay.
+
+Use a direct, single-address client for `IfVersion`, `Cancel`, and `KillConnection`, including the equivalent statements through `Do`. Obtain the version from the same table epoch or the connection ID from the same server process. The server compares these numbers without their source identity. For a write with `RETURNING`, a row-decoding error can accompany a confirmed `Applied` and `Version` in the result.
+
+For a multi-address watch, `Next` can rediscover once per call after the connection is lost or the server ends a failed feed. It resumes with `AFTER` at the last completed position returned by `Next`. Process each event before calling `Next` again. Before the first event, it uses your requested `After` position or, for a non-slot table watch, the original start position. The server decides whether the old position is continuous across promotion.
+
+After a table `ResyncEvent`, keep consuming and buffering while you rebuild if your baseline needs it. Then close the watch and reopen it with `After` set to the rebuilt, applied position to restore automatic reconnect. Automatic reconnect stays disabled on the original watch. For a catalog watch, rebuild from the next snapshot on that stream. See [Rebuild after resync](https://github.com/chunkdb/chunkdb/blob/main/docs/FEED_RESUME.md#rebuild-after-resync).
+
+A projected watch reattaches by matching the original column IDs to their current names in the same epoch. If the client cannot verify the IDs or sees a schema change during attachment, it returns an error before delivering rows. After promotion, open a new projected watch with the desired columns as part of rebuilding.
+
+Before any event arrives on a watch opened without `AFTER`, a slot watch uses the slot's saved position and a catalog watch requests its initial snapshot. Slot watches keep their slot and filters and reattach without takeover. A slot schema push can share a revision with a change and leaves the resume position at the previous completed event. Promotion carries no slots. An absent slot returns the server's error, and a slot that starts ahead of the consumer returns a rebuild error before delivering later events. After a successful `ReplaceAreas`, automatic resume uses the replacement areas once delivery reaches the transition position. An earlier disconnect returns an error because part of the old-area stream may be missing.
+
 ## Timeouts and retries
 
 - `NewClient` connects on its first request; `Connect` and `ConnectURI` connect immediately.

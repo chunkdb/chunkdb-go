@@ -229,6 +229,7 @@ func TestClientServerInfo(t *testing.T) {
 	}
 
 	want := ServerInfo{
+		Address:       server.addr(),
 		ConnectionID:  1,
 		Features:      []string{"protocol_foundation"},
 		Options:       map[string]Reply{},

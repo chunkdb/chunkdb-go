@@ -11,20 +11,19 @@ import (
 // WatchReplication opens a dedicated stream of single-table commits, schema
 // changes and tombstone events. A non-nil after resumes from that position.
 // It needs the REPLICATION server right and the replication_watch capability.
+// With several addresses, primary discovery also needs READ on the table,
+// MONITOR on *, or ADMIN on *.
 func (c *Client) WatchReplication(ctx context.Context, table string, after *Position) (*Watch, error) {
 	const command = "WATCH"
-	name, err := c.tableName(command, table)
+	name, err := resolveTableName(command, table, c.opts.table)
 	if err != nil {
 		return nil, err
 	}
 	statement := "WATCH " + name + " REPLICATION"
-	if after != nil {
-		if !wire.ValidEpoch(after.Epoch) {
-			return nil, requestErrorf(command, "epoch must be 32 hex digits")
-		}
-		statement += " AFTER " + after.Epoch + " " + strconv.FormatUint(after.Revision, 10)
+	if after != nil && !wire.ValidEpoch(after.Epoch) {
+		return nil, requestErrorf(command, "epoch must be 32 hex digits")
 	}
-	return c.openWatchWithoutDescribe(ctx, statement, "replication_watch")
+	return c.openWatchWithoutDescribe(ctx, name, statement, "replication_watch", after)
 }
 
 // WatchReplication opens a dedicated connection without consuming a pool lease.

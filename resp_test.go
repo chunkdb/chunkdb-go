@@ -712,7 +712,7 @@ func TestQueuedDeadlineRespectsCommittedRetirement(t *testing.T) {
 	// Use the existing teardown signal to observe retirement while
 	// detachment is blocked. The self-KILL map follows the reply queue.
 	retired := make(chan struct{})
-	cn.watch = &Watch{done: retired}
+	cn.watch = &watchSubscription{Watch: &Watch{}, done: retired}
 	go cn.readLoop()
 	first := make(chan result, 1)
 	go func() {

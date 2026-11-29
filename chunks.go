@@ -302,7 +302,7 @@ func setChunkColumns(ctx context.Context, s session, table string, x, y int64, c
 	if err := checkNames(command, "column", columns...); err != nil {
 		return Reply{}, err
 	}
-	reply, err := withSchema(ctx, s, name, func(schema *Schema) (Reply, error) {
+	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		if _, err := formColumns(schema, columns); err != nil {
 			return Reply{}, &staleSchemaError{err: err, local: true}
 		}
@@ -360,7 +360,7 @@ func setChunkMetadata(ctx context.Context, s session, table string, x, y int64, 
 	if err := checkNames(command, "chunk column", names...); err != nil {
 		return Reply{}, err
 	}
-	reply, err := withSchema(ctx, s, name, func(schema *Schema) (Reply, error) {
+	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		var statement strings.Builder
 		statement.WriteString("SET CHUNK " + coordinatePoint(x, y, z...) + " IN " + name + " META ")
 		parameters := make([][]byte, 0, len(names))

@@ -25,6 +25,7 @@ type writeOptions struct {
 // still at version, and fails with a [*VersionMismatchError] otherwise. The
 // version belongs to the whole chunk, so a block write also fails when
 // another block of the chunk changed.
+// Use a direct, single-address client for this numeric condition.
 func IfVersion(version uint64) WriteOption {
 	return func(o *writeOptions) { o.ifVersion = &version }
 }
@@ -61,6 +62,11 @@ func (c *Client) Do(ctx context.Context, statement string, params ...[]byte) (Re
 // with its parameters, and returns the reply.
 func (c *Client) call(ctx context.Context, statement string, params [][]byte, options ...areaReplyOptions) (Reply, error) {
 	command := commandOf(statement)
+	if len(c.opts.addresses) != 0 {
+		if err := checkRoutedStatement(command, statement); err != nil {
+			return Reply{}, err
+		}
+	}
 	release, err := c.acquireSlot(ctx, command)
 	if err != nil {
 		return Reply{}, err
@@ -97,8 +103,19 @@ func annotate(command string, err error) error {
 
 // tableName resolves a table argument: "" is the default table.
 func (c *Client) tableName(command, table string) (string, error) {
+	table, err := resolveTableName(command, table, c.opts.table)
+	if err != nil {
+		return "", err
+	}
+	if len(c.opts.addresses) != 0 && table != c.opts.table {
+		return "", requestErrorf(command, "this address list resolves the primary for table %s; use a client configured for %s", c.opts.table, table)
+	}
+	return table, nil
+}
+
+func resolveTableName(command, table, defaultTable string) (string, error) {
 	if table == "" {
-		table = c.DefaultTable()
+		table = defaultTable
 	}
 	if table == "" {
 		return "", requestErrorf(command, "select a table explicitly or through Options.Table or the URI path")
@@ -176,15 +193,15 @@ func expectBulk(reply Reply, command string) ([]byte, error) {
 
 // isStaleInvalidArgument reports INVALID_ARGUMENT, which a schema older than
 // the table causes for a column it no longer has or a value of another size.
-// It is judged by the code alone; withSchema runs the call again only when
-// the schema fetched after it is newer.
+// A follower refusal is definitive. Other nonterminal INVALID_ARGUMENT replies
+// can trigger a schema refresh and retry when the schema is newer.
 func isStaleInvalidArgument(err error) bool {
 	var typed *Error
 	if !errors.As(err, &typed) || typed.ServerCode != CodeInvalidArgument {
 		return false
 	}
 	reason, keyed := typed.ServerKeys["reason"]
-	return !terminalErrorReply(typed.Command, typed.ServerCode, reason, keyed)
+	return reason != followerReason && !terminalErrorReply(typed.Command, typed.ServerCode, reason, keyed)
 }
 
 // isMalformed reports a reply that does not fit the schema it was decoded
@@ -224,7 +241,7 @@ type session interface {
 }
 
 func (c *Client) schemaOf(ctx context.Context, table string) (*Schema, bool, error) {
-	if schema := c.cachedSchema(table); schema != nil {
+	if schema := c.cachedSchema(table, schemaConnection(ctx, c)); schema != nil {
 		return schema, false, nil
 	}
 	schema, err := c.fetchSchema(ctx, table)
@@ -238,13 +255,18 @@ func (c *Client) refetchSchema(ctx context.Context, table string, _ error) (*Sch
 // withSchema runs fn with the schema of table, fetching it when none is
 // cached. When fn reports a stale schema, it fetches the schema again and runs
 // fn once more.
-func withSchema[T any](ctx context.Context, s session, table string, fn func(*Schema) (T, error)) (T, error) {
+func withSchema[T any](ctx context.Context, s session, table string, fn func(context.Context, *Schema) (T, error)) (T, error) {
+	ctx, err := pinSession(ctx, s)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
 	schema, fresh, err := s.schemaOf(ctx, table)
 	if err != nil {
 		var zero T
 		return zero, err
 	}
-	value, err := fn(schema)
+	value, err := fn(ctx, schema)
 	if err == nil {
 		return value, nil
 	}
@@ -264,7 +286,7 @@ func withSchema[T any](ctx context.Context, s session, table string, fn func(*Sc
 	if schema.Epoch == used.Epoch && schema.Version == used.Version {
 		return value, stale.err
 	}
-	value, err = fn(schema)
+	value, err = fn(ctx, schema)
 	if err != nil {
 		if errors.As(err, &stale) {
 			err = stale.err
@@ -297,7 +319,11 @@ func (c *Client) Schema(ctx context.Context, table string) (*Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	if schema := c.cachedSchema(name); schema != nil {
+	ctx, err = c.pinSchemaConnection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if schema := c.cachedSchema(name, schemaConnection(ctx, c)); schema != nil {
 		return schema.clone(), nil
 	}
 	schema, err := c.fetchSchema(ctx, name)
@@ -316,9 +342,25 @@ func (c *Client) Describe(ctx context.Context, table string) (*Schema, error) {
 }
 
 func (c *Client) fetchSchema(ctx context.Context, table string) (*Schema, error) {
+	ctx, err := c.pinSchemaConnection(ctx)
+	if err != nil {
+		return nil, err
+	}
 	generation := c.beginSchemaFetch(table)
 	reply, err := c.call(ctx, "DESCRIBE "+table, nil)
 	return c.keepSchema(table, generation, reply, err)
+}
+
+// resetSchemas invalidates outstanding DESCRIBEs as well as cached replies.
+func (c *Client) resetSchemas(cn *conn) {
+	c.schemaMu.Lock()
+	defer c.schemaMu.Unlock()
+	c.schemaConn = cn
+	clear(c.schemas)
+	for table, state := range c.schemaFetches {
+		state.generation++
+		c.schemaFetches[table] = state
+	}
 }
 
 // A generation stays live while any DESCRIBE for this table can still
@@ -367,9 +409,12 @@ func (c *Client) keepSchema(table string, generation uint64, reply Reply, err er
 	return schema, err
 }
 
-func (c *Client) cachedSchema(table string) *Schema {
+func (c *Client) cachedSchema(table string, connection ...*conn) *Schema {
 	c.schemaMu.Lock()
 	defer c.schemaMu.Unlock()
+	if c.schemaConn != nil && len(connection) != 0 && c.schemaConn != connection[0] {
+		return nil
+	}
 	return c.schemas[table]
 }
 
@@ -414,7 +459,7 @@ func getBlockWithOptions(ctx context.Context, s session, table string, x, y int6
 	if err := checkNames(command, "column", columns...); err != nil {
 		return BlockRead{}, err
 	}
-	record, err := withSchema(ctx, s, name, func(schema *Schema) (BlockRead, error) {
+	record, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (BlockRead, error) {
 		indexes, err := formColumns(schema, columns)
 		if err != nil {
 			return BlockRead{}, &staleSchemaError{err: err, local: true}
@@ -496,7 +541,7 @@ func setBlock(ctx context.Context, s session, table string, x, y int64, values R
 	if err := checkNames(command, "column", names...); err != nil {
 		return Reply{}, err
 	}
-	reply, err := withSchema(ctx, s, name, func(schema *Schema) (Reply, error) {
+	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		var statement strings.Builder
 		statement.WriteString("SET BLOCK " + coordinatePoint(x, y, z...) + " IN " + name + " ")
 		params, err := encodeArgs(command, schema, clause.args)
@@ -540,6 +585,9 @@ func setBlock(ctx context.Context, s session, table string, x, y int64, values R
 			}
 			return Reply{}, err
 		}
+		if clause.returnedSchema != nil {
+			*clause.returnedSchema = schema
+		}
 		return reply, nil
 	})
 	return reply, annotate(command, err)
@@ -566,10 +614,10 @@ func deleteBlock(ctx context.Context, s session, table string, x, y int64, claus
 		return Reply{}, err
 	}
 	statement := "DELETE BLOCK " + coordinatePoint(x, y, z...) + " FROM " + name + clause.text
-	if len(clause.args) == 0 {
+	if len(clause.args) == 0 && clause.returnedSchema == nil {
 		return callPublished(ctx, s, statement, nil, clause.publish)
 	}
-	reply, err := withSchema(ctx, s, name, func(schema *Schema) (Reply, error) {
+	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		params, err := encodeArgs(command, schema, clause.args)
 		if err != nil {
 			return Reply{}, err
@@ -577,6 +625,9 @@ func deleteBlock(ctx context.Context, s session, table string, x, y int64, claus
 		reply, err := callPublished(ctx, s, statement, params, clause.publish)
 		if isStaleInvalidArgument(err) {
 			return Reply{}, &staleSchemaError{err: err}
+		}
+		if err == nil && clause.returnedSchema != nil {
+			*clause.returnedSchema = schema
 		}
 		return reply, err
 	})
@@ -600,7 +651,7 @@ func getChunk(ctx context.Context, s session, table string, cx, cy int64, column
 	if err := checkNames(command, "column", columns...); err != nil {
 		return nil, err
 	}
-	chunk, err := withSchema(ctx, s, name, func(schema *Schema) (*Chunk, error) {
+	chunk, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (*Chunk, error) {
 		indexes, err := formColumns(schema, columns)
 		if err != nil {
 			return nil, &staleSchemaError{err: err, local: true}
@@ -688,7 +739,7 @@ func setChunk(ctx context.Context, s session, table string, cx, cy int64, chunk 
 	if err != nil {
 		return Reply{}, err
 	}
-	reply, err := withSchema(ctx, s, name, func(schema *Schema) (Reply, error) {
+	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		// Admission depends on the stored size, which only the server knows.
 		writeSchema := *schema
 		writeSchema.Options.VarMaxChunkBytes = maxSectionedVariableBytes
@@ -734,7 +785,7 @@ func setChunkRaw(ctx context.Context, s session, table string, cx, cy int64, for
 	if form == nil {
 		return Reply{}, requestErrorf(command, "the chunk form is nil")
 	}
-	return withSchema(ctx, s, name, func(schema *Schema) (Reply, error) {
+	return withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		limit, err := chunkFormLimit(schema)
 		if err != nil {
 			return Reply{}, err
@@ -796,7 +847,7 @@ func getAreaWithSchema(ctx context.Context, s session, table, area string, withM
 	if err := checkNames(command, "column", columns...); err != nil {
 		return AreaRead{}, err
 	}
-	chunks, err := withSchema(ctx, s, name, func(schema *Schema) (AreaRead, error) {
+	chunks, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (AreaRead, error) {
 		indexes, err := formColumns(schema, columns)
 		if err != nil {
 			return AreaRead{}, &staleSchemaError{err: err, local: true}
@@ -1070,7 +1121,7 @@ func getArea3D(ctx context.Context, s session, table, area string, withSchemaVer
 	if err := checkNames(command, "column", columns...); err != nil {
 		return AreaRead3D{}, err
 	}
-	result, err := withSchema(ctx, s, name, func(schema *Schema) (AreaRead3D, error) {
+	result, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (AreaRead3D, error) {
 		if schema.Dims != 3 {
 			return AreaRead3D{}, requestErrorf(command, "table %s is not three-dimensional", name)
 		}
@@ -1185,9 +1236,10 @@ func WithArgs(args ...Arg) WriteOption {
 
 // blockClause holds the suffix and parameters of a block or chunk write.
 type blockClause struct {
-	text    string
-	args    []Arg
-	publish *Message
+	text           string
+	args           []Arg
+	publish        *Message
+	returnedSchema **Schema // receives the schema of the successful attempt
 }
 
 func blockWriteClause(command string, opts []WriteOption) (blockClause, error) {
@@ -1286,6 +1338,8 @@ type ReturnedRow struct {
 // returned no rows. Version is the chunk's version after the write, or its
 // current version when refused. It is nil for a never-written chunk or a
 // chunk with staged changes inside a transaction.
+// If the reply acknowledges the write but its rows cannot be decoded, the
+// method returns the acknowledged Applied and Version together with an error.
 type WriteResult struct {
 	Applied bool
 	Version *uint64
@@ -1378,6 +1432,8 @@ func writeReturning(ctx context.Context, s session, command, table string, x, y 
 		return WriteResult{}, err
 	}
 	clause.text += text
+	var schema *Schema
+	clause.returnedSchema = &schema
 	var reply Reply
 	if command == "SET BLOCK" {
 		reply, err = setBlock(ctx, s, table, x, y, values, clause, z...)
@@ -1387,34 +1443,33 @@ func writeReturning(ctx context.Context, s session, command, table string, x, y 
 	if err != nil {
 		return WriteResult{}, err
 	}
-	name, err := s.tableName(command, table)
-	if err != nil {
-		return WriteResult{}, err
-	}
-	schema, _, err := s.schemaOf(ctx, name)
-	if err != nil {
-		return WriteResult{}, err
-	}
 	return parseWriteResult(command, schema, returning.Columns, reply)
 }
 
 func parseWriteResult(command string, schema *Schema, names []string, reply Reply) (WriteResult, error) {
+	var result WriteResult
 	bad := func(what string) (WriteResult, error) {
-		return WriteResult{}, protocolErrorf(command, "RETURNING reply: %s", what)
+		return result, protocolErrorf(command, "RETURNING reply: %s", what)
 	}
 	applied, okApplied := reply.Lookup("applied")
 	version, okVersion := reply.Lookup("version")
-	rows, okRows := reply.Lookup("rows")
-	if reply.Kind != ReplyMap || !okApplied || applied.Kind != ReplyBoolean || !okVersion || !okRows || rows.Kind != ReplyArray {
-		return bad("expected applied, version and rows")
+	if reply.Kind != ReplyMap || !okApplied || applied.Kind != ReplyBoolean {
+		return bad("expected applied")
 	}
-	result := WriteResult{Applied: applied.Bool, Rows: make([]ReturnedRow, 0, len(rows.Array))}
+	result.Applied = applied.Bool
+	if !okVersion {
+		return bad("missing version")
+	}
 	if version.Kind != ReplyNull {
 		n, ok := version.Uint64()
 		if !ok {
 			return bad("invalid version")
 		}
 		result.Version = &n
+	}
+	rows, okRows := reply.Lookup("rows")
+	if !okRows || rows.Kind != ReplyArray {
+		return bad("expected rows")
 	}
 	if !result.Applied && len(rows.Array) != 0 {
 		return bad("a refused write returned rows")
@@ -1434,6 +1489,7 @@ func parseWriteResult(command string, schema *Schema, names []string, reply Repl
 	if dims == 0 {
 		dims = 2
 	}
+	decoded := make([]ReturnedRow, 0, len(rows.Array))
 	for _, item := range rows.Array {
 		if item.Kind != ReplyArray || len(item.Array) != dims+len(columns) {
 			return bad("a row does not match the columns")
@@ -1450,12 +1506,13 @@ func parseWriteResult(command string, schema *Schema, names []string, reply Repl
 		for i, column := range columns {
 			value, err := decodeValue(column.Type, item.Array[dims+i])
 			if err != nil {
-				return WriteResult{}, annotate(command, err)
+				return result, annotate(command, err)
 			}
 			row.Values[column.Name] = value
 		}
-		result.Rows = append(result.Rows, row)
+		decoded = append(decoded, row)
 	}
+	result.Rows = decoded
 	return result, nil
 }
 

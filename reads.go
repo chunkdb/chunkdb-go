@@ -448,6 +448,10 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 	if err := checkNames(command, "column", columns...); err != nil {
 		return AreaPage3D{}, err
 	}
+	ctx, err = pinSession(ctx, s)
+	if err != nil {
+		return AreaPage3D{}, err
+	}
 	info, err := s.areaInfo(ctx)
 	if err != nil {
 		return AreaPage3D{}, err
@@ -476,7 +480,7 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 	if limit == 0 {
 		limit = limits.maxChunks
 	}
-	result, err := withSchema(ctx, s, name, func(schema *Schema) (AreaPage3D, error) {
+	result, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (AreaPage3D, error) {
 		dims := schema.Dims
 		if dims == 0 {
 			dims = 2
@@ -1223,7 +1227,7 @@ func scanChunksChecked[T any](ctx context.Context, s session, table string, dims
 		return scanPage[T]{}, requestErrorf(command, "invalid table epoch")
 	}
 	expectedEpoch = strings.ToLower(expectedEpoch)
-	page, err := withSchema(ctx, s, name, func(schema *Schema) (scanPage[T], error) {
+	page, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (scanPage[T], error) {
 		if schema.Dims != dims {
 			err := requestErrorf(command, "table %s needs %d coordinates", name, schema.Dims)
 			if expectedEpoch == "" {
@@ -1809,7 +1813,7 @@ func aggregate(ctx context.Context, s session, table string, selector ChunkSelec
 	if len(args) == 0 {
 		return s.call(ctx, statement, nil)
 	}
-	reply, err := withSchema(ctx, s, name, func(schema *Schema) (Reply, error) {
+	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		params, err := encodeArgs(command, schema, args)
 		if err != nil {
 			return Reply{}, err

@@ -3,6 +3,7 @@ package chunkdb
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 )
@@ -64,6 +65,7 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 	}
 	opts.SessionOptions = resolved.sessionOptions
 	opts.Table = resolved.table
+	opts.Addresses = slices.Clone(opts.Addresses)
 
 	acquireTimeout := opts.AcquireTimeout
 	if acquireTimeout == 0 {

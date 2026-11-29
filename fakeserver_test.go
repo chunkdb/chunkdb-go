@@ -407,6 +407,8 @@ type fakeLogin struct {
 	// certificate is the DER certificate a TLS server presents, which
 	// tls-server-end-point binds; it is signed with ECDSA and SHA-256.
 	certificate []byte
+	// hello optionally builds the successful HELLO reply from a RESP signature.
+	hello func(signature string) string
 
 	mu sync.Mutex
 	// pending holds, per connection, the client-first-bare and server-first
@@ -459,7 +461,12 @@ func (l *fakeLogin) handler(handle func(*fakeServer, net.Conn, string)) func(*fa
 			if l.tamper {
 				signature = "v=" + base64.StdEncoding.EncodeToString(make([]byte, 32))
 			}
-			writeRaw(conn, helloReplyWith(testfixture.RespBulk(signature)))
+			frame := testfixture.RespBulk(signature)
+			if l.hello != nil {
+				writeRaw(conn, l.hello(frame))
+			} else {
+				writeRaw(conn, helloReplyWith(frame))
+			}
 		default:
 			handle(s, conn, command)
 		}
