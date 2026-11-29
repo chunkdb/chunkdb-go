@@ -82,11 +82,23 @@ func TestIntegrationAreasAndScans(t *testing.T) {
 func TestIntegrationFoundationMetadata(t *testing.T) {
 	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{Workers: 4})
 	c := testclient.Connect(t, server, func(o *chunkdb.Options) {
-		o.SessionOptions = map[string]any{"client_name": "metadata-check", "statement_timeout_ms": uint64(0), "default_tag": []byte{}}
+		o.SessionOptions = map[string]any{"client_name": "metadata-check", "statement_timeout_ms": uint64(0), "default_tag": []byte{}, "future_option": true}
 	})
 	info := c.ServerInfo()
-	if info.ConnectionID == 0 || !info.Supports("protocol_foundation") || !info.Supports("read_metadata") || info.NotApplied["default_tag"] != "implementation_pending" {
+	if info.ConnectionID == 0 || !info.Supports("protocol_foundation") || !info.Supports("read_metadata") {
 		t.Fatal(info)
+	}
+	if info.Supports("write_tags") {
+		tag, applied := info.Options["default_tag"]
+		_, deferred := info.NotApplied["default_tag"]
+		if !applied || tag.Kind != chunkdb.ReplyBulk || len(tag.Bulk) != 0 || deferred {
+			t.Fatalf("fresh directory did not apply the empty tag: options=%v, not_applied=%v", info.Options, info.NotApplied)
+		}
+	} else if info.NotApplied["default_tag"] != "implementation_pending" {
+		t.Fatal(info.NotApplied)
+	}
+	if info.NotApplied["future_option"] != "unknown_option" {
+		t.Fatal(info.NotApplied)
 	}
 	if info.Supports("statement_timeout") {
 		if value, ok := info.Options["statement_timeout_ms"].Uint64(); !ok || value != 0 {

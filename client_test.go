@@ -229,6 +229,7 @@ func TestClientServerInfo(t *testing.T) {
 	}
 
 	want := ServerInfo{
+		Address:       server.addr(),
 		ConnectionID:  1,
 		Features:      []string{"protocol_foundation"},
 		Options:       map[string]Reply{},
@@ -1614,8 +1615,8 @@ func TestTerminalReplyCodesAndReasons(t *testing.T) {
 func TestReadLoopRetiresConnectionBeforeReplyIsConsumed(t *testing.T) {
 	for _, tc := range []struct{ command, wire string }{
 		{"SET BLOCK", "-ERR CANCELLED applied=false reason=connection_killed diagnostic\r\n"},
-		{"SET CHUNK", "-ERR INVALID_ARGUMENT reason=invalid_argument the parameters of one statement take at most 67117056 bytes together\r\n"},
-		{"SET BLOCK", "-ERR INVALID_ARGUMENT the parameters of one statement take at most 67117056 bytes together\r\n"},
+		{"SET CHUNK", "-ERR INVALID_ARGUMENT reason=statement_parameter_limit diagnostic changed\r\n"},
+		{"AUTH", "-ERR AUTH_FAILED reason=auth_failure_limit login_reason=channel_binding diagnostic changed\r\n"},
 	} {
 		t.Run(tc.command, func(t *testing.T) {
 			socket, peer := net.Pipe()
@@ -1643,6 +1644,37 @@ func TestReadLoopRetiresConnectionBeforeReplyIsConsumed(t *testing.T) {
 				t.Fatalf("follower = %v, active connection = %p", got.err, c.active)
 			}
 		})
+	}
+}
+
+func TestTerminalReplyIgnoresAggregateLimitDiagnostic(t *testing.T) {
+	for _, prefix := range []string{"", "reason=invalid_argument "} {
+		r := readOne(t, "-ERR INVALID_ARGUMENT "+prefix+"the parameters of one statement take at most 67117056 bytes together\r\n")
+		if terminalReply("SET CHUNK", r) {
+			t.Fatal("diagnostic changed connection classification")
+		}
+	}
+}
+
+func TestSelfKillUsesStructuredReplyReason(t *testing.T) {
+	for _, tc := range []struct {
+		command, reason string
+		killed, closes  bool
+	}{
+		{"KILL", "self_kill", true, true},
+		{"KILL", "self_kill", false, false},
+		{"KILL", "", true, false},
+		{selfKillCommand, "", true, true},
+		{selfKillCommand, "future", true, false},
+		{"PING", "self_kill", true, false},
+	} {
+		fields := []string{"killed", testfixture.RespBool(tc.killed), "future", testfixture.RespNull}
+		if tc.reason != "" {
+			fields = append(fields, "reason", testfixture.RespBulk(tc.reason))
+		}
+		if got := terminalReply(tc.command, readOne(t, testfixture.RespMap(fields...))); got != tc.closes {
+			t.Fatalf("%+v: closes = %t", tc, got)
+		}
 	}
 }
 
@@ -2048,15 +2080,17 @@ func TestConnectionGuidancePlainHelloClosed(t *testing.T) {
 }
 
 func TestTypedServerErrorsPreserveGuidance(t *testing.T) {
-	for _, message := range []string{"WRITE on world; ask an administrator to grant this right", "MANAGES USERS; ask an administrator to grant this right"} {
-		err := replyError(PhaseResponse, "SET BLOCK", Reply{Kind: ReplyError, Code: CodePermissionDenied, Message: message})
+	for _, tc := range []struct {
+		keys, right, table string
+	}{
+		{"right=WRITE table=world", "WRITE", "world"},
+		{"right=MANAGES%20USERS table=", "MANAGES USERS", ""},
+	} {
+		const message = "denied; ask an administrator to grant this right"
+		err := replyError(PhaseResponse, "SET BLOCK", readOne(t, "-ERR PERMISSION_DENIED reason=permission_denied "+tc.keys+" "+message+"\r\n"))
 		var permission *PermissionDeniedError
 		var underlying *Error
-		wantRight, wantTable := "WRITE", "world"
-		if strings.HasPrefix(message, "MANAGES USERS") {
-			wantRight, wantTable = "MANAGES USERS", ""
-		}
-		if !errors.As(err, &permission) || !errors.As(err, &underlying) || !errors.Is(err, ErrPermissionDenied) || permission.Right != wantRight || permission.Table != wantTable || underlying.ServerMessage != message || !strings.Contains(err.Error(), "ask an administrator") {
+		if !errors.As(err, &permission) || !errors.As(err, &underlying) || !errors.Is(err, ErrPermissionDenied) || permission.Right != tc.right || permission.Table != tc.table || underlying.ServerMessage != message || !strings.Contains(err.Error(), "ask an administrator") {
 			t.Fatal(err)
 		}
 	}
@@ -2120,7 +2154,7 @@ func TestValueRangeGuidance(t *testing.T) {
 	}
 }
 
-func TestPermissionDeniedUsesStructuredScopeAndIgnoresCompoundLegacyText(t *testing.T) {
+func TestPermissionDeniedUsesStructuredScope(t *testing.T) {
 	for _, tc := range []struct {
 		wire, right, table string
 		rights             []string
@@ -2143,7 +2177,7 @@ func TestPermissionDeniedUsesStructuredScopeAndIgnoresCompoundLegacyText(t *test
 		},
 		{
 			"-ERR PERMISSION_DENIED MONITOR or ADMIN on *; ask an administrator\r\n",
-			"MONITOR or ADMIN", "*", []string{"MONITOR", "ADMIN"},
+			"", "", nil,
 		},
 	} {
 		err := replyError(PhaseResponse, "WATCH", readOne(t, tc.wire))
@@ -3174,9 +3208,16 @@ func foundationHelloReply() string {
 	return testfixture.RespMap("protocol", testfixture.RespInt(3), "server_version", testfixture.RespBulk("test"),
 		"max_line_bytes", testfixture.RespInt(65536), "max_parameters", testfixture.RespInt(65535),
 		"max_area_chunks", testfixture.RespInt(256), "max_response_bytes", testfixture.RespInt(64<<20), "max_scan_limit", testfixture.RespInt(1024), "server_signature", testfixture.RespNull,
-		"connection_id", "(18446744073709551615\r\n", "features", testfixture.RespArray(testfixture.RespBulk("protocol_foundation"), testfixture.RespBulk("read_metadata")),
-		"options", testfixture.RespMap("client_name", testfixture.RespBulk("worker"), "future", testfixture.RespArray(testfixture.RespBulk("opaque"))),
-		"not_applied", testfixture.RespMap("statement_timeout_ms", testfixture.RespMap("reason", testfixture.RespBulk("implementation_pending"), "extra", testfixture.RespInt(1)), "default_tag", testfixture.RespMap("reason", testfixture.RespBulk("implementation_pending")), "future", testfixture.RespMap("reason", testfixture.RespBulk("unknown_option"))),
+		"connection_id", "(18446744073709551615\r\n", "features", testfixture.RespArray(
+			testfixture.RespBulk("future_capability"), testfixture.RespBulk("protocol_foundation"), testfixture.RespBulk("read_metadata"),
+			testfixture.RespBulk("statement_timeout"), testfixture.RespBulk("write_tags"), testfixture.RespBulk("slot_members"),
+			testfixture.RespBulk("secondary_indexes"), testfixture.RespBulk("watch_channel"), testfixture.RespBulk("replication_watch")),
+		"options", testfixture.RespMap("client_name", testfixture.RespBulk("worker"),
+			"statement_timeout_ms", testfixture.RespInt(86400000), "future_applied", testfixture.RespArray(testfixture.RespBulk("opaque"))),
+		"not_applied", testfixture.RespMap("default_tag", testfixture.RespMap("reason", testfixture.RespBulk("feature_disabled"), "extra", testfixture.RespInt(1)),
+			"future", testfixture.RespMap("reason", testfixture.RespBulk("unknown_option"))),
+		"replication", testfixture.RespMap("role", testfixture.RespBulk("mixed"), "read_only", testfixture.RespBool(false), "future", testfixture.RespNull),
+		"future_field", testfixture.RespArray(testfixture.RespBool(true)),
 		"idle_timeout_ms", testfixture.RespInt(60000), "limits", testfixture.RespMap("max_area_chunks", testfixture.RespInt(256), "max_area_response_bytes", testfixture.RespInt(67108864), "txn_max_written_chunks", testfixture.RespInt(64), "txn_max_read_chunks", testfixture.RespInt(1024), "max_watches", testfixture.RespInt(64), "max_returning_rows", testfixture.RespInt(65536), "max_expression_nodes", testfixture.RespInt(256), "max_message_bytes", testfixture.RespInt(16384), "future", testfixture.RespNull))
 }
 
@@ -3205,14 +3246,20 @@ func TestFoundationHelloOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	info := c.ServerInfo()
-	if info.ConnectionID != math.MaxUint64 || !info.Supports("read_metadata") || info.Supports("returning") || info.NotApplied["default_tag"] != "implementation_pending" || info.Limits.MaxExpressionNodes != 256 || info.Limits.MaxMessageBytes != 16384 {
+	if info.ConnectionID != math.MaxUint64 || !info.Supports("read_metadata") || !info.Supports("future_capability") ||
+		!info.Supports("write_tags") || info.Supports("returning") || info.ReplicationRole != "mixed" || info.ReadOnly ||
+		info.NotApplied["default_tag"] != "feature_disabled" || info.NotApplied["future"] != "unknown_option" ||
+		info.Limits.MaxExpressionNodes != 256 || info.Limits.MaxMessageBytes != 16384 {
 		t.Fatal(info)
 	}
+	if timeout, ok := info.Options["statement_timeout_ms"].Uint64(); !ok || timeout != 86400000 {
+		t.Fatal(info.Options)
+	}
 	info.Features[0] = "changed"
-	info.Options["future"].Array[0].Bulk[0] = 'x'
+	info.Options["future_applied"].Array[0].Bulk[0] = 'x'
 	info.NotApplied["default_tag"] = "changed"
 	again := c.ServerInfo()
-	if !again.Supports("protocol_foundation") || string(again.Options["future"].Array[0].Bulk) != "opaque" || again.NotApplied["default_tag"] != "implementation_pending" {
+	if !again.Supports("future_capability") || string(again.Options["future_applied"].Array[0].Bulk) != "opaque" || again.NotApplied["default_tag"] != "feature_disabled" {
 		t.Fatal("ServerInfo aliases internal state")
 	}
 	normalized, err := sessionOptions(map[string]any{"default_tag": []byte(nil)})
@@ -3231,7 +3278,7 @@ func TestFoundationHelloOptions(t *testing.T) {
 }
 
 func TestFoundationHelloKnownFieldValidation(t *testing.T) {
-	for _, key := range []string{"connection_id", "features", "options", "not_applied", "idle_timeout_ms", "limits"} {
+	for _, key := range []string{"connection_id", "features", "options", "not_applied", "idle_timeout_ms", "limits", "replication"} {
 		r := readOne(t, foundationHelloReply())
 		for i := range r.Map {
 			if string(r.Map[i].Key.Bulk) == key {

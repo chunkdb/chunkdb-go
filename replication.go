@@ -11,20 +11,19 @@ import (
 // WatchReplication opens a dedicated stream of single-table commits, schema
 // changes and tombstone events. A non-nil after resumes from that position.
 // It needs the REPLICATION server right and the replication_watch capability.
+// With several addresses, primary discovery also needs READ on the table,
+// MONITOR on *, or ADMIN on *.
 func (c *Client) WatchReplication(ctx context.Context, table string, after *Position) (*Watch, error) {
 	const command = "WATCH"
-	name, err := c.tableName(command, table)
+	name, err := resolveTableName(command, table, c.opts.table)
 	if err != nil {
 		return nil, err
 	}
 	statement := "WATCH " + name + " REPLICATION"
-	if after != nil {
-		if !wire.ValidEpoch(after.Epoch) {
-			return nil, requestErrorf(command, "epoch must be 32 hex digits")
-		}
-		statement += " AFTER " + after.Epoch + " " + strconv.FormatUint(after.Revision, 10)
+	if after != nil && !wire.ValidEpoch(after.Epoch) {
+		return nil, requestErrorf(command, "epoch must be 32 hex digits")
 	}
-	return c.openWatchWithoutDescribe(ctx, statement, "replication_watch")
+	return c.openWatchWithoutDescribe(ctx, name, statement, "replication_watch", after)
 }
 
 // WatchReplication opens a dedicated connection without consuming a pool lease.
@@ -196,7 +195,7 @@ func decodeReplicationPush(r Reply) (Event, error) {
 	switch string(a[0].Bulk) {
 	case "replication":
 		commitTime, timeOK := a[3].Uint64()
-		if len(a) != 10 || !timeOK || a[6].Kind != ReplyArray ||
+		if len(a) < 10 || !timeOK || a[6].Kind != ReplyArray ||
 			a[7].Kind != ReplyNull || a[8].Kind != ReplyNull || a[9].Kind != ReplyNull {
 			return bad()
 		}
@@ -216,7 +215,7 @@ func decodeReplicationPush(r Reply) (Event, error) {
 		}
 		return e, nil
 	case "collect":
-		if len(a) != 4 || a[3].Kind != ReplyArray {
+		if a[3].Kind != ReplyArray {
 			return bad()
 		}
 		e := &ReplicationCollectEvent{Position: pos, Chunks: make([]CollectedChunk, 0, len(a[3].Array))}
@@ -237,7 +236,7 @@ func decodeReplicationPush(r Reply) (Event, error) {
 		return e, nil
 	case "compact":
 		before, ok := a[3].Uint64()
-		if len(a) != 4 || !ok {
+		if !ok {
 			return bad()
 		}
 		return &ReplicationCompactEvent{Position: pos, Before: before}, nil

@@ -9,6 +9,8 @@ uses protocol 3 (CQL); see the engine's
 ## Unreleased
 
 ### Added
+- Accept ordered address lists in connection URIs or `Options.Addresses`. Discover a serving primary for the selected table, preserve definitive write errors and unknown outcomes, and resume watches from delivered positions after checking projection identity and slot progress. Numeric `IF VERSION` and connection controls use a direct endpoint (chunkdb/chunkdb#155).
+- Preserve the acknowledged `Applied` and `Version` of a block write with `RETURNING` when its rows fail to decode (chunkdb/chunkdb#155).
 - Filter ordinary watches and durable slots with `WatchOptions.Channels` and `SlotOptions.Channels`. Show the persisted channels through `Slots` and catalog feeds, and expose `TableStats.PresentBlocks` and `ConflictSnapshotBusy` (chunkdb/chunkdb#151).
 - Add replication watches with typed commit, schema and tombstone events, including commit framing for APPLY. Decode the catalog snapshot completeness flag and support creating, watching and inspecting slot partitions (chunkdb/chunkdb#151).
 - Report migration units with their ordered steps and outcome, and expose continuous WAL archive status in `Status` (chunkdb/chunkdb#151).
@@ -38,7 +40,8 @@ uses protocol 3 (CQL); see the engine's
 
 ### Changed
 - Preserve terminal replies and known unexecuted outcomes across socket teardown and deadlines. Early handshake refusals retain their server code. Typed requests discard stale schemas after closing PROTOCOL replies, and malformed permission scope leaves the original server error available (chunkdb/chunkdb#353).
-- Preserve known unexecuted outcomes behind self-KILL and older servers' aggregate parameter limit refusals (chunkdb/chunkdb#353).
+- Classify permission scope, conflict reasons, and connection closure from structured replies. Recognize self-KILL and statement parameter limits and expose the underlying login or slot reason when the closing reason wraps it (chunkdb/chunkdb#151).
+- Accept unknown trailing fields on replication pushes while validating the current single-table fields (chunkdb/chunkdb#151).
 - Refresh stale schema once for an unpinned scan, accept appended scan entry fields, and keep `AllChunks` in one table epoch. In-flight DESCRIBE replies cannot undo cache invalidation after table changes or migrations (chunkdb/chunkdb#353).
 - Report slot ACK quota refusals through `Watch.Next` and keep the watch open (chunkdb/chunkdb#353).
 - A SET BLOCK RETURNING projection starting with a column named `old` or `new` sends the explicit `NEW` selector (chunkdb/chunkdb#151).

@@ -43,13 +43,18 @@ type Options struct {
 	// SessionOptions negotiates HELLO WITH keys. Unknown keys are reported as not applied.
 	SessionOptions map[string]any
 
-	// URI is a chunk:// or chunks:// endpoint, optionally carrying the user
+	// URI is a chunk:// or chunks:// target, optionally carrying the user
 	// and password as its userinfo component
 	// (chunk://user:password@host:4242/) and the default table as its path.
+	// A comma-separated authority lists the endpoints of a failover group.
 	URI string
 
 	Host string
 	Port int
+	// Addresses overrides the URI's endpoints with an ordered list of
+	// host[:port] or [IPv6][:port] targets. It cannot be combined with Host
+	// or Port. Several endpoints require a default table.
+	Addresses []string
 	// User and Password authenticate each connection with SCRAM-SHA-256.
 	// The password never crosses the network.
 	// Omitting User requires a server started with --auth none.
@@ -101,6 +106,8 @@ type Options struct {
 
 // ServerInfo holds server details and limits established when a connection opens.
 type ServerInfo struct {
+	// Address is the host:port used for this connection.
+	Address      string
 	ConnectionID uint64
 	Features     []string
 	// Options contains effective applied values; NotApplied maps other requested keys to reasons.
@@ -108,6 +115,11 @@ type ServerInfo struct {
 	NotApplied    map[string]string
 	IdleTimeoutMS uint64
 	Limits        ServerLimits
+	// ReplicationRole is the server's local role at login: primary, follower,
+	// mixed, or unknown. Empty means the server omitted replication metadata.
+	ReplicationRole string
+	// ReadOnly is the access mode reported alongside ReplicationRole.
+	ReadOnly bool
 
 	// Protocol is the protocol version, always 3.
 	Protocol      int
@@ -135,6 +147,7 @@ type resolvedOptions struct {
 	sessionOptions map[string]any
 
 	uri            URI
+	addresses      []string // Set only for multi-address discovery.
 	connectTimeout time.Duration
 	commandTimeout time.Duration
 	tls            bool
@@ -173,6 +186,24 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 		}
 	}
 
+	var addresses []string
+	if opts.Addresses != nil || parsed.otherAddresses != "" {
+		if opts.Host != "" || opts.Port != 0 {
+			return resolvedOptions{}, connectionErrorf("", nil, "use an address list or Options.Host and Options.Port")
+		}
+		addresses = parsed.Addresses()
+		if opts.Addresses != nil {
+			var err error
+			addresses, err = normalizeAddresses(opts.Addresses)
+			if err != nil {
+				return resolvedOptions{}, err
+			}
+			parsed.setAddresses(addresses)
+		}
+		if len(addresses) == 1 {
+			addresses = nil
+		}
+	}
 	port := cmp.Or(opts.Port, parsed.Port, DefaultPort)
 	if port <= 0 || port > 65535 {
 		return resolvedOptions{}, connectionErrorf("", nil, "invalid port: %d", port)
@@ -213,6 +244,9 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 	if table != "" && !isName(table) {
 		return resolvedOptions{}, connectionErrorf("", nil, "invalid table name %q: names are [a-z_][a-z0-9_]*", table)
 	}
+	if len(addresses) != 0 && table == "" {
+		return resolvedOptions{}, connectionErrorf("", nil, "address discovery requires a table in Options.Table or the URI path")
+	}
 
 	channelBinding := cmp.Or(opts.ChannelBinding, ChannelBindingAuto)
 	switch channelBinding {
@@ -234,14 +268,16 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 	}
 	return resolvedOptions{
 		sessionOptions: session,
+		addresses:      addresses,
 		uri: URI{
-			Scheme:   scheme,
-			Secure:   secure,
-			Host:     cmp.Or(opts.Host, parsed.Host, defaultHost),
-			Port:     port,
-			User:     user,
-			Password: password,
-			Path:     "/" + table,
+			Scheme:         scheme,
+			Secure:         secure,
+			Host:           cmp.Or(opts.Host, parsed.Host, defaultHost),
+			Port:           port,
+			User:           user,
+			Password:       password,
+			Path:           "/" + table,
+			otherAddresses: parsed.otherAddresses,
 		},
 		connectTimeout:     resolveTimeout(opts.ConnectTimeout),
 		commandTimeout:     resolveTimeout(opts.CommandTimeout),
@@ -290,14 +326,12 @@ type Client struct {
 
 	// schemas caches DESCRIBE replies by table name.
 	schemaMu      sync.Mutex
+	schemaConn    *conn // scopes the cache to the selected multi-address connection
 	schemas       map[string]*Schema
 	schemaFetches map[string]schemaFetchState
 
-	// loginMu guards opts.uri.Password, which RotatePassword replaces, and
-	// the salt and iterations of the verifier the most recent login used.
-	loginMu         sync.Mutex
-	loginSalt       []byte
-	loginIterations int
+	// loginMu guards opts.uri.Password, which RotatePassword replaces.
+	loginMu sync.Mutex
 }
 
 // NewClient builds a client without connecting. The connection is opened on
@@ -337,7 +371,7 @@ func ConnectURI(ctx context.Context, uri string) (*Client, error) {
 	return Connect(ctx, Options{URI: uri})
 }
 
-// URI reports the resolved endpoint, with the default table as its path when
+// URI reports the configured endpoints, with the default table as its path when
 // one was configured. Note that [URI.String] renders the user and password
 // into the userinfo component.
 func (c *Client) URI() URI {
@@ -370,7 +404,8 @@ func (c *Client) ServerInfo() *ServerInfo {
 	return &info
 }
 
-// Connect opens the connection if it is not already established.
+// Connect opens the connection if it is not already established. With several
+// addresses it discovers a serving primary for the configured table.
 func (c *Client) Connect(ctx context.Context) error {
 	_, err := c.connection(ctx)
 	return err
@@ -440,6 +475,10 @@ func (c *Client) holdConnection(ctx context.Context, command string) (release fu
 
 // connection returns the live connection, dialing when necessary.
 func (c *Client) connection(ctx context.Context) (*conn, error) {
+	if pinned := schemaConnection(ctx, c); pinned != nil {
+		// roundTrip checks retirement under its queue lock before sending.
+		return pinned, nil
+	}
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -491,12 +530,25 @@ func (c *Client) connection(ctx context.Context) (*conn, error) {
 		c.mu.Unlock()
 		return nil, err
 	}
+	if len(c.opts.addresses) != 0 {
+		c.resetSchemas(established)
+	}
+	c.helloMu.Lock()
+	c.hello = established.info
+	c.helloMu.Unlock()
 	c.active = established
 	c.mu.Unlock()
 	return established, nil
 }
 
 func (c *Client) dial(ctx context.Context, backupStream bool) (*conn, error) {
+	if len(c.opts.addresses) != 0 {
+		return c.discoverPrimary(ctx, backupStream)
+	}
+	return c.dialAddress(ctx, backupStream, c.opts.uri.Address())
+}
+
+func (c *Client) dialAddress(ctx context.Context, backupStream bool, address string) (*conn, error) {
 	dialCtx := ctx
 	if c.opts.connectTimeout > 0 {
 		var cancel context.CancelFunc
@@ -504,7 +556,6 @@ func (c *Client) dial(ctx context.Context, backupStream bool) (*conn, error) {
 		defer cancel()
 	}
 
-	address := c.opts.uri.Address()
 	dialer := &net.Dialer{}
 
 	var (
@@ -526,6 +577,7 @@ func (c *Client) dial(ctx context.Context, backupStream bool) (*conn, error) {
 
 	established := &conn{
 		client:       c,
+		address:      address,
 		netConn:      netConn,
 		reader:       bufio.NewReader(netConn),
 		writer:       bufio.NewWriter(netConn),
@@ -571,19 +623,15 @@ func (c *Client) helloOn(ctx context.Context, established *conn) error {
 	if err != nil {
 		return err
 	}
+	info.Address = established.address
 	if c.opts.uri.User != "" {
 		if !hmac.Equal([]byte(info.ServerSignature), []byte(answer.serverSignature)) {
 			return newError(KindConnection, PhaseAuth, "HELLO",
 				"the server could not prove it knows the password: its SCRAM signature does not match", nil)
 		}
-		c.loginMu.Lock()
-		c.loginSalt, c.loginIterations = answer.salt, answer.iterations
-		c.loginMu.Unlock()
+		established.loginSalt, established.loginIterations = answer.salt, answer.iterations
 	}
 	established.info = info
-	c.helloMu.Lock()
-	c.hello = info
-	c.helloMu.Unlock()
 	return nil
 }
 
@@ -857,6 +905,7 @@ type result struct {
 // together with the write itself, and drained in the same order by readLoop.
 type conn struct {
 	client  *Client
+	address string
 	netConn net.Conn
 	reader  *bufio.Reader
 	writer  *bufio.Writer
@@ -875,14 +924,16 @@ type conn struct {
 	readerStarted bool
 	failed        bool
 	termErr       error
-	watch         *Watch
+	watch         *watchSubscription
 	watchStarted  bool
 
 	// backupStream is immutable and marks a dedicated backup connection.
 	backupStream bool
 
 	// info is the HELLO reply; set before the connection is published.
-	info *ServerInfo
+	info            *ServerInfo
+	loginSalt       []byte
+	loginIterations int
 }
 
 // roundTrip writes one request and waits for its reply. A connection, TLS or
@@ -1119,11 +1170,12 @@ func (cn *conn) deliverReply(reply Reply) bool {
 	waiter := cn.queue[0]
 	cn.queue = cn.queue[1:]
 	closes := terminalReply(waiter.command, reply)
-	if waiter.command == selfKillCommand && reply.Kind == ReplyMap {
-		killed, _ := reply.Lookup("killed")
-		closes = killed.Kind == ReplyBoolean && killed.Bool
-	}
-	if closes {
+	refused := reply.Kind == ReplyError && len(cn.client.opts.addresses) != 0 && followerRefusal(reply)
+	if refused {
+		// Preserve this definitive refusal. Later in-flight requests keep
+		// the normal lost-reply semantics when we retire the socket.
+		cn.retireLocked(connectionErrorf("", nil, "the server refused a write to a follower; rediscover the primary"))
+	} else if closes {
 		cause := reply.Code
 		if cause == "" {
 			cause = waiter.command
@@ -1135,10 +1187,10 @@ func (cn *conn) deliverReply(reply Reply) bool {
 	}
 	waiter.ch <- result{reply: reply}
 	cn.mu.Unlock()
-	if closes {
+	if closes || refused {
 		_ = cn.closeSocket()
 	}
-	return !closes
+	return !closes && !refused
 }
 
 // shutdown tears the connection down exactly once: it records the cause,
@@ -1316,12 +1368,14 @@ func parseConnections(reply Reply) ([]ConnectionInfo, error) {
 
 // Cancel asks the server to cancel the target connection's current statement.
 // False means no cancellable statement was found, including one past its decision boundary.
+// Use a direct, single-address client for process-local connection IDs.
 func (c *Client) Cancel(ctx context.Context, connectionID uint64) (bool, error) {
 	return c.controlConnection(ctx, "CANCEL", "cancelled", connectionID)
 }
 
 // KillConnection closes the target connection after its current work is stopped safely.
 // Killing the calling connection returns the acknowledgment before the socket closes.
+// Use a direct, single-address client for process-local connection IDs.
 func (c *Client) KillConnection(ctx context.Context, connectionID uint64) (bool, error) {
 	return c.controlConnection(ctx, "KILL CONNECTION", "killed", connectionID)
 }
@@ -1473,6 +1527,20 @@ func parseHelloExtensions(reply Reply, info *ServerInfo) error {
 			}
 			info.Features = append(info.Features, string(feature.Bulk))
 		}
+	}
+	if replication, exists := reply.Lookup("replication"); exists {
+		role, _ := replication.Lookup("role")
+		readOnly, _ := replication.Lookup("read_only")
+		if replication.Kind != ReplyMap || role.Kind != ReplyBulk || readOnly.Kind != ReplyBoolean {
+			return bad("replication")
+		}
+		switch string(role.Bulk) {
+		case "primary", "follower", "mixed", "unknown":
+			info.ReplicationRole = string(role.Bulk)
+		default:
+			return bad("replication role")
+		}
+		info.ReadOnly = readOnly.Bool
 	}
 	required := info.Supports("protocol_foundation")
 	for key, target := range map[string]*uint64{"connection_id": &info.ConnectionID, "idle_timeout_ms": &info.IdleTimeoutMS} {

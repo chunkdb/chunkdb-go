@@ -149,6 +149,9 @@ type TableFeatureStatus struct {
 	// fence for fenced and frozen tables. Older servers may omit both fields.
 	State  string
 	Reason *string
+	// Role and Epoch identify the table. Older servers may omit them.
+	Role  string
+	Epoch string
 	FeatureStatus
 }
 
@@ -270,6 +273,18 @@ func parseStatus(r Reply) (ServerStatus, error) {
 			if (table.State != "ok") != (table.Reason != nil) {
 				return status, protocolErrorf("SHOW STATUS", "table state and reason disagree")
 			}
+		}
+		if role, exists := entry.Lookup("role"); exists {
+			if role.Kind != ReplyBulk || (string(role.Bulk) != "primary" && string(role.Bulk) != "follower") {
+				return status, protocolErrorf("SHOW STATUS", "invalid table role")
+			}
+			table.Role = string(role.Bulk)
+		}
+		if epoch, exists := entry.Lookup("epoch"); exists {
+			if epoch.Kind != ReplyBulk || !wire.ValidEpoch(string(epoch.Bulk)) {
+				return status, protocolErrorf("SHOW STATUS", "invalid table epoch")
+			}
+			table.Epoch = string(epoch.Bulk)
 		}
 		status.Tables = append(status.Tables, table)
 	}

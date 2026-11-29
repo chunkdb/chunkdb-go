@@ -232,7 +232,7 @@ func (tx *Tx) tableName(command, table string) (string, error) {
 // schemaOf returns the cached schema of table, or fetches it with DESCRIBE on
 // the transaction's connection.
 func (tx *Tx) schemaOf(ctx context.Context, table string) (*Schema, bool, error) {
-	if schema := tx.client.cachedSchema(table); schema != nil {
+	if schema := tx.client.cachedSchema(table, tx.conn); schema != nil {
 		return schema, false, nil
 	}
 	schema, err := tx.fetchSchema(ctx, table)

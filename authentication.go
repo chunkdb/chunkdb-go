@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"hash"
 	"net"
+	"net/netip"
 	neturl "net/url"
 	"strconv"
 	"strings"
@@ -32,17 +33,25 @@ type URI struct {
 	User     string
 	Password string
 	Path     string
+
+	// Keep URI comparable for callers that compare resolved endpoints.
+	otherAddresses string
 }
 
-// ParseURI parses a chunk:// or chunks:// endpoint, for example
-// chunk://user:password@host:4242/table. The port defaults to [DefaultPort];
-// the user and password are taken from the userinfo component, where %XX
-// escapes let them hold ':', '@' or '/'.
+// ParseURI parses a chunk:// or chunks:// target, for example
+// chunk://user:password@host:4242/table. Separate several addresses with
+// commas. Each port defaults to [DefaultPort]. The user and password are
+// taken from the userinfo component, where %XX escapes let them hold ':',
+// '@' or '/'.
 func ParseURI(raw string) (URI, error) {
 	if !strings.Contains(raw, "://") {
 		return URI{}, connectionErrorf("", nil, "invalid chunk URI: %s has no scheme; add chunk:// (or chunks:// for TLS), for example %s", redactURI(raw), uriForm)
 	}
-	parsed, err := neturl.Parse(raw)
+	first, addresses, err := splitURIAddresses(raw)
+	if err != nil {
+		return URI{}, err
+	}
+	parsed, err := neturl.Parse(first)
 	if err != nil {
 		// The parse error repeats the raw URI, so it is not kept as the cause.
 		return URI{}, connectionErrorf("", nil, "invalid chunk URI: %s; use the form %s and percent-encode reserved characters in the user and password", redactURI(raw), uriForm)
@@ -81,13 +90,14 @@ func ParseURI(raw string) (URI, error) {
 	}
 
 	return URI{
-		Scheme:   scheme,
-		Secure:   scheme == "chunks",
-		Host:     host,
-		Port:     port,
-		User:     user,
-		Password: password,
-		Path:     path,
+		Scheme:         scheme,
+		Secure:         scheme == "chunks",
+		Host:           host,
+		Port:           port,
+		User:           user,
+		Password:       password,
+		Path:           path,
+		otherAddresses: strings.Join(addresses, ","),
 	}, nil
 }
 
@@ -110,9 +120,10 @@ func (u URI) String() string {
 		auth = neturl.User(u.User).String() + "@"
 	}
 
-	host := u.Host
-	if strings.Contains(host, ":") {
-		host = "[" + host + "]"
+	address := u.Address()
+	if u.otherAddresses != "" {
+		address += "," + u.otherAddresses
+		address = strings.ReplaceAll(address, "%", "%25")
 	}
 
 	path := u.Path
@@ -120,7 +131,7 @@ func (u URI) String() string {
 		path = "/"
 	}
 
-	return scheme + "://" + auth + host + ":" + strconv.Itoa(u.Port) + path
+	return scheme + "://" + auth + address + path
 }
 
 // Table reports the table the path names: "terrain" for /terrain, empty for
@@ -139,9 +150,87 @@ func TableFromPath(path string) (string, error) {
 	return name, nil
 }
 
-// Address is the host:port dial target.
+// Address returns the first configured host:port dial target.
 func (u URI) Address() string {
 	return net.JoinHostPort(u.Host, strconv.Itoa(u.Port))
+}
+
+// Addresses returns the configured host:port targets in discovery order.
+func (u URI) Addresses() []string {
+	if u.otherAddresses == "" {
+		return []string{u.Address()}
+	}
+	return append([]string{u.Address()}, strings.Split(u.otherAddresses, ",")...)
+}
+
+// setAddresses takes normalized, nonempty host:port targets.
+func (u *URI) setAddresses(addresses []string) {
+	host, port, _ := net.SplitHostPort(addresses[0])
+	u.Host = host
+	u.Port, _ = strconv.Atoi(port)
+	u.otherAddresses = strings.Join(addresses[1:], ",")
+}
+
+// splitURIAddresses isolates the authority, leaving commas in userinfo and
+// the path alone. The normal URI parser still handles credentials and path.
+func splitURIAddresses(raw string) (string, []string, error) {
+	scheme, rest, _ := strings.Cut(raw, "://")
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	authority := rest[:end]
+	at := strings.LastIndexByte(authority, '@') + 1
+	hosts := authority[at:]
+	if !strings.Contains(hosts, ",") {
+		return raw, nil, nil
+	}
+	addresses, err := normalizeAddresses(strings.Split(hosts, ","))
+	if err != nil {
+		return "", nil, err
+	}
+	first, _, _ := strings.Cut(hosts, ",")
+	return scheme + "://" + authority[:at] + first + rest[end:], addresses[1:], nil
+}
+
+func normalizeAddresses(addresses []string) ([]string, error) {
+	if len(addresses) == 0 {
+		return nil, connectionErrorf("", nil, "Addresses must contain at least one endpoint")
+	}
+	normalized := make([]string, 0, len(addresses))
+	seen := make(map[string]bool, len(addresses))
+	for i, address := range addresses {
+		u, err := neturl.Parse("chunk://" + address)
+		bad := func() error {
+			return connectionErrorf("", nil, "invalid address at position %d: use host[:port] or [IPv6][:port]", i+1)
+		}
+		if err != nil || strings.ContainsAny(address, "/?#@,\\") || u.Hostname() == "" || strings.HasSuffix(address, ":") {
+			return nil, bad()
+		}
+		host := u.Hostname()
+		if strings.HasPrefix(address, "[") {
+			ip, err := netip.ParseAddr(host)
+			if err != nil || !ip.Is6() || strings.Contains(ip.Zone(), ",") {
+				return nil, bad()
+			}
+		} else if strings.ContainsAny(host, ":[]") {
+			return nil, bad()
+		}
+		port := DefaultPort
+		if u.Port() != "" {
+			port, err = strconv.Atoi(u.Port())
+			if err != nil || port < 1 || port > 65535 {
+				return nil, bad()
+			}
+		}
+		target := net.JoinHostPort(host, strconv.Itoa(port))
+		if seen[target] {
+			return nil, connectionErrorf("", nil, "duplicate address at position %d", i+1)
+		}
+		seen[target] = true
+		normalized = append(normalized, target)
+	}
+	return normalized, nil
 }
 
 // redactURI replaces the password in raw with xxxxx, so that an error can

@@ -712,7 +712,7 @@ func TestQueuedDeadlineRespectsCommittedRetirement(t *testing.T) {
 	// Use the existing teardown signal to observe retirement while
 	// detachment is blocked. The self-KILL map follows the reply queue.
 	retired := make(chan struct{})
-	cn.watch = &Watch{done: retired}
+	cn.watch = &watchSubscription{Watch: &Watch{}, done: retired}
 	go cn.readLoop()
 	first := make(chan result, 1)
 	go func() {
@@ -872,6 +872,35 @@ func TestFoundationErrorKeysAndClasses(t *testing.T) {
 	}
 }
 
+func TestClosingReasonsPreserveUnderlyingDiagnosis(t *testing.T) {
+	for _, tc := range []struct {
+		command, frame, reason, loginReason, slotReason string
+	}{
+		{"AUTH", "-ERR AUTH_FAILED reason=auth_failure_limit login_reason=channel_binding future_key=extra%20detail changed wording\r\n",
+			"auth_failure_limit", "channel_binding", ""},
+		{"WATCH", "-ERR SLOT_LOST reason=slot_watch_failed slot_reason=schema_filter future_key=extra%20detail changed wording\r\n",
+			"slot_watch_failed", "", "schema_filter"},
+	} {
+		r := readOne(t, tc.frame)
+		if !terminalReply(tc.command, r) {
+			t.Fatal(tc.frame)
+		}
+		err := replyError(PhaseResponse, tc.command, r)
+		var typed *Error
+		if !errors.As(err, &typed) || typed.Metadata.Reason != tc.reason || typed.Metadata.LoginReason != tc.loginReason ||
+			typed.Metadata.SlotReason != tc.slotReason || typed.ServerKeys["future_key"] != "extra detail" {
+			t.Fatal(err, typed)
+		}
+	}
+
+	// Leading diagnostic words do not stand in for structured reasons.
+	r := readOne(t, "-ERR CONFLICT table_changed diagnostic only\r\n")
+	var conflict *ConflictError
+	if err := replyError(PhaseResponse, "COMMIT", r); !errors.As(err, &conflict) || conflict.Reason != "" {
+		t.Fatal(err, conflict)
+	}
+}
+
 func bulkReply(s string) Reply { return Reply{Kind: ReplyBulk, Bulk: []byte(s)} }
 
 func intReply(n int64) Reply {
@@ -916,7 +945,7 @@ func TestIntegrationFoundationFramingPipeline(t *testing.T) {
 			t.Fatalf("ordered reply %d: %v", i, err)
 		}
 		if i == 1 {
-			if r.Kind != ReplyError || r.Code != CodeUnknownCommand {
+			if r.Kind != ReplyError || r.Code != CodeUnknownCommand || r.Keys["reason"] != "unknown_command" {
 				t.Fatal(r)
 			}
 			var typed *Error

@@ -35,6 +35,12 @@ func TestIntegrationServerInfo(t *testing.T) {
 	if info.Limits.TxnMaxWrittenChunks != 1024 || info.Limits.TxnMaxReadChunks != 8192 {
 		t.Fatalf("unexpected transaction limits: %+v", info.Limits)
 	}
+	for _, feature := range []string{"write_tags", "secondary_indexes", "watch_channel", "replication_watch",
+		"slot_partitions", "slot_members", "block_batches", "failover"} {
+		if !info.Supports(feature) {
+			t.Errorf("HELLO omitted %q: %v", feature, info.Features)
+		}
+	}
 	if err := client.Ping(t.Context()); err != nil {
 		t.Fatalf("Ping: %v", err)
 	}

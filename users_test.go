@@ -191,11 +191,11 @@ func TestClientPermissionDeniedIsTyped(t *testing.T) {
 	server := newFakeServer(t, withHello(func(_ *fakeServer, conn net.Conn, command string) {
 		switch commandOf(command) {
 		case "SHOW USERS":
-			writeServerError(conn, "ERR PERMISSION_DENIED MANAGES USERS")
+			writeServerError(conn, "ERR PERMISSION_DENIED reason=permission_denied right=MANAGES%20USERS table= MANAGES USERS")
 		case "CREATE TABLE":
-			writeServerError(conn, "ERR PERMISSION_DENIED ADMIN on *")
+			writeServerError(conn, "ERR PERMISSION_DENIED reason=permission_denied right=ADMIN table=* ADMIN on *")
 		default:
-			writeServerError(conn, "ERR PERMISSION_DENIED WRITE on world")
+			writeServerError(conn, "ERR PERMISSION_DENIED reason=permission_denied right=WRITE table=world WRITE on world")
 		}
 	}))
 	client := newTestClient(t, server, nil)

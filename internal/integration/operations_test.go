@@ -151,7 +151,7 @@ func TestIntegrationFollowerApply(t *testing.T) {
 	rows := testfixture.RespArray(testfixture.RespArray(testfixture.RespArray(testfixture.RespInt(0), testfixture.RespInt(0), testfixture.RespArray(testfixture.RespBulk("\x07\x00\x00\x00\x00\x00\x00\x00")))), testfixture.RespNull)
 	chunks := testfixture.RespArray(testfixture.RespArray(testfixture.RespInt(0), testfixture.RespInt(0), testfixture.RespInt(33), testfixture.RespBulk("rows"), rows))
 	frame := []byte(testfixture.Push(testfixture.RespBulk("replication"), testfixture.RespBulk(testfixture.WatchEpoch), testfixture.RespInt(33), testfixture.RespInt(10000), testfixture.RespBulk("primary"),
-		testfixture.RespInt(int64(schema.Version)), chunks, testfixture.RespNull, testfixture.RespNull))
+		testfixture.RespInt(int64(schema.Version)), chunks, testfixture.RespNull, testfixture.RespNull, testfixture.RespNull))
 	for _, want := range []chunkdb.ApplyResult{chunkdb.ApplyApplied, chunkdb.ApplySkipped} {
 		if got, err := c.Apply(ctx, frame); err != nil || got != want {
 			t.Fatal(got, err)

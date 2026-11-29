@@ -62,10 +62,12 @@ func TestIntegrationUsers(t *testing.T) {
 	}
 	_, err = bot.SetBlock(ctx, "", 1, 1, chunkdb.Record{"id": 8})
 	var denied *chunkdb.PermissionDeniedError
-	if !errors.As(err, &denied) || denied.Right != "WRITE" || denied.Table != "world" || !errors.Is(err, chunkdb.ErrPermissionDenied) {
+	if !errors.As(err, &denied) || denied.Right != "WRITE" || denied.Table != "world" ||
+		!errors.Is(err, chunkdb.ErrPermissionDenied) || denied.Err.Metadata.Reason != "permission_denied" {
 		t.Fatalf("got %v, want PERMISSION_DENIED WRITE on world", err)
 	}
-	if _, err := bot.Users(ctx); !errors.As(err, &denied) || denied.Right != "MANAGES USERS" {
+	if _, err := bot.Users(ctx); !errors.As(err, &denied) || denied.Right != "MANAGES USERS" ||
+		denied.Table != "" || denied.Err.Metadata.Reason != "permission_denied" {
 		t.Fatalf("got %v, want PERMISSION_DENIED MANAGES USERS", err)
 	}
 	if err := bot.CreateUser(ctx, "other", "pw", chunkdb.CreateUserOptions{}); !errors.Is(err, chunkdb.ErrPermissionDenied) {

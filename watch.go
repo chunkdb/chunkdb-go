@@ -100,9 +100,9 @@ type SchemaEvent struct {
 
 func (e *SchemaEvent) GetPosition() Position { return e.Position }
 
-// ResyncEvent asks the consumer to re-read state on another connection. On a
-// [Client.WatchCatalog] stream, discard your catalog and rebuild it from the
-// next snapshot on the same connection.
+// ResyncEvent asks the consumer to rebuild state. A multi-address table watch
+// must be reopened from the rebuilt position to restore automatic reconnect.
+// On a [Client.WatchCatalog] stream, rebuild from the next snapshot.
 type ResyncEvent struct {
 	Position     Position
 	ParentEpoch  *string
@@ -143,14 +143,16 @@ type Watch struct {
 	ackCancel      context.CancelFunc
 	ackMu          sync.Mutex
 	delivered      Position
+	resume         *watchResume
 	// catalog marks a WATCH CATALOG stream, which has no table schema.
 	catalog bool
 	// replication marks a WATCH REPLICATION stream, which uses parameter rows.
 	replication bool
 }
 
-// Watch opens a stream with the client's endpoint, TLS options and login.
-// It does not occupy the client's connection or pipeline slots.
+// Watch opens a stream with the client's endpoints, TLS options and login.
+// It uses a dedicated connection and resolves the named table when more
+// than one endpoint is configured.
 func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*Watch, error) {
 	c.mu.Lock()
 	closed := c.closed
@@ -158,7 +160,7 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 	if closed {
 		return nil, closedError("WATCH")
 	}
-	name, err := c.tableName("WATCH", table)
+	name, err := resolveTableName("WATCH", table, c.opts.table)
 	if err != nil {
 		return nil, err
 	}
@@ -187,39 +189,57 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 		}
 		statement += " PARTITION " + strings.Join(partitions, ", ")
 	}
-	filters, err := feedFilterClause("WATCH", append(optionalArea(opts.Area), opts.Areas...), append(optionalArea(opts.Area3D), opts.Areas3D...), opts.Columns, opts.NoBefore, opts.Chunks, opts.Channels)
+	areas, err := feedFilterClause("WATCH", append(optionalArea(opts.Area), opts.Areas...), append(optionalArea(opts.Area3D), opts.Areas3D...), nil, false, false, nil)
 	if err != nil {
 		return nil, err
 	}
-	statement += filters
+	columns, err := feedFilterClause("WATCH", nil, nil, opts.Columns, false, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	filters, err := feedFilterClause("WATCH", nil, nil, nil, opts.NoBefore, opts.Chunks, opts.Channels)
+	if err != nil {
+		return nil, err
+	}
+	takeover := ""
 	if opts.Takeover {
 		if opts.Slot == "" {
 			return nil, requestErrorf("WATCH", "TAKEOVER requires a slot")
 		}
-		statement += " TAKEOVER"
+		takeover = " TAKEOVER"
 	}
+	ackTimeout := ""
 	if opts.AckTimeout != 0 {
 		if opts.Slot == "" || opts.AckTimeout < 0 || opts.AckTimeout%time.Millisecond != 0 {
 			return nil, requestErrorf("WATCH", "ACK TIMEOUT requires a slot and positive whole milliseconds")
 		}
-		statement += " ACK TIMEOUT " + strconv.FormatInt(int64(opts.AckTimeout/time.Millisecond), 10)
+		ackTimeout = " ACK TIMEOUT " + strconv.FormatInt(int64(opts.AckTimeout/time.Millisecond), 10)
 	}
 
-	if p := opts.After; p != nil {
-		if !wire.ValidEpoch(p.Epoch) {
-			return nil, requestErrorf("WATCH", "epoch must be 32 hex digits")
-		}
-		statement += " AFTER " + p.Epoch + " " + strconv.FormatUint(p.Revision, 10)
+	if opts.After != nil && !wire.ValidEpoch(opts.After.Epoch) {
+		return nil, requestErrorf("WATCH", "epoch must be 32 hex digits")
 	}
-	dedicated := c.copyOptions()
-	w := &Watch{client: dedicated, table: name, pushes: make(chan Reply), closing: make(chan struct{}), done: make(chan struct{}), nextGate: make(chan struct{}, 1)}
-	w.slot = opts.Slot
+	w := c.newWatch(name, opts.Slot, "")
 	w.columnNames = append([]string(nil), opts.Columns...)
-	w.controlGate = make(chan struct{}, 1)
-	w.ackContext, w.ackCancel = context.WithCancel(context.Background())
+	opened := false
+	defer func() {
+		if !opened {
+			w.ackCancel()
+			_ = w.client.Close()
+		}
+	}()
 	// Seed before WATCH, so schema changes racing with setup are retained in
 	// the stream rather than decoded with a later DESCRIBE's columns.
-	schema, err := w.describe(ctx)
+	var cn *conn
+	var schema *Schema
+	if len(w.client.opts.addresses) != 0 {
+		cn, err = w.client.connection(ctx)
+		if err == nil {
+			schema, err = w.describeOn(ctx, cn)
+		}
+	} else {
+		schema, err = w.describe(ctx, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -236,40 +256,37 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 		return nil, err
 	}
 	w.cacheSchema(schema)
-	cn, err := dedicated.connection(ctx)
-	if err != nil {
-		_ = dedicated.Close()
-		return nil, err
-	}
-	w.conn = cn
-	cn.mu.Lock()
-	if cn.failed {
-		err = cn.termErr
-	} else {
-		cn.watch = w
-	}
-	cn.mu.Unlock()
-	if err != nil {
-		_ = dedicated.Close()
-		return nil, err
-	}
-	if err = checkLimits(cn.info, "WATCH", statement, nil); err == nil {
-		var reply Reply
-		reply, err = dedicated.execOn(ctx, cn, "WATCH", statement, nil)
-		if err == nil {
-			w.start, err = parsePositionMap(reply)
+	if cn == nil {
+		cn, err = w.client.connection(ctx)
+		if err != nil {
+			return nil, err
 		}
 	}
+	w.start, err = w.attach(ctx, cn, watchAfter(statement+areas+columns+filters+takeover+ackTimeout, opts.After), "")
 	if err != nil {
-		_ = dedicated.Close()
 		return nil, err
 	}
+	if len(w.client.opts.addresses) != 0 {
+		if opts.Slot != "" && opts.After != nil {
+			if err := checkSlotResumeStart(w.start, *opts.After); err != nil {
+				return nil, err
+			}
+		}
+		if w.columnNames != nil {
+			if err := w.verifyProjection(ctx, cn, schema); err != nil {
+				return nil, err
+			}
+		}
+	}
+	w.useSubscription(cn)
 	w.delivered = w.start
+	w.enableResume(statement, areas, filters+ackTimeout, "", opts.After)
 	// A DESCRIBE without an epoch cannot prove ownership; the stream's first
 	// epoch owns the projected IDs, so later DESCRIBEs reuse them after renames.
 	if w.columnNames != nil && w.columnEpoch == "" {
 		w.columnEpoch = w.start.Epoch
 	}
+	opened = true
 	return w, nil
 }
 
@@ -301,7 +318,8 @@ func (w *Watch) Start() Position { return w.start }
 
 // Next waits for an event. Cancellation while waiting leaves the stream open,
 // and a schema lookup for an event runs to its end whatever ctx does;
-// lookup or decoding failures end it. Idle watches have no command timeout.
+// lookup or decoding failures end it. Multi-address watches can resume after
+// a lost connection. Idle watches have no command timeout.
 func (w *Watch) Next(ctx context.Context) (Event, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, timeoutErrorf("WATCH", err, "%s", err)
@@ -319,37 +337,43 @@ func (w *Watch) Next(ctx context.Context) (Event, error) {
 		return nil, closedError("WATCH")
 	default:
 	}
-	select {
-	case reply := <-w.pushes:
-		if reply.Kind == ReplyError {
-			return nil, replyError(PhaseResponse, "ACK", reply)
-		}
-		event, err := w.decode(ctx, reply)
+	if w.resume != nil && w.resume.failure != nil {
+		return nil, w.resume.failure
+	}
+	resumed := false
+	for {
 		select {
+		case reply := <-w.pushes:
+			if reply.Kind == ReplyError {
+				return nil, replyError(PhaseResponse, "ACK", reply)
+			}
+			event, err := w.decode(ctx, reply)
+			select {
+			case <-w.closing:
+				return nil, closedError("WATCH")
+			default:
+			}
+			if err != nil {
+				w.stopResume()
+				_ = w.conn.shutdown(err)
+			} else {
+				w.recordWatchPosition(event)
+			}
+			return event, err
+		case <-ctx.Done():
+			return nil, timeoutErrorf("WATCH", ctx.Err(), "%s", ctx.Err())
 		case <-w.closing:
 			return nil, closedError("WATCH")
-		default:
-		}
-		if err != nil {
-			_ = w.conn.shutdown(err)
-		} else {
-			switch event.(type) {
-			case *ChangeEvent, *ProgressEvent, *ChunksEvent:
-				w.ackMu.Lock()
-				position := event.GetPosition()
-				if position.Epoch == w.delivered.Epoch && position.Revision > w.delivered.Revision {
-					w.delivered = position
-				}
-				w.ackMu.Unlock()
+		case <-w.done:
+			terminal := w.conn.terminalError()
+			if resumed || !w.canResume(terminal) {
+				return nil, terminal
 			}
+			if err := w.resumeWatch(ctx); err != nil {
+				return nil, err
+			}
+			resumed = true
 		}
-		return event, err
-	case <-ctx.Done():
-		return nil, timeoutErrorf("WATCH", ctx.Err(), "%s", ctx.Err())
-	case <-w.closing:
-		return nil, closedError("WATCH")
-	case <-w.done:
-		return nil, w.conn.terminalError()
 	}
 }
 
@@ -433,9 +457,14 @@ func decodeWatchRow(columns []Column, r Reply) (Record, error) {
 
 // Describe connections are short-lived: idle ordinary connections occupy
 // statement workers, so holding one would starve WATCH setup on small servers.
-func (w *Watch) describe(ctx context.Context) (*Schema, error) {
+func (w *Watch) describe(ctx context.Context, cn *conn) (*Schema, error) {
 	lookupCtx, cancel := context.WithCancel(ctx)
 	metadata := w.client.copyOptions()
+	if cn != nil && len(metadata.opts.addresses) != 0 {
+		// Fetch missing schema from the same endpoint that sent the event.
+		metadata.opts.addresses = nil
+		metadata.opts.uri.setAddresses([]string{cn.address})
+	}
 	w.metadataMu.Lock()
 	select {
 	case <-w.closing:
@@ -532,13 +561,6 @@ func (w *Watch) replaceAreas(ctx context.Context, areas []Area, areas3D []Area3D
 	if err != nil {
 		return Position{}, err
 	}
-	if !w.conn.info.Supports("watch_area_replace") {
-		return Position{}, requestErrorf(command, "the server does not support watch_area_replace")
-	}
-	statement := "WATCH" + clause
-	if err := checkLimits(w.conn.info, command, statement, nil); err != nil {
-		return Position{}, err
-	}
 	select {
 	case w.controlGate <- struct{}{}:
 	case <-ctx.Done():
@@ -559,6 +581,13 @@ func (w *Watch) replaceAreas(ctx context.Context, areas []Area, areas3D []Area3D
 		return Position{}, closedError(command)
 	default:
 	}
+	if !w.conn.info.Supports("watch_area_replace") {
+		return Position{}, requestErrorf(command, "the server does not support watch_area_replace")
+	}
+	statement := "WATCH" + clause
+	if err := checkLimits(w.conn.info, command, statement, nil); err != nil {
+		return Position{}, err
+	}
 	reply, err := w.client.execOn(controlCtx, w.conn, command, statement, nil)
 	if err != nil {
 		return Position{}, err
@@ -566,6 +595,9 @@ func (w *Watch) replaceAreas(ctx context.Context, areas []Area, areas3D []Area3D
 	position, err := parsePositionMap(reply)
 	if err != nil {
 		_ = w.conn.shutdown(err)
+	} else if w.resume != nil {
+		w.resume.areas = clause
+		w.resume.areaCut = position
 	}
 	return position, err
 }
@@ -807,7 +839,7 @@ func (w *Watch) eventSchema(ctx context.Context, epoch string, version uint64) (
 	// The push is already taken from the stream, so the caller's cancellation
 	// must not end the lookup and with it the stream; the command timeout and
 	// Close still do.
-	schema, err := w.describe(context.WithoutCancel(ctx))
+	schema, err := w.describe(context.WithoutCancel(ctx), w.conn)
 	if err != nil {
 		return nil, err
 	}
@@ -1119,7 +1151,7 @@ func nullableUint64(r Reply) (*uint64, error) {
 // Use [Client.WatchCatalogAfter] to resume from a saved event or progress.
 // A catalog watch has no slot, so [Watch.Ack] is refused.
 func (c *Client) WatchCatalog(ctx context.Context) (*Watch, error) {
-	return c.openWatchWithoutDescribe(ctx, "WATCH CATALOG", "watch_catalog")
+	return c.openWatchWithoutDescribe(ctx, "", "WATCH CATALOG", "watch_catalog", nil)
 }
 
 // WatchCatalogAfter resumes a catalog view from a saved position. An epoch
@@ -1129,10 +1161,10 @@ func (c *Client) WatchCatalogAfter(ctx context.Context, after Position) (*Watch,
 	if !wire.ValidEpoch(after.Epoch) {
 		return nil, requestErrorf("WATCH CATALOG", "epoch must be 32 hex digits")
 	}
-	return c.openWatchWithoutDescribe(ctx, "WATCH CATALOG AFTER "+after.Epoch+" "+strconv.FormatUint(after.Revision, 10), "watch_catalog")
+	return c.openWatchWithoutDescribe(ctx, "", "WATCH CATALOG", "watch_catalog", &after)
 }
 
-func (c *Client) openWatchWithoutDescribe(ctx context.Context, statement, feature string) (*Watch, error) {
+func (c *Client) openWatchWithoutDescribe(ctx context.Context, table, statement, feature string, after *Position) (*Watch, error) {
 	const command = "WATCH"
 	c.mu.Lock()
 	closed := c.closed
@@ -1140,44 +1172,19 @@ func (c *Client) openWatchWithoutDescribe(ctx context.Context, statement, featur
 	if closed {
 		return nil, closedError(command)
 	}
-	dedicated := c.copyOptions()
-	w := &Watch{client: dedicated, catalog: feature == "watch_catalog", replication: feature == "replication_watch", pushes: make(chan Reply), closing: make(chan struct{}), done: make(chan struct{}), nextGate: make(chan struct{}, 1)}
-	w.controlGate = make(chan struct{}, 1)
-	w.ackContext, w.ackCancel = context.WithCancel(context.Background())
-	cn, err := dedicated.connection(ctx)
-	if err != nil {
-		w.ackCancel()
-		_ = dedicated.Close()
-		return nil, err
-	}
-	if !cn.info.Supports(feature) {
-		w.ackCancel()
-		_ = dedicated.Close()
-		return nil, requestErrorf(command, "the server does not support %s", feature)
-	}
-	w.conn = cn
-	cn.mu.Lock()
-	if cn.failed {
-		err = cn.termErr
-	} else {
-		cn.watch = w
-	}
-	cn.mu.Unlock()
+	w := c.newWatch(table, "", feature)
+	cn, err := w.client.connection(ctx)
 	if err == nil {
-		if err = checkLimits(cn.info, command, statement, nil); err == nil {
-			var reply Reply
-			reply, err = dedicated.execOn(ctx, cn, command, statement, nil)
-			if err == nil {
-				w.start, err = parsePositionMap(reply)
-			}
-		}
+		w.start, err = w.attach(ctx, cn, watchAfter(statement, after), feature)
 	}
 	if err != nil {
 		w.ackCancel()
-		_ = dedicated.Close()
+		_ = w.client.Close()
 		return nil, err
 	}
+	w.useSubscription(cn)
 	w.delivered = w.start
+	w.enableResume(statement, "", "", feature, after)
 	return w, nil
 }
 
