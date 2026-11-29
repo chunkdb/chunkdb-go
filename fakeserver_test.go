@@ -13,6 +13,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/chunkdb/chunkdb-go/v2/internal/testfixture"
+	"github.com/chunkdb/chunkdb-go/v2/internal/wire"
 )
 
 // fakeServer is an in-process endpoint speaking the chunkdb wire protocol. It
@@ -112,7 +115,7 @@ func (s *fakeServer) acceptLoop() {
 }
 
 // parameterCount follows the framing contract even for rejected statements.
-func parameterCount(statement string) int { return parameterOccurrences(statement) }
+func parameterCount(statement string) int { return wire.ParameterOccurrences(statement) }
 
 func (s *fakeServer) serve(conn net.Conn) {
 	defer func() {
@@ -250,37 +253,8 @@ func (s *fakeServer) finishedConns() int {
 	return s.finished
 }
 
-// RESP3 reply builders.
-
-func respBulk(payload string) string {
-	return "$" + strconv.Itoa(len(payload)) + "\r\n" + payload + "\r\n"
-}
-func respInt(n int64) string { return ":" + strconv.FormatInt(n, 10) + "\r\n" }
-func respArray(items ...string) string {
-	return "*" + strconv.Itoa(len(items)) + "\r\n" + strings.Join(items, "")
-}
-
-// respMap takes alternating keys (written as bulk strings) and values.
-func respMap(pairs ...string) string {
-	var out strings.Builder
-	fmt.Fprintf(&out, "%%%d\r\n", len(pairs)/2)
-	for i := 0; i < len(pairs); i += 2 {
-		out.WriteString(respBulk(pairs[i]) + pairs[i+1])
-	}
-	return out.String()
-}
-
-func respBool(v bool) string {
-	if v {
-		return "#t\r\n"
-	}
-	return "#f\r\n"
-}
-
-const respNull = "_\r\n"
-
 // helloReply is the fake server's HELLO 3 reply without a user.
-var helloReply = helloReplyWith(respNull)
+var helloReply = helloReplyWith(testfixture.RespNull)
 
 // helloReplyWith is a HELLO 3 reply with server_signature set to signature
 // (a RESP3 value).
@@ -289,71 +263,66 @@ func helloReplyWith(signature string, features ...string) string {
 }
 
 func helloReplyWithLimits(signature string, maxAreaChunks, maxResponseBytes int64, features ...string) string {
-	items := []string{respBulk("protocol_foundation")}
+	items := []string{testfixture.RespBulk("protocol_foundation")}
 	for _, feature := range features {
-		items = append(items, respBulk(feature))
+		items = append(items, testfixture.RespBulk(feature))
 	}
-	return respMap(
-		"protocol", respInt(3),
-		"server_version", respBulk("test"),
-		"max_line_bytes", respInt(65536),
-		"max_parameters", respInt(65535),
-		"max_area_chunks", respInt(maxAreaChunks),
-		"max_response_bytes", respInt(maxResponseBytes),
-		"max_scan_limit", respInt(1024),
+	return testfixture.RespMap(
+		"protocol", testfixture.RespInt(3),
+		"server_version", testfixture.RespBulk("test"),
+		"max_line_bytes", testfixture.RespInt(65536),
+		"max_parameters", testfixture.RespInt(65535),
+		"max_area_chunks", testfixture.RespInt(maxAreaChunks),
+		"max_response_bytes", testfixture.RespInt(maxResponseBytes),
+		"max_scan_limit", testfixture.RespInt(1024),
 		"server_signature", signature,
-		"features", respArray(items...),
-		"connection_id", respInt(1),
-		"idle_timeout_ms", respInt(60000),
-		"options", respMap(),
-		"not_applied", respMap(),
-		"limits", respMap(
-			"max_area_chunks", respInt(maxAreaChunks),
-			"max_area_response_bytes", respInt(maxResponseBytes),
-			"txn_max_written_chunks", respInt(64),
-			"txn_max_read_chunks", respInt(1024),
-			"max_watches", respInt(64),
-			"max_returning_rows", respInt(65536),
-			"max_expression_nodes", respInt(256),
+		"features", testfixture.RespArray(items...),
+		"connection_id", testfixture.RespInt(1),
+		"idle_timeout_ms", testfixture.RespInt(60000),
+		"options", testfixture.RespMap(),
+		"not_applied", testfixture.RespMap(),
+		"limits", testfixture.RespMap(
+			"max_area_chunks", testfixture.RespInt(maxAreaChunks),
+			"max_area_response_bytes", testfixture.RespInt(maxResponseBytes),
+			"txn_max_written_chunks", testfixture.RespInt(64),
+			"txn_max_read_chunks", testfixture.RespInt(1024),
+			"max_watches", testfixture.RespInt(64),
+			"max_returning_rows", testfixture.RespInt(65536),
+			"max_expression_nodes", testfixture.RespInt(256),
 		),
 	)
-}
-
-func fakeColumn(id int64, name, typ string, null, required bool, def string) string {
-	return respMap("id", respInt(id), "name", respBulk(name), "type", respBulk(typ), "null", respBool(null),
-		"required", respBool(required), "default", def)
 }
 
 // worldColumns are the columns of the fake server's tables: a row of every
 // type. Chunks are 2x2 blocks.
 var worldColumns = []string{
-	fakeColumn(1, "id", "u10", false, true, respNull),
-	fakeColumn(2, "temp", "i8", true, false, respNull),
-	fakeColumn(3, "solid", "bool", false, false, respNull),
-	fakeColumn(4, "h", "f32", false, false, ",1.5\r\n"),
-	fakeColumn(5, "d", "f64", false, false, respNull),
-	fakeColumn(6, "mask", "bits(3)", true, false, respNull),
-	fakeColumn(7, "name", "text(16)", true, false, respNull),
-	fakeColumn(8, "blob", "bytes(4)", false, false, respNull),
+	testfixture.FakeColumn(1, "id", "u10", false, true, testfixture.RespNull),
+	testfixture.FakeColumn(2, "temp", "i8", true, false, testfixture.RespNull),
+	testfixture.FakeColumn(3, "solid", "bool", false, false, testfixture.RespNull),
+	testfixture.FakeColumn(4, "h", "f32", false, false, ",1.5\r\n"),
+	testfixture.FakeColumn(5, "d", "f64", false, false, testfixture.RespNull),
+	testfixture.FakeColumn(6, "mask", "bits(3)", true, false, testfixture.RespNull),
+	testfixture.FakeColumn(7, "name", "text(16)", true, false, testfixture.RespNull),
+	testfixture.FakeColumn(8, "blob", "bytes(4)", false, false, testfixture.RespNull),
 }
 
 // describeReply answers DESCRIBE of a table with columns.
 func describeReply(table string, version int64, columns []string) string {
-	return respMap(
-		"table", respBulk(table),
-		"version", respInt(version),
-		"columns", respArray(columns...),
-		"chunk", respArray(respInt(2), respInt(2)),
-		"large", respArray(respInt(8), respInt(8)),
-		"options", respMap(
-			"durability_mode", respBulk("relaxed"),
-			"checkpoint_updates", respInt(256),
-			"checkpoint_wal_bytes", respInt(1<<20),
-			"wal_group_commit_updates", respInt(8),
-			"checkpoint_compression", respBulk("none"),
-			"var_max_chunk_bytes", respInt(1<<20),
-			"feed_buffer_bytes", respInt(64<<20),
-			"slot_max_bytes", respInt(1<<30),
+	return testfixture.RespMap(
+		"table", testfixture.RespBulk(table),
+		"version", testfixture.RespInt(version),
+		"columns", testfixture.RespArray(columns...),
+		"chunk", testfixture.RespArray(testfixture.RespInt(2), testfixture.RespInt(2)),
+		"large", testfixture.RespArray(testfixture.RespInt(8), testfixture.RespInt(8)),
+		"options", testfixture.RespMap(
+			"durability_mode", testfixture.RespBulk("relaxed"),
+			"checkpoint_updates", testfixture.RespInt(256),
+			"checkpoint_wal_bytes", testfixture.RespInt(1<<20),
+			"wal_group_commit_updates", testfixture.RespInt(8),
+			"checkpoint_compression", testfixture.RespBulk("none"),
+			"var_max_chunk_bytes", testfixture.RespInt(1<<20),
+			"feed_buffer_bytes", testfixture.RespInt(64<<20),
+			"slot_max_bytes", testfixture.RespInt(1<<30),
 		),
 	)
 }
@@ -490,7 +459,7 @@ func (l *fakeLogin) handler(handle func(*fakeServer, net.Conn, string)) func(*fa
 			if l.tamper {
 				signature = "v=" + base64.StdEncoding.EncodeToString(make([]byte, 32))
 			}
-			writeRaw(conn, helloReplyWith(respBulk(signature)))
+			writeRaw(conn, helloReplyWith(testfixture.RespBulk(signature)))
 		default:
 			handle(s, conn, command)
 		}

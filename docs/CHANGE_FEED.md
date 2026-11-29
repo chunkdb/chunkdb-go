@@ -82,7 +82,7 @@ Known event prefixes accept trailing extensions while validating their known fie
 
 For a table watch without a slot, call `ReplaceAreas` or `ReplaceAreas3D` to switch filters. Keep a goroutine calling `Next` while replacing areas. Pushes for the old areas drain before the replacement reply. The returned position marks the transition.
 
-`WithPublish` attaches a message to SET BLOCK, DELETE BLOCK or SET CHUNK. It requires the table’s `messages` feature. The write takes a revision even if its data are unchanged. For transaction chunk writes, use the `Tx.SetChunkWithOptions` family. COMMIT publishes the staged message, and each transaction may publish one message.
+`WithPublish("world.updated", payload)` attaches a byte payload to SET BLOCK, DELETE BLOCK or SET CHUNK and publishes it with the commit. It requires the table’s `messages` feature. The write takes a revision even if its data are unchanged. For transaction chunk writes, use the `Tx.SetChunkWithOptions` family. COMMIT publishes the staged message, and each transaction may publish one message.
 
 ChangeEvent exposes nullable Tag and Txn, plus ChunkChanges for chunk-column rows.
 ChunksEvent carries raw forms or nil deletion forms. Both event types expose published channel and payload pairs in `Messages`.

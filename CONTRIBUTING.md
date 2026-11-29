@@ -15,11 +15,13 @@ go build ./...
 ```
 
 `gofmt -l .` must print no paths.
-Integration tests skip when no server binary is found.
+The public API integration suite is in `internal/integration`. Four tests that
+exercise private TLS, RESP framing, or watch delivery internals run from the
+root package. Server-backed cases skip when no server binary is found.
 To include them, build the server with TLS support and set `CHUNKDB_SERVER_BIN` to its absolute path:
 
 ```bash
-CHUNKDB_SERVER_BIN=/path/to/chunkdb/build/chunkdb_server go test -race -count=1 ./...
+CHUNKDB_SERVER_BIN=/path/to/chunkdb/build/chunkdb_server go test -race -count=1 . ./internal/integration
 ```
 
 Update exported doc comments and the relevant guide in `docs/` when public behavior changes.

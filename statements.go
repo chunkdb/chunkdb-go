@@ -10,6 +10,40 @@ import (
 	"strings"
 )
 
+// WriteOption configures a write.
+type WriteOption func(*writeOptions)
+
+type writeOptions struct {
+	ifVersion *uint64
+	ifAbsent  bool
+	condition *string
+	args      []Arg
+	publish   *Message
+}
+
+// IfVersion makes a write conditional: it applies only while the chunk is
+// still at version, and fails with a [*VersionMismatchError] otherwise. The
+// version belongs to the whole chunk, so a block write also fails when
+// another block of the chunk changed.
+func IfVersion(version uint64) WriteOption {
+	return func(o *writeOptions) { o.ifVersion = &version }
+}
+
+// IfAbsent applies a chunk write only when no populated chunk exists.
+// Tombstones count as absent, while metadata-only populated chunks remain present.
+// It cannot be combined with IfVersion or used for block writes.
+func IfAbsent() WriteOption { return func(o *writeOptions) { o.ifAbsent = true } }
+
+func resolveWriteOptions(opts []WriteOption) writeOptions {
+	var resolved writeOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&resolved)
+		}
+	}
+	return resolved
+}
+
 // Do sends one CQL statement with encoded parameters and returns its decoded reply.
 // Use [EncodeValue] for parameters; nil means NULL.
 // Statements containing CR or LF are rejected before sending.
@@ -170,6 +204,7 @@ type staleSchemaError struct {
 }
 
 func (e *staleSchemaError) Error() string { return e.err.Error() }
+
 func (e *staleSchemaError) Unwrap() error { return e.err }
 
 // session runs the block, chunk and area statements and supplies the schemas
@@ -900,4 +935,554 @@ func (c *Client) Metrics(ctx context.Context) (string, error) {
 	}
 	text, err := expectBulk(reply, "SHOW METRICS")
 	return string(text), err
+}
+
+// ChunkCoord3D addresses a chunk in a three-dimensional table.
+type ChunkCoord3D struct{ CX, CY, CZ int64 }
+
+// AreaChunk3D contains one populated chunk of a three-dimensional area.
+type AreaChunk3D struct {
+	CX, CY, CZ int64
+	Chunk      *Chunk
+}
+
+// AreaRead3D contains area chunks and the schema version used for their forms.
+type AreaRead3D struct {
+	Chunks        []AreaChunk3D
+	SchemaVersion uint64
+}
+
+// GetBlock3D reads one block with explicit three-axis coordinates.
+func (c *Client) GetBlock3D(ctx context.Context, table string, x, y, z int64, columns ...string) (Record, error) {
+	return getBlock(ctx, c, table, x, y, columns, z)
+}
+
+// GetBlock3DWithOptions reads one three-dimensional block and selected metadata.
+func (c *Client) GetBlock3DWithOptions(ctx context.Context, table string, x, y, z int64, opts ReadOptions, columns ...string) (BlockRead, error) {
+	return getBlockWithOptions(ctx, c, table, x, y, opts, columns, z)
+}
+
+// GetBlock3DWithMetadata reads one block with its chunk and schema versions.
+func (c *Client) GetBlock3DWithMetadata(ctx context.Context, table string, x, y, z int64, columns ...string) (BlockRead, error) {
+	return c.GetBlock3DWithOptions(ctx, table, x, y, z, ReadOptions{WithVersion: true, WithSchema: true}, columns...)
+}
+
+// SetBlock3D updates one block and returns its producing chunk version.
+func (c *Client) SetBlock3D(ctx context.Context, table string, x, y, z int64, values Record, opts ...WriteOption) (uint64, error) {
+	clause, err := blockWriteClause("SET BLOCK", opts)
+	if err != nil {
+		return 0, err
+	}
+	reply, err := setBlock(ctx, c, table, x, y, values, clause, z)
+	if err != nil {
+		return 0, err
+	}
+	return versionOf(reply, "SET BLOCK")
+}
+
+// DeleteBlock3D removes one block and returns its producing chunk version.
+func (c *Client) DeleteBlock3D(ctx context.Context, table string, x, y, z int64, opts ...WriteOption) (uint64, error) {
+	clause, err := blockWriteClause("DELETE BLOCK", opts)
+	if err != nil {
+		return 0, err
+	}
+	reply, err := deleteBlock(ctx, c, table, x, y, clause, z)
+	if err != nil {
+		return 0, err
+	}
+	return versionOf(reply, "DELETE BLOCK")
+}
+
+// GetChunk3D reads a chunk and its complete chunk-column row.
+func (c *Client) GetChunk3D(ctx context.Context, table string, x, y, z int64, columns ...string) (*Chunk, error) {
+	return getChunk(ctx, c, table, x, y, columns, z)
+}
+
+// GetChunkRaw3D reads an opaque chunk form at explicit three-axis coordinates.
+func (c *Client) GetChunkRaw3D(ctx context.Context, table string, x, y, z int64, columns ...string) ([]byte, error) {
+	return getChunkRaw(ctx, c, table, x, y, columns, z)
+}
+
+// SetChunk3D replaces a chunk's block values and complete metadata row.
+func (c *Client) SetChunk3D(ctx context.Context, table string, x, y, z int64, chunk *Chunk, opts ...WriteOption) (uint64, error) {
+	clause, err := writeClause("SET CHUNK", opts, true)
+	if err != nil {
+		return 0, err
+	}
+	reply, err := setChunk(ctx, c, table, x, y, chunk, clause, z)
+	if err != nil {
+		return 0, err
+	}
+	return versionOf(reply, "SET CHUNK")
+}
+
+// SetChunkRaw3D replaces a chunk with a complete opaque form.
+func (c *Client) SetChunkRaw3D(ctx context.Context, table string, x, y, z int64, form []byte, opts ...WriteOption) (uint64, error) {
+	clause, err := writeClause("SET CHUNK", opts, true)
+	if err != nil {
+		return 0, err
+	}
+	reply, err := setChunkRaw(ctx, c, table, x, y, form, clause, z)
+	if err != nil {
+		return 0, err
+	}
+	return versionOf(reply, "SET CHUNK")
+}
+
+// GetArea3D reads an inclusive box of three-dimensional chunk coordinates.
+func (c *Client) GetArea3D(ctx context.Context, table string, x0, y0, z0, x1, y1, z1 int64, columns ...string) ([]AreaChunk3D, error) {
+	result, err := getArea3D(ctx, c, table, areaRange3D(x0, y0, z0, x1, y1, z1), false, columns)
+	return result.Chunks, err
+}
+
+// GetArea3DWithSchema reads a box with the schema version used by its forms.
+func (c *Client) GetArea3DWithSchema(ctx context.Context, table string, x0, y0, z0, x1, y1, z1 int64, columns ...string) (AreaRead3D, error) {
+	return getArea3D(ctx, c, table, areaRange3D(x0, y0, z0, x1, y1, z1), true, columns)
+}
+
+// GetAreaAround3D reads the ball of chunk coordinates within radius of a center.
+func (c *Client) GetAreaAround3D(ctx context.Context, table string, x, y, z, radius int64, columns ...string) ([]AreaChunk3D, error) {
+	area, err := areaAround3D(x, y, z, radius)
+	if err != nil {
+		return nil, err
+	}
+	result, err := getArea3D(ctx, c, table, area, false, columns)
+	return result.Chunks, err
+}
+
+func areaRange3D(x0, y0, z0, x1, y1, z1 int64) string {
+	return coordinatePoint(x0, y0, z0) + " TO " + coordinatePoint(x1, y1, z1)
+}
+
+func areaAround3D(x, y, z, radius int64) (string, error) {
+	if radius < 0 {
+		return "", requestErrorf("GET AREA", "the radius must not be negative")
+	}
+	return "AROUND " + coordinatePoint(x, y, z) + " RADIUS " + coord(radius), nil
+}
+
+func getArea3D(ctx context.Context, s session, table, area string, withSchemaVersion bool, columns []string) (AreaRead3D, error) {
+	const command = "GET AREA"
+	name, err := s.tableName(command, table)
+	if err != nil {
+		return AreaRead3D{}, err
+	}
+	if err := checkNames(command, "column", columns...); err != nil {
+		return AreaRead3D{}, err
+	}
+	result, err := withSchema(ctx, s, name, func(schema *Schema) (AreaRead3D, error) {
+		if schema.Dims != 3 {
+			return AreaRead3D{}, requestErrorf(command, "table %s is not three-dimensional", name)
+		}
+		indexes, err := formColumns(schema, columns)
+		if err != nil {
+			return AreaRead3D{}, &staleSchemaError{err: err, local: true}
+		}
+		names := columnNames(schema, indexes)
+		clause := ""
+		if withSchemaVersion {
+			clause = " WITH SCHEMA"
+		}
+		var responseControl *areaResponseControl
+		reply, err := s.call(ctx, "GET AREA "+area+" FROM "+name+columnsClause(names)+clause, nil, areaReplyOptions{knownShape: true, withSchema: withSchemaVersion, response: &responseControl})
+		if err != nil {
+			if isStaleInvalidArgument(err) {
+				return AreaRead3D{}, &staleSchemaError{err: err}
+			}
+			return AreaRead3D{}, err
+		}
+		return decodeAreaResponse(responseControl, func() (AreaRead3D, error) {
+			var result AreaRead3D
+			if withSchemaVersion {
+				if reply.Kind != ReplyArray || len(reply.Array) < 2 {
+					return AreaRead3D{}, protocolErrorf(command, "invalid schema envelope")
+				}
+				version, ok := reply.Array[0].Uint64()
+				if !ok {
+					return AreaRead3D{}, protocolErrorf(command, "invalid schema version")
+				}
+				if version != schema.Version {
+					return AreaRead3D{}, &staleSchemaError{err: protocolErrorf(command, "schema version changed during read")}
+				}
+				result.SchemaVersion = version
+				reply = reply.Array[1]
+			}
+			if reply.Kind != ReplyArray {
+				return AreaRead3D{}, protocolErrorf(command, "expected an array of chunks")
+			}
+			if err := checkAreaDecodedCells(schema, indexes, len(reply.Array)); err != nil {
+				return AreaRead3D{}, err
+			}
+			result.Chunks = make([]AreaChunk3D, 0, len(reply.Array))
+			for _, item := range reply.Array {
+				if err := responseControl.checkpoint(); err != nil {
+					return AreaRead3D{}, err
+				}
+				if item.Kind != ReplyArray || len(item.Array) < 4 {
+					return AreaRead3D{}, protocolErrorf(command, "expected [cx, cy, cz, chunk] entries")
+				}
+				x, okX := item.Array[0].Int64()
+				y, okY := item.Array[1].Int64()
+				z, okZ := item.Array[2].Int64()
+				form, err := expectBulk(item.Array[3], command)
+				if !okX || !okY || !okZ || err != nil {
+					return AreaRead3D{}, protocolErrorf(command, "expected [cx, cy, cz, chunk] entries")
+				}
+				chunk, err := decodeAreaChunk(schema, form, names, 0, "")
+				if err != nil {
+					return AreaRead3D{}, err
+				}
+				result.Chunks = append(result.Chunks, AreaChunk3D{CX: x, CY: y, CZ: z, Chunk: chunk})
+			}
+			return result, nil
+		})
+	})
+	return result, annotate(command, err)
+}
+
+// Arg is a $n parameter of a condition or a computed value. The client
+// encodes Value with the type of Column, the column the parameter meets on the
+// server: a block column, or a chunk column written as "chunk.name". nil is
+// NULL.
+type Arg struct {
+	Column string
+	Value  any
+}
+
+// Condition is a CQL condition, such as "height > $1 AND kind = $2", with its
+// parameters: Args[0] is $1. See the server's CQL reference for the grammar.
+type Condition struct {
+	Text string
+	Args []Arg
+}
+
+// Where returns a [Condition] with the given parameters.
+func Where(text string, args ...Arg) *Condition {
+	return &Condition{Text: text, Args: args}
+}
+
+// Expr is a computed value in a [Client.SetBlock] record, such as
+// Expr("coins + $1"): the server evaluates it against the block as it is when
+// the write applies. Its $n parameters are the ones given with [WithArgs].
+type Expr string
+
+// If makes a block write apply only when condition holds for the block as it
+// is when the write applies. A false or NULL condition writes nothing and
+// fails with server code [CodeConditionFailed], whose metadata Current is
+// the chunk's version. Its $n parameters are the ones given with [WithArgs].
+// It excludes [IfVersion].
+func If(condition string) WriteOption {
+	return func(o *writeOptions) { o.condition = &condition }
+}
+
+// WithArgs gives the $n parameters of a block write's [If] condition and
+// [Expr] values: args[0] is $1. The written plain values are numbered after
+// them. Each $n appears once in the statement, so a value used twice is
+// passed as two arguments.
+func WithArgs(args ...Arg) WriteOption {
+	return func(o *writeOptions) { o.args = append(o.args, args...) }
+}
+
+// blockClause holds the suffix and parameters of a block or chunk write.
+type blockClause struct {
+	text    string
+	args    []Arg
+	publish *Message
+}
+
+func blockWriteClause(command string, opts []WriteOption) (blockClause, error) {
+	options := resolveWriteOptions(opts)
+	if err := validatePublish(command, options.publish); err != nil {
+		return blockClause{}, err
+	}
+	if options.ifAbsent {
+		return blockClause{}, requestErrorf(command, "IF ABSENT needs a chunk write without IF VERSION")
+	}
+	if options.condition != nil {
+		if options.ifVersion != nil {
+			return blockClause{}, requestErrorf(command, "IF VERSION and an IF condition exclude each other")
+		}
+		if strings.TrimSpace(*options.condition) == "" {
+			return blockClause{}, requestErrorf(command, "the IF condition is empty")
+		}
+		return blockClause{text: " IF " + *options.condition, args: options.args, publish: options.publish}, nil
+	}
+	clause, err := writeConditionClause(command, options, false)
+	return blockClause{text: clause, args: options.args, publish: options.publish}, err
+}
+
+// encodeArgs encodes parameters with the types of the columns they meet.
+func encodeArgs(command string, schema *Schema, args []Arg) ([][]byte, error) {
+	params := make([][]byte, 0, len(args))
+	for i, arg := range args {
+		var column Column
+		var ok bool
+		if name, chunk := strings.CutPrefix(arg.Column, "chunk."); chunk {
+			column, ok = schema.ChunkColumn(name)
+		} else {
+			column, ok = schema.Column(arg.Column)
+		}
+		if !ok {
+			return nil, &staleSchemaError{err: requestErrorf(command, "parameter $%d names column %q, which table %s does not have", i+1, arg.Column, schema.Table), local: true}
+		}
+		value, err := normalize(arg.Column, column.Type, arg.Value)
+		if err != nil {
+			return nil, err
+		}
+		var param []byte
+		if value != nil {
+			param = encodeNormalized(value)
+		}
+		params = append(params, param)
+	}
+	return params, nil
+}
+
+func conditionText(command string, where *Condition) (string, error) {
+	if where == nil {
+		return "", nil
+	}
+	if strings.TrimSpace(where.Text) == "" {
+		return "", requestErrorf(command, "the WHERE condition is empty")
+	}
+	return " WHERE " + where.Text, nil
+}
+
+func conditionArgs(where *Condition) []Arg {
+	if where == nil {
+		return nil
+	}
+	return where.Args
+}
+
+// txBlockClause is blockWriteClause for a transaction, which takes no IF
+// VERSION or IF ABSENT.
+func txBlockClause(command string, opts []WriteOption) (blockClause, error) {
+	options := resolveWriteOptions(opts)
+	if options.ifVersion != nil || options.ifAbsent {
+		return blockClause{}, requestErrorf(command, "a transaction takes no IfVersion or IfAbsent: COMMIT checks every chunk it read or wrote")
+	}
+	return blockWriteClause(command, opts)
+}
+
+// Returning asks a block write for the block (RETURNING): Old returns the
+// block before the write, else the block after it; DELETE always returns the
+// old block. Columns are the returned columns in order; empty returns every
+// column in schema order.
+type Returning struct {
+	Old     bool
+	Columns []string
+}
+
+// ReturnedRow is one block a RETURNING write returns. Z is zero in a
+// two-dimensional table.
+type ReturnedRow struct {
+	X, Y, Z int64
+	Values  Record
+}
+
+// WriteResult is the reply of a write with RETURNING. Applied is false when
+// [IfVersion] or [If] refused the write, which then changed nothing and
+// returned no rows. Version is the chunk's version after the write, or its
+// current version when refused. It is nil for a never-written chunk or a
+// chunk with staged changes inside a transaction.
+type WriteResult struct {
+	Applied bool
+	Version *uint64
+	Rows    []ReturnedRow
+}
+
+func (r Returning) clause(command string, isDelete bool) (string, error) {
+	text := " RETURNING "
+	if r.Old {
+		text += "OLD "
+	} else if isDelete {
+		return "", requestErrorf(command, "DELETE BLOCK returns the old block; set Returning.Old")
+	}
+	if len(r.Columns) == 0 {
+		return text + "*", nil
+	}
+	if err := checkNames(command, "column", r.Columns...); err != nil {
+		return "", err
+	}
+	if !r.Old && (r.Columns[0] == "old" || r.Columns[0] == "new") {
+		text += "NEW "
+	}
+	return text + strings.Join(r.Columns, ", "), nil
+}
+
+// SetBlockReturning is [Client.SetBlock] with RETURNING: a refused condition
+// or version returns Applied false instead of an error.
+func (c *Client) SetBlockReturning(ctx context.Context, table string, x, y int64, values Record, returning Returning, opts ...WriteOption) (WriteResult, error) {
+	return c.writeReturning(ctx, "SET BLOCK", table, x, y, nil, values, returning, opts)
+}
+
+// SetBlock3DReturning is [Client.SetBlockReturning] at three-axis coordinates.
+func (c *Client) SetBlock3DReturning(ctx context.Context, table string, x, y, z int64, values Record, returning Returning, opts ...WriteOption) (WriteResult, error) {
+	return c.writeReturning(ctx, "SET BLOCK", table, x, y, []int64{z}, values, returning, opts)
+}
+
+// DeleteBlockReturning is [Client.DeleteBlock] returning the deleted block;
+// returning.Old must be set.
+func (c *Client) DeleteBlockReturning(ctx context.Context, table string, x, y int64, returning Returning, opts ...WriteOption) (WriteResult, error) {
+	return c.writeReturning(ctx, "DELETE BLOCK", table, x, y, nil, nil, returning, opts)
+}
+
+// DeleteBlock3DReturning is [Client.DeleteBlockReturning] at three-axis coordinates.
+func (c *Client) DeleteBlock3DReturning(ctx context.Context, table string, x, y, z int64, returning Returning, opts ...WriteOption) (WriteResult, error) {
+	return c.writeReturning(ctx, "DELETE BLOCK", table, x, y, []int64{z}, nil, returning, opts)
+}
+
+func (c *Client) writeReturning(ctx context.Context, command, table string, x, y int64, z []int64, values Record, returning Returning, opts []WriteOption) (WriteResult, error) {
+	clause, err := blockWriteClause(command, opts)
+	if err != nil {
+		return WriteResult{}, err
+	}
+	return writeReturning(ctx, c, command, table, x, y, z, values, returning, clause)
+}
+
+// SetBlockReturning stages a block write and returns its requested row.
+func (tx *Tx) SetBlockReturning(ctx context.Context, table string, x, y int64, values Record, returning Returning, opts ...WriteOption) (WriteResult, error) {
+	return tx.writeReturning(ctx, "SET BLOCK", table, x, y, nil, values, returning, opts)
+}
+
+// SetBlock3DReturning is [Tx.SetBlockReturning] at three-axis coordinates.
+func (tx *Tx) SetBlock3DReturning(ctx context.Context, table string, x, y, z int64, values Record, returning Returning, opts ...WriteOption) (WriteResult, error) {
+	return tx.writeReturning(ctx, "SET BLOCK", table, x, y, []int64{z}, values, returning, opts)
+}
+
+// DeleteBlockReturning stages a deletion and returns its old row.
+// Set returning.Old to request that row.
+func (tx *Tx) DeleteBlockReturning(ctx context.Context, table string, x, y int64, returning Returning, opts ...WriteOption) (WriteResult, error) {
+	return tx.writeReturning(ctx, "DELETE BLOCK", table, x, y, nil, nil, returning, opts)
+}
+
+// DeleteBlock3DReturning is [Tx.DeleteBlockReturning] at three-axis coordinates.
+func (tx *Tx) DeleteBlock3DReturning(ctx context.Context, table string, x, y, z int64, returning Returning, opts ...WriteOption) (WriteResult, error) {
+	return tx.writeReturning(ctx, "DELETE BLOCK", table, x, y, []int64{z}, nil, returning, opts)
+}
+
+func (tx *Tx) writeReturning(ctx context.Context, command, table string, x, y int64, z []int64, values Record, returning Returning, opts []WriteOption) (WriteResult, error) {
+	clause, err := txBlockClause(command, opts)
+	if err != nil {
+		return WriteResult{}, err
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return writeReturning(ctx, tx, command, table, x, y, z, values, returning, clause)
+}
+
+func writeReturning(ctx context.Context, s session, command, table string, x, y int64, z []int64, values Record, returning Returning, clause blockClause) (WriteResult, error) {
+	text, err := returning.clause(command, command == "DELETE BLOCK")
+	if err != nil {
+		return WriteResult{}, err
+	}
+	clause.text += text
+	var reply Reply
+	if command == "SET BLOCK" {
+		reply, err = setBlock(ctx, s, table, x, y, values, clause, z...)
+	} else {
+		reply, err = deleteBlock(ctx, s, table, x, y, clause, z...)
+	}
+	if err != nil {
+		return WriteResult{}, err
+	}
+	name, err := s.tableName(command, table)
+	if err != nil {
+		return WriteResult{}, err
+	}
+	schema, _, err := s.schemaOf(ctx, name)
+	if err != nil {
+		return WriteResult{}, err
+	}
+	return parseWriteResult(command, schema, returning.Columns, reply)
+}
+
+func parseWriteResult(command string, schema *Schema, names []string, reply Reply) (WriteResult, error) {
+	bad := func(what string) (WriteResult, error) {
+		return WriteResult{}, protocolErrorf(command, "RETURNING reply: %s", what)
+	}
+	applied, okApplied := reply.Lookup("applied")
+	version, okVersion := reply.Lookup("version")
+	rows, okRows := reply.Lookup("rows")
+	if reply.Kind != ReplyMap || !okApplied || applied.Kind != ReplyBoolean || !okVersion || !okRows || rows.Kind != ReplyArray {
+		return bad("expected applied, version and rows")
+	}
+	result := WriteResult{Applied: applied.Bool, Rows: make([]ReturnedRow, 0, len(rows.Array))}
+	if version.Kind != ReplyNull {
+		n, ok := version.Uint64()
+		if !ok {
+			return bad("invalid version")
+		}
+		result.Version = &n
+	}
+	if !result.Applied && len(rows.Array) != 0 {
+		return bad("a refused write returned rows")
+	}
+	columns := schema.Columns
+	if len(names) != 0 {
+		columns = make([]Column, 0, len(names))
+		for _, name := range names {
+			column, ok := schema.Column(name)
+			if !ok {
+				return bad("unknown column " + name)
+			}
+			columns = append(columns, column)
+		}
+	}
+	dims := schema.Dims
+	if dims == 0 {
+		dims = 2
+	}
+	for _, item := range rows.Array {
+		if item.Kind != ReplyArray || len(item.Array) != dims+len(columns) {
+			return bad("a row does not match the columns")
+		}
+		var axes [3]int64
+		for i := range dims {
+			n, ok := item.Array[i].Int64()
+			if !ok {
+				return bad("invalid coordinate")
+			}
+			axes[i] = n
+		}
+		row := ReturnedRow{X: axes[0], Y: axes[1], Z: axes[2], Values: make(Record, len(columns))}
+		for i, column := range columns {
+			value, err := decodeValue(column.Type, item.Array[dims+i])
+			if err != nil {
+				return WriteResult{}, annotate(command, err)
+			}
+			row.Values[column.Name] = value
+		}
+		result.Rows = append(result.Rows, row)
+	}
+	return result, nil
+}
+
+// SetBlockReturning runs [Client.SetBlockReturning] on a leased client.
+func (p *Pool) SetBlockReturning(ctx context.Context, table string, x, y int64, values Record, returning Returning, opts ...WriteOption) (WriteResult, error) {
+	return withPooledTableClient(ctx, p, table, func(ctx context.Context, c *Client) (WriteResult, error) {
+		return c.SetBlockReturning(ctx, table, x, y, values, returning, opts...)
+	})
+}
+
+// SetBlock3DReturning runs [Client.SetBlock3DReturning] on a leased client.
+func (p *Pool) SetBlock3DReturning(ctx context.Context, table string, x, y, z int64, values Record, returning Returning, opts ...WriteOption) (WriteResult, error) {
+	return withPooledTableClient(ctx, p, table, func(ctx context.Context, c *Client) (WriteResult, error) {
+		return c.SetBlock3DReturning(ctx, table, x, y, z, values, returning, opts...)
+	})
+}
+
+// DeleteBlockReturning runs [Client.DeleteBlockReturning] on a leased client.
+func (p *Pool) DeleteBlockReturning(ctx context.Context, table string, x, y int64, returning Returning, opts ...WriteOption) (WriteResult, error) {
+	return withPooledTableClient(ctx, p, table, func(ctx context.Context, c *Client) (WriteResult, error) {
+		return c.DeleteBlockReturning(ctx, table, x, y, returning, opts...)
+	})
+}
+
+// DeleteBlock3DReturning runs [Client.DeleteBlock3DReturning] on a leased client.
+func (p *Pool) DeleteBlock3DReturning(ctx context.Context, table string, x, y, z int64, returning Returning, opts ...WriteOption) (WriteResult, error) {
+	return withPooledTableClient(ctx, p, table, func(ctx context.Context, c *Client) (WriteResult, error) {
+		return c.DeleteBlock3DReturning(ctx, table, x, y, z, returning, opts...)
+	})
 }

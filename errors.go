@@ -4,9 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	neturl "net/url"
 	"strconv"
 	"strings"
+
+	"github.com/chunkdb/chunkdb-go/v2/internal/wire"
 )
 
 // Phase identifies the stage of an operation that produced an [Error].
@@ -390,7 +391,7 @@ func serverError(phase Phase, command, code, message string) *Error {
 func replyError(phase Phase, command string, reply Reply) error {
 	keys := reply.Keys
 	if keys == nil {
-		keys, reply.Message = parseErrorKeys(reply.Message)
+		keys, reply.Message = wire.ParseErrorKeys(reply.Message)
 	}
 	base := serverError(phase, command, reply.Code, reply.Message)
 	base.ServerKeys = maps.Clone(keys)
@@ -551,16 +552,27 @@ func terminalErrorReply(command, code, reason string, keyed bool) bool {
 }
 
 func terminalReply(command string, reply Reply) bool {
-	if reply.Kind == ReplyError {
-		reason, keyed := reply.Keys["reason"]
-		return terminalErrorReply(command, reply.Code, reason, keyed)
+	if reply.Kind != ReplyError {
+		return false
 	}
-	if command == "KILL" && reply.Kind == ReplyMap {
-		reason, _ := reply.Lookup("reason")
-		killed, _ := reply.Lookup("killed")
-		return reason.Kind == ReplyBulk && string(reason.Bulk) == "self_kill" && killed.Kind == ReplyBoolean && killed.Bool
+	reason, keyed := reply.Keys["reason"]
+	if terminalErrorReply(command, reply.Code, reason, keyed) {
+		return true
 	}
-	return false
+	if reply.Code != CodeInvalidArgument || (keyed && reason != "invalid_argument") {
+		return false
+	}
+	// Older servers close on this exact aggregate input limit diagnostic.
+	limit, ok := strings.CutPrefix(reply.Message, "the parameters of one statement take at most ")
+	if !ok {
+		return false
+	}
+	limit, ok = strings.CutSuffix(limit, " bytes together")
+	if !ok {
+		return false
+	}
+	_, err := strconv.ParseUint(limit, 10, 64)
+	return err == nil
 }
 
 // errNotExecuted is the cause of the error of requests pipelined behind a
@@ -610,24 +622,6 @@ func closedError(command string) *Error {
 func IsCode(err error, code string) bool {
 	var typed *Error
 	return errors.As(err, &typed) && typed.ServerCode == code
-}
-
-// parseErrorKeys stops at the first non-key token, retaining free text verbatim.
-func parseErrorKeys(message string) (map[string]string, string) {
-	keys := make(map[string]string)
-	for message != "" {
-		token, rest, _ := strings.Cut(message, " ")
-		key, value, found := strings.Cut(token, "=")
-		if !found || key == "" {
-			break
-		}
-		if decoded, err := neturl.PathUnescape(value); err == nil {
-			value = decoded
-		}
-		keys[key] = value
-		message = strings.TrimLeft(rest, " ")
-	}
-	return keys, message
 }
 
 func errorMetadata(keys map[string]string) ErrorMetadata {

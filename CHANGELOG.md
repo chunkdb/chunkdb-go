@@ -34,6 +34,7 @@ uses protocol 3 (CQL); see the engine's
 
 ### Changed
 - Preserve terminal replies and known unexecuted outcomes across socket teardown and deadlines. Early handshake refusals retain their server code. Typed requests discard stale schemas after closing PROTOCOL replies, and malformed permission scope leaves the original server error available (chunkdb/chunkdb#353).
+- Preserve known unexecuted outcomes behind self-KILL and older servers' aggregate parameter limit refusals (chunkdb/chunkdb#353).
 - Refresh stale schema once for an unpinned scan, accept appended scan entry fields, and keep `AllChunks` in one table epoch. In-flight DESCRIBE replies cannot undo cache invalidation after table changes or migrations (chunkdb/chunkdb#353).
 - Report slot ACK quota refusals through `Watch.Next` and keep the watch open (chunkdb/chunkdb#353).
 - A SET BLOCK RETURNING projection starting with a column named `old` or `new` sends the explicit `NEW` selector (chunkdb/chunkdb#151).
@@ -49,7 +50,7 @@ uses protocol 3 (CQL); see the engine's
 - An out-of-range integer or `f32` value error names the range of the column type.
 
 ### Documentation
-- Follow the server's rights: `Status` needs MONITOR or ADMIN on `*`, backups take BACKUP or MANAGES USERS, SHOW MIGRATIONS lists the records within your rights, MONITOR lists every connection and REPLICATION gates no statement; `RATE_LIMITED` also names `auth_ban`, and `RESYNC_REQUIRED` after COMPACT TOMBSTONES answers scans with `Since` (chunkdb/chunkdb#151).
+- `Status` needs MONITOR or ADMIN on `*`. Backups take BACKUP or MANAGES USERS. SHOW MIGRATIONS lists the records within your rights. MONITOR lists every connection. When authentication is enabled, APPLY and follower table creation require REPLICATION. `RATE_LIMITED` also names `auth_ban`. `RESYNC_REQUIRED` after COMPACT TOMBSTONES answers scans with `Since` (chunkdb/chunkdb#151).
 - CONNECTIONS.md: a TLS proxy that opens its own TLS connection to the server gets `AUTH_FAILED` with reason `channel_binding`, and one that forwards plain TCP gets `INVALID_ARGUMENT`. (#40)
 - The README runs the world example with `go run github.com/chunkdb/chunkdb-go/v2/examples/world@latest`, without a clone, and shows its `Migrate` call.
 - A runnable `examples/journal` stores every slot change and schema description in a synced file before acknowledging it, and resumes after the last stored change without duplicates.
