@@ -200,6 +200,13 @@ func TestClientServerInfo(t *testing.T) {
 	}
 
 	want := ServerInfo{
+		ConnectionID: 1, Features: []string{"protocol_foundation"}, IdleTimeoutMS: 60000,
+		Options: map[string]Reply{}, NotApplied: map[string]string{},
+		Limits: ServerLimits{
+			MaxAreaChunks: 256, MaxAreaResponseBytes: 64 << 20,
+			TxnMaxWrittenChunks: 64, TxnMaxReadChunks: 1024, MaxWatches: 64,
+			MaxReturningRows: 65536, MaxExpressionNodes: 256,
+		},
 		Protocol: 3, ServerVersion: "test", MaxLineBytes: 65536, MaxParameters: 65535,
 		MaxAreaChunks: 256, MaxResponseBytes: 64 << 20, MaxScanLimit: 1024,
 	}
