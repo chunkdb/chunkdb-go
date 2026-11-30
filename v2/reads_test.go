@@ -250,7 +250,13 @@ func TestAreaAggregateDecodedCells(t *testing.T) {
 		columns[i] = testfixture.FakeColumn(int64(i+1), fmt.Sprintf("v%d", i), "text(1)", true, false, testfixture.RespNull)
 	}
 	description := strings.Replace(fakeserver.DescribeReply("space", 1, columns), testfixture.RespArray(testfixture.RespInt(2), testfixture.RespInt(2)), testfixture.RespArray(testfixture.RespInt(1024), testfixture.RespInt(1)), 1)
-	form := chunkform.Form{Header: chunkform.Header{Schema: 1, Version: 1}, sections: []chunkform.Section{Kind: {Kind: chunkform.Presence, Body: make([]byte, 128)}, Body: {Kind: chunkform.BlockSpans, Body: make([]byte, 4)}}}
+	form := chunkform.Form{
+		Header: chunkform.Header{Schema: 1, Version: 1},
+		Sections: []chunkform.Section{
+			{Kind: chunkform.Presence, Body: make([]byte, 128)},
+			{Kind: chunkform.BlockSpans, Body: make([]byte, 4)},
+		},
+	}
 	full, err := serializeSectionedForm(form, math.MaxUint32)
 	if err != nil {
 		t.Fatal(err)

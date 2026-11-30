@@ -502,7 +502,7 @@ func loginCapped(t *testing.T, opts Options, maxVersion uint16) (string, error) 
 		t.Fatalf("tlsConfig: %v", err)
 	}
 	config.MaxVersion = maxVersion
-	netConn, err := tls.Dial("tcp", client.opts.Uri.Address(), config)
+	netConn, err := tls.Dial("tcp", client.opts.uri.Address(), config)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}

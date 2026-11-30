@@ -69,7 +69,7 @@ func TestSectionedFormGoldenAndBounds(t *testing.T) {
 		{0, 'X'}, {4, 2}, {6, 4}, {16, 0}, {32, 65}, {34, 1}, {38, 1}, {40, 71}, {40, 73}, {44, 255}, {48, 1}, {52, 72}, {56, 0},
 	} {
 		bad := bytes.Clone(data)
-		bad[change.at] = change.Value
+		bad[change.at] = change.value
 		if _, err := Parse(bad, math.MaxUint32, false); err == nil {
 			t.Fatalf("accepted corruption at %d", change.at)
 		}

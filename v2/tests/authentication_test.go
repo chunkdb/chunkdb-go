@@ -282,7 +282,7 @@ func TestURIString(t *testing.T) {
 
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			if got := testCase.Uri.String(); got != testCase.want {
+			if got := testCase.uri.String(); got != testCase.want {
 				t.Fatalf("got %q, want %q", got, testCase.want)
 			}
 		})

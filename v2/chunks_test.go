@@ -111,7 +111,13 @@ func TestSectionedDenseDecodedCellsAreBounded(t *testing.T) {
 	for i := range 513 {
 		schema.Columns = append(schema.Columns, Column{ID: uint32(i + 1), Name: fmt.Sprintf("v%d", i), Type: TypeText(8), Null: true})
 	}
-	form := chunkform.Form{Header: chunkform.Header{Schema: 1, Version: 1}, sections: []chunkform.Section{Kind: {Kind: chunkform.Presence, Body: make([]byte, 1024)}, Body: {Kind: chunkform.BlockSpans, Body: make([]byte, 4)}}}
+	form := chunkform.Form{
+		Header: chunkform.Header{Schema: 1, Version: 1},
+		Sections: []chunkform.Section{
+			{Kind: chunkform.Presence, Body: make([]byte, 1024)},
+			{Kind: chunkform.BlockSpans, Body: make([]byte, 4)},
+		},
+	}
 	data, err := serializeSectionedForm(form, math.MaxUint32)
 	if err != nil {
 		t.Fatal(err)

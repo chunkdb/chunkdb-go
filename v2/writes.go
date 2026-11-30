@@ -2,9 +2,9 @@ package chunkdb
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"maps"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
