@@ -32,6 +32,7 @@ type PoolOptions struct {
 // client keeps its own schema cache. A Pool is safe for concurrent use.
 type Pool struct {
 	clientOpts     Options
+	routed         bool
 	maxConnections int
 	acquireTimeout time.Duration
 
@@ -74,6 +75,7 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 
 	pool := &Pool{
 		clientOpts:     opts.Options,
+		routed:         len(resolved.addresses) != 0,
 		maxConnections: opts.MaxConnections,
 		acquireTimeout: resolveTimeout(acquireTimeout),
 		idle:           make(chan *Client, opts.MaxConnections),

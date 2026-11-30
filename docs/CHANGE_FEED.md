@@ -68,6 +68,7 @@ Lookup or decoding failures end the stream, including unavailable schemas with `
 When DESCRIBE provides an epoch, cached layouts are bound to that epoch and schema version.
 A mismatched fallback description ends decoding with `ErrProtocol`; resume or rebuild state.
 User is nil for anonymous writes; `ChunkOffset` represents coordinates outside int64.
+`ChangeEvent.Tag` and `ChunksEvent.Tag` contain the commit's tag bytes. A nil slice means there was no tag. An explicit empty tag is a non-nil, zero-length slice. See [Write tags](DATA.md#write-tags).
 Close drains within CommandTimeout, using five seconds when that timeout is disabled.
 
 See [Change feed](https://github.com/chunkdb/chunkdb/blob/main/docs/CHANGE_FEED.md) for resynchronization and slot recovery.
@@ -116,4 +117,4 @@ The current single-table replication commit has the wire shape below. Its last t
 [replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]
 ```
 
-Start capture before taking your initial backup so the server can retain changes around its cut. For a compatible follower, pass `event.ApplyBytes()` from a `ReplicationEvent` to `Apply`, and pass a progress position to `ApplyProgress`. Schema, collection and compaction events need separate handling because APPLY accepts only commit and progress pushes. See the [server replication reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#watch-replication).
+Start capture before taking your initial backup so the server can retain changes around its cut. For a compatible follower, pass `event.ApplyBytes()` from a `ReplicationEvent` to `Apply`, and pass a progress position to `ApplyProgress`. Schema, collection and compaction events need separate handling because APPLY accepts only commit and progress pushes. See the [server replication reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/watch-replication.md).

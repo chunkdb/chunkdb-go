@@ -4,7 +4,7 @@ A catalog watch delivers changes to tables, users and slots, so a tool can keep 
 
 Use `ctx` and a connected `client` from [Connections](CONNECTIONS.md).
 
-`WatchCatalog` streams changes to tables, columns, CHECK constraints, users, grants and slots (WATCH CATALOG).
+`WatchCatalog` streams changes to tables, columns, CHECK constraints, indexes, users, grants and slots (WATCH CATALOG).
 It needs MONITOR or ADMIN on `*`, and a server that reports `info.Supports("watch_catalog")`; otherwise it returns `ErrProtocol` before sending WATCH.
 
 ```go
@@ -46,7 +46,8 @@ for {
 - On `ResyncEvent`, discard your catalog and rebuild it from the next snapshot.
 - Users, grants and slot owners appear only with MANAGES USERS. `CatalogEvent.User` is nil in snapshots.
 - `RenameTable` arrives as a drop and a create. `SwapTables` arrives as an alter of both names. Dropping or renaming a table also produces user updates for visible grants that were removed or moved.
+- `CreateIndex` and `DropIndex` arrive as a table `alter` with the current `Schema.Indexes` list.
 - Save the position of the last event or progress you processed and pass it to `WatchCatalogAfter`. With the directory’s `catalog_revision` feature, the current position survives restart. If the epoch changed or the server lost the requested history, it sends a resync and a fresh catalog. This also applies to positions saved before the server added slot channel filters.
 - A catalog watch has no slot, so `Ack` is refused.
 
-See [WATCH CATALOG](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#watch-catalog) for the event contents.
+See [WATCH CATALOG](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/watch-catalog.md) for the event contents.

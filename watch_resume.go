@@ -34,6 +34,10 @@ func (c *Client) newWatch(table, slot, feature string) *Watch {
 		client.opts.table = table
 		client.opts.uri.Path = "/" + table
 	}
+	return newWatchOn(client, table, slot, feature)
+}
+
+func newWatchOn(client *Client, table, slot, feature string) *Watch {
 	w := &Watch{
 		client: client, table: table, slot: slot,
 		catalog: feature == "watch_catalog", replication: feature == "replication_watch",
@@ -43,33 +47,41 @@ func (c *Client) newWatch(table, slot, feature string) *Watch {
 	return w
 }
 
-func (w *Watch) attach(ctx context.Context, cn *conn, statement, feature string) (Position, error) {
+func (w *Watch) attach(ctx context.Context, cn *conn, statement, feature string) (Position, *watchSubscription, error) {
 	const command = "WATCH"
 	if feature != "" && !cn.info.Supports(feature) {
-		return Position{}, requestErrorf(command, "the server does not support %s", feature)
+		return Position{}, nil, requestErrorf(command, "the server does not support %s", feature)
 	}
 	if err := checkLimits(cn.info, command, statement, nil); err != nil {
-		return Position{}, err
+		return Position{}, nil, err
 	}
 	subscription := &watchSubscription{Watch: w, pushes: make(chan Reply), done: make(chan struct{})}
 	cn.mu.Lock()
 	if cn.failed {
 		err := cn.termErr
 		cn.mu.Unlock()
-		return Position{}, err
+		return Position{}, nil, err
 	}
 	cn.watch = subscription
+	cn.watchStarted = false
 	cn.mu.Unlock()
 	reply, err := w.client.execOn(ctx, cn, command, statement, nil)
 	if err != nil {
-		return Position{}, err
+		return Position{}, nil, err
 	}
-	return parsePositionMap(reply)
+	start, err := parsePositionMap(reply)
+	if err != nil {
+		return Position{}, nil, err
+	}
+	if w.member {
+		w.assignment, err = parseSlotAssignment(reply)
+	}
+	return start, subscription, err
 }
 
 // Publish the accepted subscription only after validating its resume state.
-func (w *Watch) useSubscription(cn *conn) {
-	w.conn, w.pushes, w.done = cn, cn.watch.pushes, cn.watch.done
+func (w *Watch) useSubscription(cn *conn, subscription *watchSubscription) {
+	w.conn, w.pushes, w.done = cn, subscription.pushes, subscription.done
 }
 
 func (w *Watch) describeOn(ctx context.Context, cn *conn) (*Schema, error) {
@@ -273,7 +285,7 @@ func (w *Watch) reattach(ctx context.Context, position Position) (err error) {
 		return err
 	}
 	statement := w.resume.prefix + w.resume.areas + columns + w.resume.suffix
-	start, err := w.attach(ctx, cn, watchAfter(statement, &position), w.resume.feature)
+	start, subscription, err := w.attach(ctx, cn, watchAfter(statement, &position), w.resume.feature)
 	if err != nil {
 		return err
 	}
@@ -296,7 +308,7 @@ func (w *Watch) reattach(ctx context.Context, position Position) (err error) {
 		}
 		w.cacheSchema(projected)
 	}
-	w.useSubscription(cn)
+	w.useSubscription(cn, subscription)
 	if w.slot != "" {
 		w.ackMu.Lock()
 		if start.Epoch != w.delivered.Epoch {

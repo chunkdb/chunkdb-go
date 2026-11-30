@@ -148,12 +148,16 @@ func (r Reply) BigInt() (*big.Int, bool) {
 // string key.
 func (r Reply) Lookup(key string) (Reply, bool) {
 	for _, entry := range r.Map {
-		if (entry.Key.Kind == ReplyBulk && string(entry.Key.Bulk) == key) ||
-			(entry.Key.Kind == ReplySimple && entry.Key.Text == key) {
+		if replyKeyIs(entry.Key, key) {
 			return entry.Value, true
 		}
 	}
 	return Reply{}, false
+}
+
+func replyKeyIs(reply Reply, key string) bool {
+	return (reply.Kind == ReplyBulk && string(reply.Bulk) == key) ||
+		(reply.Kind == ReplySimple && reply.Text == key)
 }
 
 // integerReply builds a [ReplyInteger].
@@ -356,8 +360,10 @@ func readReplyAtLimited(r *bufio.Reader, depth int, budget *replyBudget, shape r
 				return Reply{}, err
 			}
 			child := replyShapeNone
-			if shape == replyShapePage && ((key.Kind == ReplyBulk && string(key.Bulk) == "chunks") || (key.Kind == ReplySimple && key.Text == "chunks")) {
+			if shape == replyShapePage && replyKeyIs(key, "chunks") {
 				child = replyShapeRows
+			} else if shape == replyShapeLookup && replyKeyIs(key, "rows") {
+				child = replyShapeLookupRows
 			}
 			value, err := readReplyAtLimited(r, depth+1, budget, child)
 			if err != nil {
@@ -436,6 +442,7 @@ type areaReplyOptions struct {
 	page       bool
 	withSchema bool
 	limit      uint64
+	lookupRows uint64
 }
 
 type areaReplyLimits struct {
@@ -451,6 +458,8 @@ const (
 	replyShapeRows
 	replyShapePage
 	replyShapeSchema
+	replyShapeLookup
+	replyShapeLookupRows
 )
 
 type replyBudget struct {
@@ -472,6 +481,9 @@ func (b *replyBudget) consume(count uint64) error {
 }
 
 func (b *replyBudget) aggregate(count uint64, pairs bool, shape replyShape) error {
+	if shape == replyShapeLookupRows && !pairs && count > b.limits.lookupRows {
+		return protocolErrorf("GET BLOCKS", "lookup row count exceeds the %d-row limit", b.limits.lookupRows)
+	}
 	if shape == replyShapeRows && count > b.limits.maxChunks {
 		return b.exceed("chunk array cardinality")
 	}
@@ -529,7 +541,9 @@ func readReplyLimited(reader *bufio.Reader, limits *areaReplyLimits) (Reply, err
 	}
 	budget := &replyBudget{limits: *limits, remaining: limits.maxBytes, slots: (64 * 1024 * 1024) / uint64(unsafe.Sizeof(Reply{}))}
 	shape := replyShapeNone
-	if limits.knownShape {
+	if limits.lookupRows != 0 {
+		shape = replyShapeLookup
+	} else if limits.knownShape {
 		shape = replyShapeRows
 		if limits.page {
 			shape = replyShapePage

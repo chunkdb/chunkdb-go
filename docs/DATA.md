@@ -34,7 +34,7 @@ conditional write: applied
 - `SetBlock` changes supplied columns; new blocks use schema defaults, NULL, or zero values.
 - A version identifies a chunk's state for conditional writes; compare it for equality.
 - `IfVersion` checks the whole chunk, including other blocks; rejection returns `VersionMismatchError`.
-- Re-read the chunk before retrying a conditional write after RESTORE TABLE, SWAP TABLES or RENAME TO. These operations can invalidate versions read under the affected names, even when the catalog statement reports an error.
+- Re-read the chunk before retrying a conditional write after RESTORE TABLE, SWAP TABLES, RENAME TO or PROMOTE TABLE. These operations can invalidate versions read under the affected names, even when the catalog statement reports an error.
 - `DeleteBlock` removes a block and returns the new chunk version.
 
 ## Conditions and computed values
@@ -64,7 +64,7 @@ tile raised
 tile is already at the limit
 ```
 
-- `Expr` values and `If` conditions are evaluated by the server against the block as it is when the write applies; see the server's [Expressions](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/EXPRESSIONS.md) reference.
+- `Expr` values and `If` conditions are evaluated by the server against the block as it is when the write applies. See the server's [Expressions reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/expressions/expressions.md).
 - `WithArgs` gives the `$n` parameters: the first `Arg` is `$1`; plain record values are numbered after them.
 - Each `$n` appears once in the statement; to use a value twice, pass it as two arguments.
 - Each `Arg` is encoded with the type of its `Column`, the column it meets on the server; name a chunk column as `chunk.name`.
@@ -74,6 +74,47 @@ tile is already at the limit
 - `DeleteBlock`, the 3D writes and `Tx` block writes take `If` and `WithArgs` too; a transaction refuses `IfVersion`.
 - `Expr` is taken only as a `SetBlock` value; chunk forms, chunk columns and arguments refuse it.
 - `SetBlockReturning` and `DeleteBlockReturning` add RETURNING: a `WriteResult` with `Applied`, the chunk `Version` and the returned rows; a refused condition or version returns `Applied` false instead of an error. `Returning{Old: true}` returns the block before the write, which DELETE requires.
+
+## Write tags
+
+Pass `chunkdb.WithTag([]byte("import-42"))` to a block or chunk write to attach up to 256 bytes to its change event. It overrides the connection's `default_tag`. Use `WithTag(nil)` for an explicit empty tag. An administrator activates `write_tags` before using it. See [Write tags](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/write-tags.md).
+
+Use [TxTag](TRANSACTIONS.md#write-tags) to tag a transaction.
+
+## Find blocks by value
+
+To create an index, an administrator first enables `secondary_indexes` with `EnableFeature`. Use `CreateIndex(ctx, "world_go", "by_tile", "tile", chunkdb.IfNotExists)` to index one fixed-width block column. `Schema.Indexes` lists definitions. Use `DropIndex(ctx, "world_go", "by_tile", chunkdb.IfExists)` to remove the index. See [Secondary indexes](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/tables/secondary-indexes.md).
+
+```go
+tileType, err := chunkdb.ParseColumnType("u8")
+if err != nil {
+	log.Fatal(err)
+}
+tile, err := chunkdb.EncodeValue(tileType, 3)
+if err != nil {
+	log.Fatal(err)
+}
+opts := chunkdb.BlockLookupOptions{Limit: 100, Dims: 2}
+for {
+	page, err := client.GetBlocksWhereRaw(ctx, "world_go", "tile = $1", [][]byte{tile}, opts, "label")
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, row := range page.Rows {
+		x, _ := row[0].Int64()
+		y, _ := row[1].Int64()
+		fmt.Println(x, y, string(row[2].Bulk))
+	}
+	if !page.More {
+		break
+	}
+	opts.After = page.After
+}
+```
+
+`GetBlocksWhereRaw` needs the `block_value_lookup` capability. Each row contains absolute coordinates followed by the projected values as RESP replies. The server's page carries no schema identity. Pass parameter frames encoded for the intended types and interpret the values according to your application's schema. Set `Dims: 3` to validate three coordinate fields.
+
+Continue while `More` is true, even on an empty page. Keep the filter, arguments and projection the same. When the query needs a scan, set `BlockLookupOptions.AllowScan` on each page. Transactions and read-only servers need that permission. If an indexed continuation returns `INVALID_ARGUMENT reason=index_unavailable` after an index is dropped or becomes unusable, clear `After` and restart from the first page with `AllowScan: true`. See [Find blocks by value](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/blocks/block-value-lookups.md).
 
 ## Chunks and areas
 
@@ -119,7 +160,7 @@ chunks: 1
 `Scale` and `Reduction` in the page options read each chunk downsampled, as `GET AREA ... SCALE k USING`: every `Scale` blocks on each axis become one sample, and `ReduceMax`, `ReduceMin`, `ReduceMode`, `ReduceFirst` or `ReduceAny` picks its values from the group's present blocks.
 A downsampled `Chunk` has `Scale` and `Reduction` set and `Width`, `Height` and `Depth` counted in samples; `Scale` must divide every chunk side, the server must offer `area_scale`, and `SetChunk` refuses such a chunk.
 For a raw GET AREA SCALE reply from `Do`, pass each form's bytes, the source schema and any projected column names to `DecodeScaledChunk(schema, form, columns...)`.
-See the server's [downsampled areas](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/CHUNKS.md#downsampled-areas) for the reductions' column types and NULL handling.
+See the server's [downsampled areas](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/downsampled-areas.md) for the reductions' column types and NULL handling.
 Client, Pool and Tx expose these methods and require the advertised `area_paging` feature.
 Each page contains `Chunks`, `SchemaVersion`, `More` and `After`; pass its cursor with the same selector and projection to continue.
 Limit zero uses the negotiated maximum.
@@ -233,6 +274,7 @@ Where and Blocks keep only matching blocks. Continue from the returned After whi
 With Since, these filters need WithData, and a changed chunk inside the selection without a matching block reports Deleted.
 
 Use `GetBlocksPage` or `GetBlocksPage3D` to clip the returned forms to an inclusive range of block coordinates. Their limits count chunks and their cursors use chunk coordinates. Set `AreaPageOptions.Where` or `AreaPageOptions3D.Where` to filter blocks in any GET AREA or GET BLOCKS page. For aggregates over a block range, use `ChunkSelector.Blocks` or `Blocks3D`.
+For rectangular GET BLOCKS with `Where`, set `AllowScan` to permit a coordinate scan when an index cannot serve the page. Use the HELLO option `block_value_lookup=true` to require explicit scan permission for filtered rectangles over 16 chunks. See [Chunk and area statements](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/chunk-statements.md#arguments).
 Ordinary scans omit tombstones, while GET CHUNK still returns their retained empty form and version.
 The client refreshes schemas after its own table changes and when a typed write detects stale column sizes.
 `SetChunk` re-encodes once after a schema mismatch; `SetChunkRaw` returns `SchemaMismatchError`.

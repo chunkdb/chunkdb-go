@@ -61,5 +61,5 @@ A revision orders committed changes within a table's change feed.
 - [Connections](docs/CONNECTIONS.md): authentication, TLS, channel binding, pooling, timeouts, and errors.
 
 The [package reference](https://pkg.go.dev/github.com/chunkdb/chunkdb-go/v2) lists exported methods and types.
-See [CQL](https://github.com/chunkdb/chunkdb/blob/main/docs/CQL.md) for statements sent through `Do`.
+See [CQL statement families](https://github.com/chunkdb/chunkdb/blob/main/docs/cql/statement-families.md) for statements sent through `Do`.
 See [Compatibility](https://github.com/chunkdb/chunkdb/blob/main/docs/COMPATIBILITY.md) for supported server and data formats.
