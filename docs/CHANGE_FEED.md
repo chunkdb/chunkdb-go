@@ -4,8 +4,8 @@ A watch delivers committed changes while your ordinary requests continue on anot
 Close each watch yourself; closing its Client or Pool leaves it open.
 
 Use `ctx` and a connected `client` from [Connections](CONNECTIONS.md).
-Run the [world example](../examples/world/main.go) first to create `world_go`.
-Imports are in the [checked examples](../example_test.go).
+Run the [world example](../v2/examples/world/main.go) first to create `world_go`.
+Imports are in the [checked examples](../v2/example_test.go).
 
 ## Live changes
 

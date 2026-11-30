@@ -2,7 +2,7 @@
 
 A slot retains changes for a named consumer across disconnections.
 Use `ctx` and an administrator `client` from [Connections](CONNECTIONS.md).
-Run the [world example](../examples/world/main.go) first; imports are in the [checked examples](../example_test.go).
+Run the [world example](../v2/examples/world/main.go) first; imports are in the [checked examples](../v2/example_test.go).
 
 <!-- go-example: ExampleClient_CreateSlot -->
 ```go

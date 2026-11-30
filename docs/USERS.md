@@ -4,8 +4,8 @@ Create a user and grant access to one table.
 You need an administrator who can manage users and grant rights on that table.
 
 Use `ctx` and a connected `client` from [Connections](CONNECTIONS.md).
-Run the [world example](../examples/world/main.go) first to create `world_go`.
-Imports are in the [checked examples](../example_test.go).
+Run the [world example](../v2/examples/world/main.go) first to create `world_go`.
+Imports are in the [checked examples](../v2/example_test.go).
 
 <!-- go-example: ExampleClient_CreateUser -->
 ```go

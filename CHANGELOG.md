@@ -44,6 +44,8 @@ uses protocol 3 (CQL); see the engine's
 - `SlotOptions.Owner` creates a slot for a named user with `CREATE SLOT ... OWNER`, and `Slot.Owner` reports the owner from SHOW SLOTS when the server shows it.
 
 ### Changed
+- Move the v2 Go module under `v2/` and group client source files by subject. The import path stays `github.com/chunkdb/chunkdb-go/v2` (chunkdb/chunkdb#151).
+- Define `Reply`, `ReplyKind`, and `MapEntry` in the internal wire package and expose them as public aliases. The [Connections guide](docs/CONNECTIONS.md) shows how to retain the previous gob registration names (chunkdb/chunkdb#151).
 - Preserve terminal replies and known unexecuted outcomes across socket teardown and deadlines. Early handshake refusals retain their server code. Typed requests discard stale schemas after closing PROTOCOL replies, and malformed permission scope leaves the original server error available (chunkdb/chunkdb#353).
 - Classify permission scope, conflict reasons, and connection closure from structured replies. Recognize self-KILL and statement parameter limits and expose the underlying login or slot reason when the closing reason wraps it (chunkdb/chunkdb#151).
 - Accept unknown trailing fields on replication pushes while validating the current single-table fields (chunkdb/chunkdb#151).
