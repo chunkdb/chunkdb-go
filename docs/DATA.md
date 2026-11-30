@@ -5,7 +5,7 @@ A chunk groups a fixed rectangle or three-dimensional box of blocks.
 An area selects a rectangle, box, or radius of chunk coordinates.
 
 Use `ctx` and a connected `client` from [Connections](CONNECTIONS.md).
-Run the [world example](../examples/world/main.go) first to create `world_go`.
+Run the [world example](../v2/examples/world/main.go) first to create `world_go`.
 
 <!-- go-example: ExampleClient_SetBlock -->
 ```go

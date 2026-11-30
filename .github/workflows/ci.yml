@@ -12,19 +12,27 @@ jobs:
   build-test:
     name: Build and Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      CHUNKDB_GO_REQUIRE_CHECKOUT_DOCS: "1"
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
 
+    defaults:
+      run:
+        working-directory: v2
+
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version-file: v2/go.mod
           cache: false
 
       - name: Format check
@@ -47,9 +55,50 @@ jobs:
       - name: Build
         run: go build ./...
 
+      - name: Check module and example from a clean consumer
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          smoke() (
+            version="$1"
+            consumer=$(mktemp -d)
+            cd "$consumer"
+            export GOWORK=off GOMODCACHE="$consumer/modcache"
+            module=github.com/chunkdb/chunkdb-go/v2
+            go mod init example.com/chunkdb-consumer
+            go get "$module@$version"
+            if output=$(CHUNKDB_URI= go run "$module/examples/world@$version" 2>&1); then
+              echo "world example unexpectedly ran without a server URI"
+              exit 1
+            fi
+            printf '%s\n' "$output"
+            grep -Fq 'set CHUNKDB_URI to your server URI' <<< "$output"
+
+            if [ "$version" != latest ]; then
+              archive=$(go list -m -f '{{.Dir}}' "$module")
+              cd "$archive"
+              CHUNKDB_GO_REQUIRE_CHECKOUT_DOCS=0 go test -count=1 -v \
+                -run '^(TestWorldReadmeSnippet|TestIntegrationWorldExample|TestIntegrationDocumentationExamples|TestDocumentationExamplesAreDiscoverable)$' ./internal/integration
+            fi
+          )
+
+          # Fetch the exact checkout through Go's VCS and module archive path.
+          # The PR merge revision may only be advertised by the checkout's HEAD.
+          GOPROXY=direct GOSUMDB=off GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="url.file://${GITHUB_WORKSPACE}/.insteadOf" \
+            GIT_CONFIG_VALUE_0=https://github.com/chunkdb/chunkdb-go \
+            smoke "$GITHUB_SHA"
+
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" = main ]; then
+            # Use the public module service for the README's exact version selector.
+            smoke latest
+          fi
+
   integration:
     name: Integration (ubuntu-latest)
     runs-on: ubuntu-latest
+    env:
+      CHUNKDB_GO_REQUIRE_CHECKOUT_DOCS: "1"
 
     steps:
       - name: Check out chunkdb-go
@@ -88,7 +137,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version-file: v2/go.mod
           cache: false
 
       - name: Install OpenSSL Development Packages
@@ -97,7 +146,7 @@ jobs:
           sudo apt-get install -y libssl-dev openssl
 
       - name: Build chunkdb server (TLS on)
-        # internal/integration/server.go looks for $CHUNKDB_REPO_ROOT/build-js-tests/chunkdb_server.
+        # v2/internal/integration/server.go looks for $CHUNKDB_REPO_ROOT/build-js-tests/chunkdb_server.
         run: |
           cmake -S chunkdb -B chunkdb/build-js-tests \
             -DCMAKE_BUILD_TYPE=Debug \
@@ -106,12 +155,13 @@ jobs:
           cmake --build chunkdb/build-js-tests --parallel 3 --target chunkdb_server
 
       - name: Integration tests
+        working-directory: v2
         env:
           CHUNKDB_REPO_ROOT: ${{ github.workspace }}/chunkdb
         run: |
           set -o pipefail
           CGO_ENABLED=0 go test -count=1 -run '^TestIntegrationDocumentationExamples$/^ExampleClient_SetBlock$' ./internal/integration
-          # The root package includes cases that need private client internals.
+          # The module package includes cases that exercise private TLS and watch state.
           go test -race -count=1 -v . ./internal/integration 2>&1 | tee test.log
           # A missing binary makes the integration tests skip themselves; that
           # must be a failure here, not a green job.

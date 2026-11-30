@@ -2,7 +2,7 @@
 
 Connect with the URI printed or configured for your server.
 Set `CHUNKDB_URI`, then use a `ctx` from `context.WithTimeout` in these snippets.
-Imports are in the [checked examples](../example_test.go).
+Imports are in the [checked examples](../v2/example_test.go).
 
 <!-- go-example: ExampleConnect -->
 ```go
@@ -188,3 +188,11 @@ Unknown codes are fatal; never replay a write blindly after `OUTCOME_UNKNOWN`.
 `Do` requires one parameter frame per lexical `$digits` occurrence outside quoted text.
 Valid unique contiguous parameters still bind by numeric index, including when `$2` precedes `$1`.
 `Reply.BigInt` preserves RESP3 big numbers exactly; Int64 and Uint64 report whether the value fits.
+
+`Reply`, `ReplyKind`, and `MapEntry` are aliases for types defined in the internal wire package. Their defining package changes in reflection and in the default `encoding/gob` registration name. To read interface values written with the old value-type registration, register the old name in place of `gob.Register` before encoding or decoding.
+
+```go
+gob.RegisterName("github.com/chunkdb/chunkdb-go/v2.Reply", chunkdb.Reply{})
+```
+
+For `ReplyKind` or `MapEntry` values stored in interfaces, use the same import path with the corresponding type name.

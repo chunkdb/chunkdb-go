@@ -30,7 +30,7 @@ change (0,0): tile=2 label=water
 
 A URI path such as `/world` selects the table for calls that pass an empty table; `Options.Table` overrides it.
 `CHUNKDB_PASSWORD` holds the administrator password from Quick start; URI-escape reserved characters in other passwords.
-The [example](examples/world/main.go) creates its table with a named migration, writes 16 blocks, reads them back and watches one change:
+The [example](v2/examples/world/main.go) creates its table with a named migration, writes 16 blocks, reads them back and watches one change:
 
 ```go
 results, err := client.Migrate(ctx, []chunkdb.Migration{{
@@ -56,7 +56,7 @@ A revision orders committed changes within a table's change feed.
 - [Users](docs/USERS.md): grant table access.
 - [Change feed](docs/CHANGE_FEED.md) and [Slots](docs/SLOTS.md): live changes and durable consumers.
 - [Catalog](docs/CATALOG.md): follow table, user and slot changes.
-- [Journal example](examples/journal/main.go): store every slot change and schema description in a file before acknowledging it; see [Event journal](https://github.com/chunkdb/chunkdb/blob/main/docs/EVENT_JOURNAL.md) for rebuilds and retention.
+- [Journal example](v2/examples/journal/main.go): store every slot change and schema description in a file before acknowledging it; see [Event journal](https://github.com/chunkdb/chunkdb/blob/main/docs/EVENT_JOURNAL.md) for rebuilds and retention.
 - [Operations](docs/OPERATIONS.md): migrations, backup and restore, table maintenance, durability, and metrics.
 - [Connections](docs/CONNECTIONS.md): authentication, TLS, channel binding, pooling, timeouts, and errors.
 

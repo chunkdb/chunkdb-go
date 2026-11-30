@@ -20,8 +20,8 @@ Wrong types, oversized values, and out-of-range inputs return `ErrProtocol` befo
 ## Bits and raw parameters
 
 Use `ctx` and a connected `client` from [Connections](CONNECTIONS.md).
-Run the [world example](../examples/world/main.go) first to create `world_go`.
-Imports are in the [checked examples](../example_test.go).
+Run the [world example](../v2/examples/world/main.go) first to create `world_go`.
+Imports are in the [checked examples](../v2/example_test.go).
 
 <!-- go-example: ExampleParseBits -->
 ```go

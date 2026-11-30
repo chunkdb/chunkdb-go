@@ -3,8 +3,8 @@
 A transaction reads several tables at one snapshot cut and publishes its writes to one table together.
 
 Use `ctx` and a connected `client` from [Connections](CONNECTIONS.md).
-Run the [world example](../examples/world/main.go) first to create `world_go`.
-Imports are in the [checked examples](../example_test.go).
+Run the [world example](../v2/examples/world/main.go) first to create `world_go`.
+Imports are in the [checked examples](../v2/example_test.go).
 
 ## Commit a transaction
 

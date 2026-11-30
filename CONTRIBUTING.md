@@ -2,12 +2,19 @@
 
 Use the [organization contribution guide](https://github.com/chunkdb/.github/blob/main/CONTRIBUTING.md) for reporting issues and proposing changes.
 
+## Package layout
+
+- Extend the subject file a feature belongs to.
+- Add a file in the package directory only for a new subject.
+- Add nothing to the repository root.
+
 ## Local checks
 
-Use the Go toolchain declared in `go.mod`.
-Run these checks from the repository root:
+Use the Go toolchain declared in `v2/go.mod`.
+Run these checks from the module directory:
 
 ```bash
+cd v2
 gofmt -l .
 go vet ./...
 go test -race ./...
@@ -15,9 +22,10 @@ go build ./...
 ```
 
 `gofmt -l .` must print no paths.
-The public API integration suite is in `internal/integration`. Four tests that
-exercise private TLS, RESP framing, or watch delivery internals run from the
-root package. Server-backed cases skip when no server binary is found.
+Public API tests live in `v2/tests`, and the real-server suite lives in `v2/internal/integration`.
+Reference examples stay in `v2/example_test.go` so Go associates them with the documented package.
+The module package also runs real-server cases that exercise private TLS and watch state.
+Server-backed cases skip when no server binary is found.
 To include them, build the server with TLS support and set `CHUNKDB_SERVER_BIN` to its absolute path:
 
 ```bash
