@@ -345,7 +345,7 @@ func TestWatchFailoverKeepsReplacementAreaAndItsCut(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer w.Close()
-			if p, err := w.ReplaceAreas(t.Context(), Area{2, 2, 3, 3}); err != nil || p != (Position{Epoch: oldEpoch, Revision: 13}) {
+			if p, err := w.ReplaceAreas(t.Context(), Area{CX0: 2, CY0: 2, CX1: 3, CY1: 3}); err != nil || p != (Position{Epoch: oldEpoch, Revision: 13}) {
 				t.Fatal(p, err)
 			}
 			if !delivered {
@@ -794,12 +794,18 @@ func TestWatchOptionsAndStartValidation(t *testing.T) {
 		}
 	}))
 	c := newTestClient(t, s, nil)
-	for _, opts := range []WatchOptions{{Area: &Area{1, 0, 0, 0}}, {After: &Position{Epoch: "bad", Revision: 1}}} {
+	for _, opts := range []WatchOptions{
+		{Area: &Area{CX0: 1, CY0: 0, CX1: 0, CY1: 0}},
+		{After: &Position{Epoch: "bad", Revision: 1}},
+	} {
 		if _, err := c.Watch(t.Context(), "world", opts); !errors.Is(err, ErrProtocol) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := c.Watch(t.Context(), "world", WatchOptions{Area: &Area{-1, -2, 3, 4}, After: &Position{Epoch: testfixture.WatchEpoch, Revision: math.MaxUint64}}); !errors.Is(err, ErrProtocol) {
+	if _, err := c.Watch(t.Context(), "world", WatchOptions{
+		Area:  &Area{CX0: -1, CY0: -2, CX1: 3, CY1: 4},
+		After: &Position{Epoch: testfixture.WatchEpoch, Revision: math.MaxUint64},
+	}); !errors.Is(err, ErrProtocol) {
 		t.Fatal(err)
 	}
 	if got := s.LastCommand(t); got != "WATCH world AREA -1 -2 TO 3 4 AFTER "+testfixture.WatchEpoch+" 18446744073709551615" {
@@ -1373,7 +1379,11 @@ func TestSlotWatchAckNoReplyAndRecoverableError(t *testing.T) {
 		}
 	}))
 	c := newTestClient(t, s, nil)
-	w, err := c.Watch(t.Context(), "world", WatchOptions{Slot: "consumer", Area: &Area{0, 0, 1, 1}, After: &Position{Epoch: testfixture.WatchEpoch, Revision: 9}})
+	w, err := c.Watch(t.Context(), "world", WatchOptions{
+		Slot:  "consumer",
+		Area:  &Area{CX0: 0, CY0: 0, CX1: 1, CY1: 1},
+		After: &Position{Epoch: testfixture.WatchEpoch, Revision: 9},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1744,7 +1754,10 @@ func TestFoundationProgressDeliveryAckAndFilters(t *testing.T) {
 		}
 	})
 	c := newTestClient(t, server, nil)
-	if err := c.CreateSlotWithOptions(t.Context(), "world", "consumer", SlotOptions{Area: &Area{-1, -2, 3, 4}, Columns: []string{"id"}, NoBefore: true, Chunks: true, IfNotExists: true}); err != nil {
+	if err := c.CreateSlotWithOptions(t.Context(), "world", "consumer", SlotOptions{
+		Area: &Area{CX0: -1, CY0: -2, CX1: 3, CY1: 4}, Columns: []string{"id"},
+		NoBefore: true, Chunks: true, IfNotExists: true,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	w, err := c.Watch(t.Context(), "world", WatchOptions{Slot: "consumer", Columns: []string{"id"}, NoBefore: true, Chunks: true, Takeover: true, AckTimeout: time.Second})
@@ -1811,12 +1824,12 @@ func TestWatchAreaReplacementDrainsOldPushAndKeepsRecoverableError(t *testing.T)
 	})
 	c := newTestClient(t, server, nil)
 	ctx := t.Context()
-	w, err := c.Watch(ctx, "world", WatchOptions{Area: &Area{0, 0, 0, 0}})
+	w, err := c.Watch(ctx, "world", WatchOptions{Area: &Area{CX0: 0, CY0: 0, CX1: 0, CY1: 0}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	if _, err := w.ReplaceAreas3D(ctx, Area3D{1, 0, 0, 1, 0, 0}); !IsCode(err, CodeInvalidArgument) {
+	if _, err := w.ReplaceAreas3D(ctx, Area3D{CX0: 1, CY0: 0, CZ0: 0, CX1: 1, CY1: 0, CZ1: 0}); !IsCode(err, CodeInvalidArgument) {
 		t.Fatal(err)
 	}
 	type positionResult struct {
@@ -1825,7 +1838,10 @@ func TestWatchAreaReplacementDrainsOldPushAndKeepsRecoverableError(t *testing.T)
 	}
 	result := make(chan positionResult, 1)
 	go func() {
-		position, err := w.ReplaceAreas(ctx, Area{1, 0, 1, 0}, Area{2, 0, 2, 0})
+		position, err := w.ReplaceAreas(ctx,
+			Area{CX0: 1, CY0: 0, CX1: 1, CY1: 0},
+			Area{CX0: 2, CY0: 0, CX1: 2, CY1: 0},
+		)
 		result <- positionResult{position, err}
 	}()
 	if old := nextWatch(t, w).GetPosition(); old.Revision != 11 {

@@ -513,13 +513,13 @@ func TestSelectionStatementsAndFilteredPageReplies(t *testing.T) {
 	})
 	c := newTestClient(t, server, nil)
 	ctx := t.Context()
-	bounds := BlockRange{-1, 0, 0, 0}
+	bounds := BlockRange{X0: -1, Y0: 0, X1: 0, Y1: 0}
 	for _, test := range []struct {
 		selector ChunkSelector
 		clause   string
 	}{
-		{ChunkSelector{Area: &Area{-1, 0, 0, 0}}, "AREA -1 0 TO 0 0"},
-		{ChunkSelector{Around: &Around{-1, 0, 1}}, "AREA AROUND -1 0 RADIUS 1"},
+		{ChunkSelector{Area: &Area{CX0: -1, CY0: 0, CX1: 0, CY1: 0}}, "AREA -1 0 TO 0 0"},
+		{ChunkSelector{Around: &Around{CX: -1, CY: 0, Radius: 1}}, "AREA AROUND -1 0 RADIUS 1"},
 		{ChunkSelector{Blocks: &bounds}, "BLOCKS -1 0 TO 0 0"},
 	} {
 		page, err := c.ScanChunksWithOptions(ctx, "space", ScanOptions{Selector: &test.selector, Limit: 1})
