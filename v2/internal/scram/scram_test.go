@@ -11,8 +11,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"net"
-	"regexp"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -209,27 +207,6 @@ func TestScramNonce(t *testing.T) {
 	}
 }
 
-var verifierPattern = regexp.MustCompile(`^SCRAM-SHA-256\$(\d+):([A-Za-z0-9+/=]+)\$([A-Za-z0-9+/=]+):([A-Za-z0-9+/=]+)$`)
-
-// parseVerifier splits a verifier into its iterations, salt, StoredKey and
-// ServerKey.
-func parseVerifier(t *testing.T, verifier string) (int, []byte, []byte, []byte) {
-	t.Helper()
-	parts := verifierPattern.FindStringSubmatch(verifier)
-	if parts == nil {
-		t.Fatalf("verifier %q is not SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>", verifier)
-	}
-	iterations, _ := strconv.Atoi(parts[1])
-	decoded := make([][]byte, 3)
-	for i, part := range parts[2:] {
-		var err error
-		if decoded[i], err = base64.StdEncoding.DecodeString(part); err != nil {
-			t.Fatalf("verifier part %q: %v", part, err)
-		}
-	}
-	return iterations, decoded[0], decoded[1], decoded[2]
-}
-
 // A verifier holds what the server needs to check the RFC 7677 login: the
 // StoredKey recovers the proof's ClientKey and the ServerKey signs.
 func TestVerifierChecksRFC7677Login(t *testing.T) {
@@ -238,7 +215,7 @@ func TestVerifierChecksRFC7677Login(t *testing.T) {
 	if err != nil {
 		t.Fatalf("formatVerifier: %v", err)
 	}
-	iterations, gotSalt, storedKey, serverKey := parseVerifier(t, verifier)
+	iterations, gotSalt, storedKey, serverKey := testfixture.ParseVerifier(t, verifier)
 	if iterations != 4096 || !bytes.Equal(gotSalt, salt) {
 		t.Fatalf("got %d iterations and salt %x", iterations, gotSalt)
 	}

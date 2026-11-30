@@ -906,7 +906,7 @@ func TestClientUserStatements(t *testing.T) {
 		if len(params) != 1 {
 			t.Fatalf("got %d parameters, want the verifier", len(params))
 		}
-		if iterations, salt, _, _ := parseVerifier(t, string(params[0])); iterations != 5000 || len(salt) != 16 {
+		if iterations, salt, _, _ := testfixture.ParseVerifier(t, string(params[0])); iterations != 5000 || len(salt) != 16 {
 			t.Fatalf("got %d iterations and a %d-byte salt", iterations, len(salt))
 		}
 		if strings.Contains(string(params[0]), "hunter2") {

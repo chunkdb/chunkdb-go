@@ -155,7 +155,7 @@ func TestComputeVerifier(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ComputeVerifier: %v", err)
 	}
-	iterations, salt, storedKey, serverKey := parseVerifier(t, verifier)
+	iterations, salt, storedKey, serverKey := testfixture.ParseVerifier(t, verifier)
 	if iterations != DefaultVerifierIterations || len(salt) != 16 || len(storedKey) != 32 || len(serverKey) != 32 {
 		t.Fatalf("got %d iterations, a %d-byte salt and keys of %d and %d bytes", iterations, len(salt), len(storedKey), len(serverKey))
 	}
