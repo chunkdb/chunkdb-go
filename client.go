@@ -1055,6 +1055,7 @@ func (cn *conn) unlockWrite() { <-cn.writeTurn }
 
 func (cn *conn) readLoop() {
 	backupStream := cn.backupStream
+	afterMemberRebalance := false
 	for {
 		// Wait for bytes before selecting the head: it is queued before its request is written.
 		prefix, err := cn.reader.Peek(1)
@@ -1088,6 +1089,15 @@ func (cn *conn) readLoop() {
 			watchControl = cn.queue[0].command
 		}
 		cn.mu.Unlock()
+		if streaming {
+			afterMemberRebalance = false
+		}
+		// A one-way ACK can cross the terminal push and reach the ordinary
+		// statement handler. Its refusal must not consume a queued reply.
+		if afterMemberRebalance && reply.Kind == ReplyError && reply.Code == CodeInvalidArgument &&
+			reply.Message == "no slot watch is open" {
+			continue
+		}
 		areaControl := watchControl == "WATCH AREA" && (reply.Code == CodeInvalidArgument || reply.Code == CodeRateLimited) &&
 			!terminalReply("WATCH AREA", reply)
 		quotaRefusal := watch != nil && reply.Code == CodeRateLimited && reply.Keys["reason"] == "statements_per_sec"
@@ -1099,6 +1109,15 @@ func (cn *conn) readLoop() {
 			}
 			switch string(reply.Array[0].Bulk) {
 			case "schema", "change", "progress", "resync", "chunks", "catalog":
+			case "rebalance":
+				if watch == nil || !watch.member {
+					continue
+				}
+				if !cn.endRebalancedWatch(watch, reply) {
+					return
+				}
+				afterMemberRebalance = true
+				continue
 			case "replication", "collect", "compact":
 				if watch == nil || !watch.replication {
 					continue
@@ -1131,6 +1150,25 @@ func (cn *conn) readLoop() {
 			return
 		}
 	}
+}
+
+func (cn *conn) endRebalancedWatch(watch *watchSubscription, reply Reply) bool {
+	cn.mu.Lock()
+	if cn.failed {
+		cn.mu.Unlock()
+		return false
+	}
+	watch.rebalanced.Store(true)
+	cn.watch = nil
+	cn.watchStarted = false
+	cn.mu.Unlock()
+	// Once detached, the reader alone owns this subscription's done channel.
+	select {
+	case watch.pushes <- reply:
+	case <-watch.closing:
+	}
+	close(watch.done)
+	return true
 }
 
 // readError converts a transport-level read failure into a client error.
@@ -1286,14 +1324,15 @@ type ConnectionInfo struct {
 	Statement *string
 	// Progress reports file and byte counts while RESTORE TABLE copies or
 	// awaits publication, or while BACKUP STREAM sends the file inventory and
-	// contents. It is nil when the server reports no progress.
+	// contents. CHECK TABLE reports its chunk counts in the file fields.
+	// CREATE INDEX reports the chunk fields. Nil means no reported progress.
 	Progress *RestoreProgress
 }
 
-// RestoreProgress counts the files and bytes copied by RESTORE TABLE or
-// sent by BACKUP STREAM.
+// RestoreProgress reports the work of a connection's current statement.
 type RestoreProgress struct {
 	FilesDone, FilesTotal, BytesDone, BytesTotal uint64
+	ChunksDone, ChunksTotal                      uint64
 }
 
 // ShowConnections lists connections owned by the current user incarnation.
@@ -1359,6 +1398,16 @@ func parseConnections(reply Reply) ([]ConnectionInfo, error) {
 					return nil, bad()
 				}
 				*target = n
+			}
+			done, hasDone := progress.Lookup("chunks_done")
+			total, hasTotal := progress.Lookup("chunks_total")
+			if hasDone || hasTotal {
+				count, ok := done.Uint64()
+				limit, valid := total.Uint64()
+				if !ok || !valid {
+					return nil, bad()
+				}
+				connection.Progress.ChunksDone, connection.Progress.ChunksTotal = count, limit
 			}
 		}
 		connections = append(connections, connection)
@@ -1458,8 +1507,14 @@ func sessionOptions(options map[string]any) (map[string]any, error) {
 			}
 		case "default_tag":
 			data, ok := value.([]byte)
-			if !ok || len(data) > 256 {
-				return nil, requestErrorf("HELLO", "default_tag requires at most 256 bytes")
+			if !ok || len(data) > maxWriteTagBytes {
+				return nil, requestErrorf("HELLO", "default_tag requires at most %d bytes", maxWriteTagBytes)
+			}
+		case "block_value_lookup":
+			if _, ok := value.(bool); !ok {
+				if data, ok := value.([]byte); !ok || len(data) != 1 || data[0] > 1 {
+					return nil, requestErrorf("HELLO", "block_value_lookup requires a Boolean")
+				}
 			}
 		}
 		switch v := value.(type) {
@@ -1581,7 +1636,11 @@ func parseHelloExtensions(reply Reply, info *ServerInfo) error {
 					return bad(name)
 				}
 			case "default_tag":
-				if pair.Value.Kind != ReplyBulk || len(pair.Value.Bulk) > 256 {
+				if pair.Value.Kind != ReplyBulk || len(pair.Value.Bulk) > maxWriteTagBytes {
+					return bad(name)
+				}
+			case "block_value_lookup":
+				if pair.Value.Kind != ReplyBoolean {
 					return bad(name)
 				}
 			}

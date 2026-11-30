@@ -394,6 +394,11 @@ type TableStats struct {
 	CacheBytes, HistoryBytes, OpenTransactions, FeedBytes uint64
 	// DiskBytes includes these file categories and other table files.
 	ImageBytes, WALBytes, ArchiveBytes, IndexBytes uint64
+	// WALArchiveState reports continuous WAL archive availability. It is
+	// empty when omitted by the server. WALArchiveBytes is nil when no count
+	// is available; ArchiveBytes instead measures the local feed archive.
+	WALArchiveState string
+	WALArchiveBytes *uint64
 	// Fields retains the raw map, including unknown fields.
 	Fields map[string]Reply
 }
@@ -466,6 +471,28 @@ func parseTableStats(reply Reply) (TableStats, error) {
 		}
 		if *target, err = fieldUint64(command, fields, key); err != nil {
 			return TableStats{}, err
+		}
+	}
+	if _, exists := fields["wal_archive_state"]; exists {
+		if stats.WALArchiveState, err = fieldText(command, fields, "wal_archive_state"); err != nil {
+			return TableStats{}, err
+		}
+	}
+	if archive, exists := fields["wal_archive_bytes"]; exists && archive.Kind != ReplyNull {
+		n, err := fieldUint64(command, fields, "wal_archive_bytes")
+		if err != nil {
+			return TableStats{}, err
+		}
+		stats.WALArchiveBytes = &n
+	}
+	switch stats.WALArchiveState {
+	case "available":
+		if stats.WALArchiveBytes == nil {
+			return TableStats{}, protocolErrorf(command, "available WAL archive has no byte count")
+		}
+	case "disabled", "unavailable":
+		if stats.WALArchiveBytes != nil {
+			return TableStats{}, protocolErrorf(command, "%s WAL archive has a byte count", stats.WALArchiveState)
 		}
 	}
 	return stats, nil

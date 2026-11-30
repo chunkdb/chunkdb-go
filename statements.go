@@ -19,6 +19,7 @@ type writeOptions struct {
 	condition *string
 	args      []Arg
 	publish   *Message
+	tag       []byte
 }
 
 // IfVersion makes a write conditional: it applies only while the chunk is
@@ -83,7 +84,7 @@ func commandOf(statement string) string {
 		return ""
 	}
 	switch fields[0] {
-	case "GET", "SET", "DELETE", "CREATE", "ALTER", "DROP", "SHOW", "FLUSH", "SCAN", "CHECK":
+	case "GET", "SET", "DELETE", "CREATE", "ALTER", "DROP", "SHOW", "FLUSH", "SCAN", "CHECK", "PROMOTE":
 		if len(fields) > 1 {
 			return fields[0] + " " + fields[1]
 		}
@@ -128,11 +129,11 @@ func resolveTableName(command, table, defaultTable string) (string, error) {
 
 func writeClause(command string, opts []WriteOption, chunk bool) (blockClause, error) {
 	options := resolveWriteOptions(opts)
-	if err := validatePublish(command, options.publish); err != nil {
+	if err := validateWriteMetadata(command, options); err != nil {
 		return blockClause{}, err
 	}
 	text, err := writeConditionClause(command, options, chunk)
-	return blockClause{text: text, publish: options.publish}, err
+	return blockClause{text: text, publish: options.publish, tag: options.tag}, err
 }
 
 func writeConditionClause(command string, options writeOptions, chunk bool) (string, error) {
@@ -201,7 +202,12 @@ func isStaleInvalidArgument(err error) bool {
 		return false
 	}
 	reason, keyed := typed.ServerKeys["reason"]
-	return reason != followerReason && !terminalErrorReply(typed.Command, typed.ServerCode, reason, keyed)
+	switch reason {
+	case followerReason, "no_index", "index_unavailable", "index_candidate_limit":
+		return false
+	default:
+		return !terminalErrorReply(typed.Command, typed.ServerCode, reason, keyed)
+	}
 }
 
 // isMalformed reports a reply that does not fit the schema it was decoded
@@ -578,7 +584,7 @@ func setBlock(ctx context.Context, s session, table string, x, y int64, values R
 			statement.WriteString(columnName + " = $" + strconv.Itoa(len(params)))
 		}
 		statement.WriteString(clause.text)
-		reply, err := callPublished(ctx, s, statement.String(), params, clause.publish)
+		reply, err := callWrite(ctx, s, statement.String(), params, clause)
 		if err != nil {
 			if isStaleInvalidArgument(err) {
 				return Reply{}, &staleSchemaError{err: err}
@@ -615,14 +621,14 @@ func deleteBlock(ctx context.Context, s session, table string, x, y int64, claus
 	}
 	statement := "DELETE BLOCK " + coordinatePoint(x, y, z...) + " FROM " + name + clause.text
 	if len(clause.args) == 0 && clause.returnedSchema == nil {
-		return callPublished(ctx, s, statement, nil, clause.publish)
+		return callWrite(ctx, s, statement, nil, clause)
 	}
 	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		params, err := encodeArgs(command, schema, clause.args)
 		if err != nil {
 			return Reply{}, err
 		}
-		reply, err := callPublished(ctx, s, statement, params, clause.publish)
+		reply, err := callWrite(ctx, s, statement, params, clause)
 		if isStaleInvalidArgument(err) {
 			return Reply{}, &staleSchemaError{err: err}
 		}
@@ -801,7 +807,7 @@ func setChunkRaw(ctx context.Context, s session, table string, cx, cy int64, for
 }
 
 func setChunkForm(ctx context.Context, s session, table string, cx, cy int64, form []byte, clause blockClause, z ...int64) (Reply, error) {
-	return callPublished(ctx, s, "SET CHUNK "+coordinatePoint(cx, cy, z...)+" IN "+table+" $1"+clause.text, [][]byte{form}, clause.publish)
+	return callWrite(ctx, s, "SET CHUNK "+coordinatePoint(cx, cy, z...)+" IN "+table+" $1"+clause.text, [][]byte{form}, clause)
 }
 
 // GetArea reads the chunks from (cx0, cy0) to (cx1, cy1) of table ("" is the
@@ -1239,12 +1245,13 @@ type blockClause struct {
 	text           string
 	args           []Arg
 	publish        *Message
+	tag            []byte
 	returnedSchema **Schema // receives the schema of the successful attempt
 }
 
 func blockWriteClause(command string, opts []WriteOption) (blockClause, error) {
 	options := resolveWriteOptions(opts)
-	if err := validatePublish(command, options.publish); err != nil {
+	if err := validateWriteMetadata(command, options); err != nil {
 		return blockClause{}, err
 	}
 	if options.ifAbsent {
@@ -1257,10 +1264,10 @@ func blockWriteClause(command string, opts []WriteOption) (blockClause, error) {
 		if strings.TrimSpace(*options.condition) == "" {
 			return blockClause{}, requestErrorf(command, "the IF condition is empty")
 		}
-		return blockClause{text: " IF " + *options.condition, args: options.args, publish: options.publish}, nil
+		return blockClause{text: " IF " + *options.condition, args: options.args, publish: options.publish, tag: options.tag}, nil
 	}
 	clause, err := writeConditionClause(command, options, false)
-	return blockClause{text: clause, args: options.args, publish: options.publish}, err
+	return blockClause{text: clause, args: options.args, publish: options.publish, tag: options.tag}, err
 }
 
 // encodeArgs encodes parameters with the types of the columns they meet.

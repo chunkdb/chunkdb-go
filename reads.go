@@ -54,6 +54,8 @@ type AreaPageOptions struct {
 	Reduction Reduction
 	// Where keeps only blocks that satisfy a server condition.
 	Where *Condition
+	// AllowScan permits a coordinate scan for GetBlocksPage with Where.
+	AllowScan bool
 }
 
 // AreaPageOptions3D selects one bounded three-dimensional area page.
@@ -64,6 +66,8 @@ type AreaPageOptions3D struct {
 	Reduction Reduction
 	// Where keeps only blocks that satisfy a server condition.
 	Where *Condition
+	// AllowScan permits a coordinate scan for GetBlocksPage3D with Where.
+	AllowScan bool
 }
 
 // AreaPage contains populated chunks and an unfinished page's continuation cursor.
@@ -93,6 +97,7 @@ type areaPageRequest struct {
 	reduction   Reduction
 	where       *Condition
 	blocks      bool
+	allowScan   bool
 }
 
 type areaResponseControl struct {
@@ -166,7 +171,7 @@ func copyAreaPageOptions3D(options AreaPageOptions3D) AreaPageOptions3D {
 }
 
 func areaPage2D(x0, y0, x1, y1 int64, radius *int64, options AreaPageOptions) areaPageRequest {
-	request := areaPageRequest{dims: 2, first: [3]int64{x0, y0}, last: [3]int64{x1, y1}, limit: options.Limit, scale: options.Scale, reduction: options.Reduction, where: options.Where}
+	request := areaPageRequest{dims: 2, first: [3]int64{x0, y0}, last: [3]int64{x1, y1}, limit: options.Limit, scale: options.Scale, reduction: options.Reduction, where: options.Where, allowScan: options.AllowScan}
 	if radius != nil {
 		r := uint64(*radius)
 		request.radius = &r
@@ -179,7 +184,7 @@ func areaPage2D(x0, y0, x1, y1 int64, radius *int64, options AreaPageOptions) ar
 }
 
 func areaPage3D(x0, y0, z0, x1, y1, z1 int64, radius *int64, options AreaPageOptions3D) areaPageRequest {
-	request := areaPageRequest{dims: 3, first: [3]int64{x0, y0, z0}, last: [3]int64{x1, y1, z1}, limit: options.Limit, scale: options.Scale, reduction: options.Reduction, where: options.Where}
+	request := areaPageRequest{dims: 3, first: [3]int64{x0, y0, z0}, last: [3]int64{x1, y1, z1}, limit: options.Limit, scale: options.Scale, reduction: options.Reduction, where: options.Where, allowScan: options.AllowScan}
 	if radius != nil {
 		r := uint64(*radius)
 		request.radius = &r
@@ -434,6 +439,9 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 	if request.blocks {
 		command = "GET BLOCKS"
 	}
+	if request.allowScan && (!request.blocks || request.where == nil) {
+		return AreaPage3D{}, requestErrorf(command, "ALLOW SCAN requires GET BLOCKS with WHERE")
+	}
 	if err := request.valid(); err != nil {
 		return AreaPage3D{}, err
 	}
@@ -465,6 +473,9 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 	}
 	if (request.blocks || request.where != nil) && !info.Supports("block_selection") {
 		return AreaPage3D{}, requestErrorf(command, "the server does not support block_selection")
+	}
+	if request.allowScan && !info.Supports("block_value_lookup") {
+		return AreaPage3D{}, requestErrorf(command, "the server does not support block_value_lookup")
 	}
 	if scale != "" && !info.Supports("area_scale") {
 		return AreaPage3D{}, requestErrorf("GET AREA", "the server does not support area_scale")
@@ -512,6 +523,9 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 			statement += " AFTER " + areaPointText(*request.after, request.dims)
 		}
 		statement += " WITH SCHEMA" + scale + condition
+		if request.allowScan {
+			statement += " ALLOW SCAN"
+		}
 		var params [][]byte
 		if request.where != nil {
 			params, err = encodeArgs(command, schema, request.where.Args)

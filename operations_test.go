@@ -393,7 +393,7 @@ func TestFrozenStatusAndExtendedStatsReplies(t *testing.T) {
 }
 
 func TestTableStatsPresentBlocks(t *testing.T) {
-	// SHOW TABLE STATS emits a 20-key map. Large unsigned values use RESP bignums.
+	// Older SHOW TABLE STATS replies omitted the two continuous archive fields.
 	fields := []string{
 		"epoch", testfixture.RespBulk(testfixture.WatchEpoch), "revision", testfixture.RespInt(9), "dims", testfixture.RespInt(2),
 		"chunks", testfixture.RespInt(2), "present_blocks", "(9223372036854775808\r\n",
@@ -404,8 +404,35 @@ func TestTableStatsPresentBlocks(t *testing.T) {
 		"slots", testfixture.RespInt(0), "watches", testfixture.RespInt(0), "feed_bytes", testfixture.RespInt(0),
 	}
 	stats, err := parseTableStats(readOne(t, testfixture.RespMap(fields...)))
-	if err != nil || stats.Chunks != 2 || stats.PresentBlocks != uint64(1)<<63 {
+	if err != nil || stats.Chunks != 2 || stats.PresentBlocks != uint64(1)<<63 ||
+		stats.WALArchiveBytes != nil || stats.WALArchiveState != "" {
 		t.Fatalf("%+v, %v", stats, err)
+	}
+	for _, tc := range []struct {
+		state, bytes string
+		available    bool
+		want         uint64
+	}{
+		{"disabled", testfixture.RespNull, false, 0},
+		{"unavailable", testfixture.RespNull, false, 0},
+		{"available", testfixture.RespInt(0), true, 0},
+		{"available", "(18446744073709551615\r\n", true, math.MaxUint64},
+	} {
+		full := testfixture.RespMap(append(fields, "wal_archive_bytes", tc.bytes, "wal_archive_state", testfixture.RespBulk(tc.state))...)
+		stats, err := parseTableStats(readOne(t, full))
+		if err != nil || stats.WALArchiveState != tc.state || (stats.WALArchiveBytes != nil) != tc.available ||
+			(tc.available && *stats.WALArchiveBytes != tc.want) || stats.ArchiveBytes != 0 || stats.IndexBytes != 100 {
+			t.Fatal(stats, err)
+		}
+	}
+	for _, bad := range [][]string{
+		{"wal_archive_bytes", testfixture.RespInt(-1), "wal_archive_state", testfixture.RespBulk("available")},
+		{"wal_archive_bytes", testfixture.RespNull, "wal_archive_state", testfixture.RespBulk("available")},
+		{"wal_archive_bytes", testfixture.RespInt(0), "wal_archive_state", testfixture.RespBulk("unavailable")},
+	} {
+		if _, err := parseTableStats(readOne(t, testfixture.RespMap(append(fields, bad...)...))); !errors.Is(err, ErrProtocol) {
+			t.Fatal(bad, err)
+		}
 	}
 	for _, invalid := range []string{testfixture.RespInt(-1), testfixture.RespBulk("12"), testfixture.RespNull} {
 		fields[9] = invalid

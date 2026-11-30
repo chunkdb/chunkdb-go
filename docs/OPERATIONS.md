@@ -45,7 +45,7 @@ notes_label skipped
 | Server | One process, read-write mode; no enclosing transaction. |
 | `SHOW MIGRATIONS` | Lists the records within your rights; the applying user shows only with MANAGES USERS. |
 
-`MigrateUnit(ctx, name, statements...)` applies up to 64 changes on one table or grant target atomically under one migration name. Each step sees the changes of earlier steps in the unit. A refusal before the decision discards the whole unit. Retry with the same name and statements in the same order. See [MIGRATE](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/MIGRATIONS.md#steps) for allowed schema, slot and rights changes.
+`MigrateUnit(ctx, name, statements...)` applies up to 64 changes on one table or grant target atomically under one migration name. Each step sees the changes of earlier steps in the unit. A refusal before the decision discards the whole unit. Retry with the same name and statements in the same order. See [MIGRATE](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/migrations/migrate.md#steps) for allowed schema, slot and rights changes.
 
 ## Online backup
 
@@ -87,17 +87,20 @@ Restore never replaces a table; `SwapTables(ctx, a, b)` then exchanges the two n
 
 - `Migrations` lists applied migration units within your rights. Each record has the full `Statement`, the `Outcome` and the ordered `Steps`, including for a one-step unit. `Steps` is nil if the server omits it or cannot parse an older record. `User` is empty without MANAGES USERS.
 - `Status` reports `frozen` when a fenced table’s surviving slots cannot advance their durable frontier until recovery. The table’s `Reason` describes the fence.
-- `TableStats` returns the table’s position, geometry, retained tombstones and counters. `PresentBlocks` counts present positions, including blocks containing zero or NULL values. Check for `present_blocks` in `Fields` to distinguish a missing count on an older server from zero. `CacheBytes` estimates loaded chunk memory. `HistoryBytes` counts retained transaction state, `OpenTransactions` counts transactions using the table, and `FeedBytes` counts buffered feed changes. The file counters include `ImageBytes`, `WALBytes`, `ArchiveBytes` and `IndexBytes`. The cost grows with the number of files and loaded chunks.
+- `TableStats` returns the table’s position, geometry, retained tombstones and counters. `PresentBlocks` counts present positions, including blocks containing zero or NULL values. Check for `present_blocks` in `Fields` to distinguish an omitted count from zero. `CacheBytes` estimates loaded chunk memory. `HistoryBytes` counts retained transaction state, `OpenTransactions` counts snapshots registered for the table, and `FeedBytes` counts buffered feed changes. The local file counters include `ImageBytes`, `WALBytes`, `ArchiveBytes` and `IndexBytes`. `WALArchiveState` reports continuous archive availability. `WALArchiveBytes` is nil when the count is unavailable and can point to zero for an empty archive. See [Table stats](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/table-stats.md).
 - `CompactTombstones(ctx, table, before)` forgets retained tombstones below revision `before` and returns the new floor; a scan whose `Since` lies below it receives `RESYNC_REQUIRED`.
 - `RecoverTable` returns a fenced table to service.
 - `CheckTable(ctx, table)` verifies the table's chunk images and WAL files while it serves. An optional `ChunkSelector` checks one chunk, box or radius in chunk coordinates. The result counts checked chunks and lists the damaged chunks with their coordinates, file, code and detail. The server requires ADMIN on the table or MONITOR. `SHOW CONNECTIONS` reports its progress in the file counters.
+- While `CreateIndex` builds an index, `ShowConnections` reports `Progress.ChunksDone` and `Progress.ChunksTotal`.
 - `ReloadTLS` makes new connections use the certificate and key files read again; open connections keep theirs.
 
 ## Followers
 
 Create an empty follower with the primary’s schema and `TableSpec.FollowerEpoch` set to the primary’s epoch. `Schema.Follower` reports this state. The primary and its follower live on different servers. The follower rejects local data writes. Authenticated clients need REPLICATION to create a follower table or send APPLY.
 
-`Apply(ctx, push)` sends the RESP3 bytes of one replication or progress push and returns `ApplyApplied` or `ApplySkipped`. Use `ReplicationEvent.ApplyBytes()` to encode a commit received from a [replication watch](CHANGE_FEED.md#replication-watch). An applied replication commit preserves the primary’s revision, versions and commit time and is durable when APPLY replies. Use `ApplyProgress` with a `Position` to advance the in-memory frontier. After restart, it resumes at the last durable commit. See [APPLY](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#apply) for the wire payload and required rights.
+`Apply(ctx, push)` sends the RESP3 bytes of one replication or progress push and returns `ApplyApplied` or `ApplySkipped`. Use `ReplicationEvent.ApplyBytes()` to encode a commit received from a [replication watch](CHANGE_FEED.md#replication-watch). An applied replication commit preserves the primary’s revision, versions and commit time and is durable when APPLY replies. Use `ApplyProgress` with a `Position` to advance the in-memory frontier. After restart, it resumes at the last durable commit. See [APPLY](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/apply.md) for the wire payload and required rights.
+
+Fence the former primary and stop incoming replication before calling `PromoteTable(ctx, table)` on a direct connection to the follower. The result gives the writable table's new `Epoch` and the previously applied `Parent` position. Refresh any saved version tokens before issuing a conditional write. If promotion reports `OUTCOME_UNKNOWN`, recover the table and inspect its role and epoch before attempting promotion again. See [Manual promotion](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/tables/manual-promotion.md).
 
 ## Durability and metrics
 
@@ -125,7 +128,7 @@ Ordinary write durability depends on server and table settings.
 `Metrics` returns Prometheus text; `ServerInfo()` reports server version and request limits.
 Use `Do` for other CQL statements, with parameters from `EncodeValue`.
 
-See [Durability](https://github.com/chunkdb/chunkdb/blob/main/docs/DURABILITY_CONTRACT.md) for configuration and crash guarantees.
+See [Write acknowledgements](https://github.com/chunkdb/chunkdb/blob/main/docs/durability/write-acknowledgements.md) for the durability of completed statements.
 
 Storage features require explicit activation on existing server directories.
 `EnableFeature(ctx, name)` sends that request and requires ADMIN on `*`.
@@ -140,4 +143,4 @@ A recovery error is returned when an unhealthy server cannot provide a truthful 
 
 With `--archive-dir` or `--archive-command` on the server, `ServerStatus.Archive` reports the archive mode, last seal time in Unix milliseconds, pending staged bytes, the last pass error if any, and the revisions of the tables sealed by the last published seal. It is nil when the server omits archive status.
 
-To restore to a WAL archive seal, take a server-side `Backup` after the first successful seal. The backup directory records the chain anchor needed by `chunkdb_restore --archive ... --seal-ms ...`. See [Restore to a WAL archive seal](https://github.com/chunkdb/chunkdb/blob/main/docs/BACKUP.md#restore-to-a-wal-archive-seal).
+To restore to a WAL archive seal, take a server-side `Backup` after the first successful seal. The backup directory records the chain anchor needed by the offline `chunkdb_restore` command. It can restore to a seal, revision or commit time with an archive that covers the cutoff. See [Offline restore with a WAL archive](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/server/archive-restore.md).

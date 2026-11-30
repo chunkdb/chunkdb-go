@@ -118,12 +118,25 @@ The server assigns chunks to partitions. A commit touching several partitions re
 
 `Slot.Partitions` reports each partition's acknowledgement, attachment, visible peer and time since its current holder's last accepted ACK. Servers that omit partition status leave this field nil.
 
-At the wire level, `slot_members` advertises server-assigned partitions. The first member of a fresh two-partition slot receives both assignments. This transcript uses field notation and substitutes a received revision and generation in the ACK.
+## Join a member group
 
-```text
-WATCH world SLOT 'consumer' MEMBER 'alpha' ACK TIMEOUT 5000
-{epoch, revision, generation, partitions: [0, 1]}
-ACK <revision> GENERATION '<generation>'
+For server-assigned partitions, create a slot with at least two partitions and open one watch per worker with a distinct `Member` name. The server must advertise `slot_members`.
+
+```go
+opts := chunkdb.WatchOptions{Slot: "consumer", Member: "alpha", AckTimeout: 5 * time.Second}
+watch, err := client.Watch(ctx, "world", opts)
+if err != nil {
+	log.Fatal(err)
+}
+defer watch.Close()
+assignment, _ := watch.MemberAssignment()
+fmt.Println(assignment.Partitions)
 ```
 
-A valid ACK has no success frame. A stale generation receives `INVALID_ARGUMENT reason=slot_generation`. A change in assignment can end the stream with `[rebalance, epoch, revision]`. After that push, the socket accepts ordinary statements. The Go `WatchOptions.Partitions` API is for manual assignment. If a member group already holds the slot, a manual watch receives `SLOT_BUSY reason=group_active`, including when it requests TAKEOVER. See [member groups](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/FEED.md#member-groups).
+Membership excludes `Partitions`, `After` and `Takeover`. Set `AckTimeout` to a whole number of milliseconds between 1 and 2147483647. `Ack` sends the generation from the current assignment automatically. `Next` surfaces stale ACK rejections as `INVALID_ARGUMENT reason=slot_generation`.
+
+When `Next` returns a `*chunkdb.RebalanceEvent`, call `watch.Rejoin(ctx)` before closing it. Rejoin uses the same socket, so the server processes it after releasing the old claim. Use the returned watch for its new generation and assignment, and close it when finished. Changes after each partition's saved ACK can replay, including on partitions the worker keeps.
+
+After a transport disconnect, open a fresh member watch with the same name and timeout. The server can reserve the member's assignment for one `AckTimeout` from when it detects the disconnect. During that interval a new connection can get `SLOT_BUSY reason=member_busy`. Check that another worker is not using the name, then retry after the reservation expires. The client reports the refusal to the caller.
+
+When a member group holds the slot, a manual watch receives `SLOT_BUSY reason=group_active`, including when it requests TAKEOVER. See [Member groups](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/member-groups.md).

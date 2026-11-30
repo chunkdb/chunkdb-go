@@ -65,6 +65,10 @@ committed: true
 - Keep external effects outside the callback because it can run again.
 - Return statement errors; other callback errors roll back without retrying.
 
+## Write tags
+
+Pass `chunkdb.TxTag([]byte("import-42"))` to `Transaction` to tag the commit. This sends `BEGIN TAG $1` on each attempt and overrides the session's `default_tag`. Pass `TxTag(nil)` for an explicit empty tag. Inside the transaction, omit `WithTag` to inherit the selected tag. If you pass `WithTag`, it must match the transaction's tag. `TxReadOnly` cannot be combined with `TxTag`. See [Write tags](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/write-tags.md).
+
 ## If it fails
 
 | Error | What you do |
@@ -84,6 +88,7 @@ Use only `tx` methods inside the callback; the originating client's other reques
 Stop using `Tx` when its callback returns.
 
 `Tx` supports block, chunk and area reads. The `Tx.Aggregate` and `Tx.AggregateByChunk` families summarize the snapshot and staged writes.
+`Tx.GetBlocksWhereRaw` reads the snapshot and staged writes with `BlockLookupOptions{AllowScan: true}`. Supply encoded parameters and read the values as RESP replies.
 `Tx` supports 2D and 3D block writes with `RETURNING`. A staged chunk's `WriteResult.Version` is nil. Read the committed version from the return value of `Transaction`.
 `Pool` also provides the 2D and 3D `RETURNING` methods.
 `Tx.ScanChunksWithOptions` and `Tx.ScanChunks3DWithOptions` page through a `TxReadOnly()` snapshot. Leave `Since` unset. For a filtered scan, pass the returned `After` while `More` is true, including when the page is empty.

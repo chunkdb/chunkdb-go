@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chunkdb/chunkdb-go/v2/internal/wire"
@@ -27,6 +28,9 @@ type Position struct {
 type WatchOptions struct {
 	// Slot selects a durable consumer. Empty keeps an in-memory watch.
 	Slot string
+	// Member joins a partitioned slot's member group. It requires AckTimeout
+	// and excludes Partitions, After and Takeover. The server assigns partitions.
+	Member string
 	// Partitions selects zero-based partitions of Slot. An empty list holds all of them.
 	Partitions []int
 	Area       *Area
@@ -81,10 +85,11 @@ type ChangeEvent struct {
 	User          *string
 	SchemaVersion uint64
 	Blocks        []BlockChange
-	Tag           []byte
-	Txn           *uint64
-	ChunkChanges  []ChunkChange
-	Messages      []Message
+	// Tag is nil for an untagged commit and non-nil for an explicit empty tag.
+	Tag          []byte
+	Txn          *uint64
+	ChunkChanges []ChunkChange
+	Messages     []Message
 }
 
 func (e *ChangeEvent) GetPosition() Position { return e.Position }
@@ -144,6 +149,13 @@ type Watch struct {
 	ackMu          sync.Mutex
 	delivered      Position
 	resume         *watchResume
+
+	member          bool
+	assignment      SlotAssignment
+	rebalanced      atomic.Bool
+	rebalanceSeen   atomic.Bool
+	memberStatement string
+	memberRejoined  bool // under controlGate
 	// catalog marks a WATCH CATALOG stream, which has no table schema.
 	catalog bool
 	// replication marks a WATCH REPLICATION stream, which uses parameter rows.
@@ -165,11 +177,25 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 		return nil, err
 	}
 	statement := "WATCH " + name
+	var feature string
 	if opts.Slot != "" {
 		if err := slotName("WATCH", opts.Slot); err != nil {
 			return nil, err
 		}
 		statement += " SLOT '" + opts.Slot + "'"
+	}
+	if opts.Member != "" {
+		if opts.Slot == "" || opts.AckTimeout <= 0 || opts.AckTimeout > maxMemberAckTimeout {
+			return nil, requestErrorf("WATCH", "MEMBER requires a slot and ACK TIMEOUT from 1 through 2147483647 milliseconds")
+		}
+		if len(opts.Partitions) != 0 || opts.After != nil || opts.Takeover {
+			return nil, requestErrorf("WATCH", "MEMBER cannot be combined with PARTITION, AFTER or TAKEOVER")
+		}
+		if err := slotName("WATCH", opts.Member); err != nil {
+			return nil, err
+		}
+		statement += " MEMBER '" + opts.Member + "'"
+		feature = "slot_members"
 	}
 	if len(opts.Partitions) != 0 {
 		if opts.Slot == "" {
@@ -219,7 +245,8 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 	if opts.After != nil && !wire.ValidEpoch(opts.After.Epoch) {
 		return nil, requestErrorf("WATCH", "epoch must be 32 hex digits")
 	}
-	w := c.newWatch(name, opts.Slot, "")
+	w := c.newWatch(name, opts.Slot, feature)
+	w.member = opts.Member != ""
 	w.columnNames = append([]string(nil), opts.Columns...)
 	opened := false
 	defer func() {
@@ -243,32 +270,27 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 	if err != nil {
 		return nil, err
 	}
-	for _, name := range w.columnNames {
-		column, ok := schema.Column(name)
-		if !ok {
-			return nil, requestErrorf("WATCH", "table %s has no column %s", w.table, name)
-		}
-		w.columnIDs = append(w.columnIDs, column.ID)
-	}
-	w.columnEpoch = schema.Epoch
-	schema, err = w.projectSchema(schema, schema.Epoch)
+	schema, err = w.seedWatchSchema(schema)
 	if err != nil {
 		return nil, err
 	}
-	w.cacheSchema(schema)
 	if cn == nil {
 		cn, err = w.client.connection(ctx)
 		if err != nil {
 			return nil, err
 		}
 	}
-	w.start, err = w.attach(ctx, cn, watchAfter(statement+areas+columns+filters+takeover+ackTimeout, opts.After), "")
+	watchStatement := watchAfter(statement+areas+columns+filters+takeover+ackTimeout, opts.After)
+	if w.member {
+		w.memberStatement = watchStatement
+	}
+	start, subscription, err := w.attach(ctx, cn, watchStatement, feature)
 	if err != nil {
 		return nil, err
 	}
 	if len(w.client.opts.addresses) != 0 {
 		if opts.Slot != "" && opts.After != nil {
-			if err := checkSlotResumeStart(w.start, *opts.After); err != nil {
+			if err := checkSlotResumeStart(start, *opts.After); err != nil {
 				return nil, err
 			}
 		}
@@ -278,9 +300,11 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 			}
 		}
 	}
-	w.useSubscription(cn)
-	w.delivered = w.start
-	w.enableResume(statement, areas, filters+ackTimeout, "", opts.After)
+	w.useSubscription(cn, subscription)
+	w.start, w.delivered = start, start
+	if !w.member {
+		w.enableResume(statement, areas, filters+ackTimeout, "", opts.After)
+	}
 	// A DESCRIBE without an epoch cannot prove ownership; the stream's first
 	// epoch owns the projected IDs, so later DESCRIBEs reuse them after renames.
 	if w.columnNames != nil && w.columnEpoch == "" {
@@ -288,6 +312,23 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 	}
 	opened = true
 	return w, nil
+}
+
+func (w *Watch) seedWatchSchema(schema *Schema) (*Schema, error) {
+	for _, name := range w.columnNames {
+		column, ok := schema.Column(name)
+		if !ok {
+			return nil, requestErrorf("WATCH", "table %s has no column %s", w.table, name)
+		}
+		w.columnIDs = append(w.columnIDs, column.ID)
+	}
+	w.columnEpoch = schema.Epoch
+	schema, err := w.projectSchema(schema, schema.Epoch)
+	if err != nil {
+		return nil, err
+	}
+	w.cacheSchema(schema)
+	return schema, nil
 }
 
 func (c *Client) copyOptions() *Client {
@@ -319,7 +360,8 @@ func (w *Watch) Start() Position { return w.start }
 // Next waits for an event. Cancellation while waiting leaves the stream open,
 // and a schema lookup for an event runs to its end whatever ctx does;
 // lookup or decoding failures end it. Multi-address watches can resume after
-// a lost connection. Idle watches have no command timeout.
+// a lost connection. After a [RebalanceEvent], use [Watch.Rejoin] to open a
+// replacement member watch on the same socket. Idle watches have no command timeout.
 func (w *Watch) Next(ctx context.Context) (Event, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, timeoutErrorf("WATCH", err, "%s", err)
@@ -358,6 +400,9 @@ func (w *Watch) Next(ctx context.Context) (Event, error) {
 				_ = w.conn.shutdown(err)
 			} else {
 				w.recordWatchPosition(event)
+				if _, ok := event.(*RebalanceEvent); ok {
+					w.rebalanceSeen.Store(true)
+				}
 			}
 			return event, err
 		case <-ctx.Done():
@@ -365,6 +410,9 @@ func (w *Watch) Next(ctx context.Context) (Event, error) {
 		case <-w.closing:
 			return nil, closedError("WATCH")
 		case <-w.done:
+			if w.rebalanced.Load() {
+				return nil, closedError("WATCH")
+			}
 			terminal := w.conn.terminalError()
 			if resumed || !w.canResume(terminal) {
 				return nil, terminal
@@ -391,6 +439,9 @@ func (w *Watch) Close() error {
 		w.ackCancel()
 		w.controlGate <- struct{}{}
 		defer func() { <-w.controlGate }()
+		if w.memberRejoined {
+			return // The replacement watch owns the socket.
+		}
 		w.metadataMu.Lock()
 		lookupCancel := w.metadataCancel
 		w.metadataMu.Unlock()
@@ -403,14 +454,19 @@ func (w *Watch) Close() error {
 			ctx, cancel = context.WithTimeout(context.Background(), w.client.opts.commandTimeout)
 		}
 		defer cancel()
-		if terminal := w.conn.terminalError(); terminal != nil {
-			w.closeErr = terminal
-		} else {
-			reply, err := w.client.execOn(ctx, w.conn, "UNWATCH", "UNWATCH", nil)
-			if err == nil && (reply.Kind != ReplySimple || reply.Text != "OK") {
-				err = protocolErrorf("UNWATCH", "expected +OK")
+		if !w.rebalanced.Load() {
+			if terminal := w.conn.terminalError(); terminal != nil {
+				w.closeErr = terminal
+			} else {
+				reply, err := w.client.execOn(ctx, w.conn, "UNWATCH", "UNWATCH", nil)
+				if err == nil && (reply.Kind != ReplySimple || reply.Text != "OK") {
+					err = protocolErrorf("UNWATCH", "expected +OK")
+				}
+				w.closeErr = err
 			}
-			w.closeErr = err
+			if w.rebalanced.Load() {
+				w.closeErr = nil
+			}
 		}
 		_ = w.client.Close()
 		w.metadataMu.Lock()
@@ -629,6 +685,9 @@ func (w *Watch) Ack(ctx context.Context, revision uint64) error {
 		return closedError("ACK")
 	default:
 	}
+	if w.rebalanced.Load() {
+		return closedError("ACK")
+	}
 	if w.slot == "" {
 		return requestErrorf("ACK", "ACK requires a slot watch")
 	}
@@ -639,6 +698,9 @@ func (w *Watch) Ack(ctx context.Context, revision uint64) error {
 		return requestErrorf("ACK", "revision must not exceed the last returned change, chunks, progress or start position")
 	}
 	statement := "ACK " + strconv.FormatUint(revision, 10)
+	if w.member {
+		statement += " GENERATION " + literal(w.assignment.Generation)
+	}
 	if err := checkLimits(w.conn.info, "ACK", statement, nil); err != nil {
 		return err
 	}
@@ -666,6 +728,9 @@ func (w *Watch) Ack(ctx context.Context, revision uint64) error {
 		return interruptionError()
 	}
 	defer cn.unlockWrite()
+	if w.rebalanced.Load() {
+		return closedError("ACK")
+	}
 	if err := cn.terminalError(); err != nil {
 		return err
 	}
@@ -728,8 +793,9 @@ type ChunksEvent struct {
 	SchemaVersion uint64
 	Chunks        []ChunkFrame
 	Messages      []Message
-	Tag           []byte
-	Txn           *uint64
+	// Tag is nil for an untagged commit and non-nil for an explicit empty tag.
+	Tag []byte
+	Txn *uint64
 }
 
 func (e *ChunksEvent) GetPosition() Position { return e.Position }
@@ -807,7 +873,7 @@ func nullableTag(r Reply) ([]byte, error) {
 	if r.Kind == ReplyNull {
 		return nil, nil
 	}
-	if r.Kind != ReplyBulk || len(r.Bulk) > 256 {
+	if r.Kind != ReplyBulk || len(r.Bulk) > maxWriteTagBytes {
 		return nil, protocolErrorf("WATCH", "invalid tag")
 	}
 	return append([]byte{}, r.Bulk...), nil
@@ -914,6 +980,11 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 	}
 	pos := Position{string(a[1].Bulk), revision}
 	switch kind {
+	case "rebalance":
+		if !w.member || pos.Epoch != w.start.Epoch {
+			return bad()
+		}
+		return &RebalanceEvent{Position: pos}, nil
 	case "progress":
 		return &ProgressEvent{pos}, nil
 	case "resync":
@@ -1174,15 +1245,16 @@ func (c *Client) openWatchWithoutDescribe(ctx context.Context, table, statement,
 	}
 	w := c.newWatch(table, "", feature)
 	cn, err := w.client.connection(ctx)
+	var subscription *watchSubscription
 	if err == nil {
-		w.start, err = w.attach(ctx, cn, watchAfter(statement, after), feature)
+		w.start, subscription, err = w.attach(ctx, cn, watchAfter(statement, after), feature)
 	}
 	if err != nil {
 		w.ackCancel()
 		_ = w.client.Close()
 		return nil, err
 	}
-	w.useSubscription(cn)
+	w.useSubscription(cn, subscription)
 	w.delivered = w.start
 	w.enableResume(statement, "", "", feature, after)
 	return w, nil
@@ -1400,11 +1472,12 @@ func validatePublish(command string, message *Message) error {
 	return nil
 }
 
-func callPublished(ctx context.Context, s session, statement string, params [][]byte, message *Message) (Reply, error) {
-	if message != nil {
+func callWrite(ctx context.Context, s session, statement string, params [][]byte, clause blockClause) (Reply, error) {
+	if message := clause.publish; message != nil {
 		statement += " PUBLISH '" + message.Channel + "' $" + strconv.Itoa(len(params)+1)
 		params = append(params, message.Payload)
 	}
+	statement, params = appendTag(statement, params, clause.tag)
 	return s.call(ctx, statement, params)
 }
 
@@ -1426,7 +1499,7 @@ func parseMessages(r Reply) ([]Message, error) {
 func txChunkClause(opts []WriteOption) (blockClause, error) {
 	resolved := resolveWriteOptions(opts)
 	if resolved.ifAbsent || resolved.ifVersion != nil || resolved.condition != nil || len(resolved.args) != 0 {
-		return blockClause{}, requestErrorf("SET CHUNK", "only PUBLISH is supported on transaction chunk writes")
+		return blockClause{}, requestErrorf("SET CHUNK", "only PUBLISH and TAG are supported on transaction chunk writes")
 	}
-	return blockClause{publish: resolved.publish}, validatePublish("SET CHUNK", resolved.publish)
+	return blockClause{publish: resolved.publish, tag: resolved.tag}, validateWriteMetadata("SET CHUNK", resolved)
 }

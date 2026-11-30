@@ -420,6 +420,8 @@ type Schema struct {
 	Follower bool
 	// Checks are the table's CHECK constraints; nil without any.
 	Checks []Check
+	// Indexes are the table's secondary indexes, or nil when omitted.
+	Indexes []IndexDef
 	// Fenced is the reason a fenced table is out of service until RECOVER
 	// TABLE, nil for a table in service; its Revision is then nil.
 	Fenced *string
@@ -494,6 +496,7 @@ func (s *Schema) clone() *Schema {
 		out.Fenced = &reason
 	}
 	out.ChunkColumns = cloneColumns(s.ChunkColumns)
+	out.Indexes = slices.Clone(s.Indexes)
 	out.Columns = make([]Column, len(s.Columns))
 	for i, column := range s.Columns {
 		column.Default = cloneValue(column.Default)
@@ -541,7 +544,7 @@ func parseSchema(reply Reply) (*Schema, error) {
 		return bad("version")
 	}
 
-	for _, key := range []string{"epoch", "revision", "dims", "chunk_columns", "checks", "fenced"} {
+	for _, key := range []string{"epoch", "revision", "dims", "chunk_columns", "checks", "indexes", "fenced"} {
 		value, exists := reply.Lookup(key)
 		if !exists {
 			continue
@@ -579,6 +582,12 @@ func parseSchema(reply Reply) (*Schema, error) {
 				}
 				schema.Checks = append(schema.Checks, Check{Name: string(name.Bulk), Expression: string(expression.Bulk)})
 			}
+		case "indexes":
+			indexes, err := parseIndexes(value)
+			if err != nil {
+				return nil, err
+			}
+			schema.Indexes = indexes
 		case "fenced":
 			if value.Kind != ReplyBulk {
 				return bad(key)
@@ -822,14 +831,16 @@ func tableStatementTargets(statement string) []string {
 func schemaTargets(verb string, statement *string) []string {
 	var object string
 	switch verb {
-	case "CREATE", "ALTER", "DROP", "RESTORE", "RECOVER":
+	case "CREATE", "ALTER", "DROP", "RESTORE", "RECOVER", "PROMOTE":
 		object = "TABLE"
 	case "SWAP":
 		object = "TABLES"
 	default:
 		return nil
 	}
-	if !strings.EqualFold(takeSchemaToken(statement), object) {
+	token := takeSchemaToken(statement)
+	index := (verb == "CREATE" || verb == "DROP") && strings.EqualFold(token, "INDEX")
+	if !index && !strings.EqualFold(token, object) {
 		return nil
 	}
 	table := takeSchemaToken(statement)
@@ -838,6 +849,12 @@ func schemaTargets(verb string, statement *string) []string {
 			return nil
 		}
 		if !strings.EqualFold(takeSchemaToken(statement), "EXISTS") {
+			return nil
+		}
+		table = takeSchemaToken(statement)
+	}
+	if index {
+		if !isName(table) || !strings.EqualFold(takeSchemaToken(statement), "ON") {
 			return nil
 		}
 		table = takeSchemaToken(statement)

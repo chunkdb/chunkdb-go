@@ -25,6 +25,7 @@ type TxOption func(*txOptions)
 type txOptions struct {
 	retries  int
 	readOnly bool
+	tag      []byte
 }
 
 // TxReadOnly runs the transaction as BEGIN READ ONLY. It reads a common
@@ -60,6 +61,12 @@ func (c *Client) Transaction(ctx context.Context, fn func(tx *Tx) error, opts ..
 			opt(&options)
 		}
 	}
+	if options.readOnly && options.tag != nil {
+		return 0, requestErrorf("BEGIN", "READ ONLY cannot be combined with TAG")
+	}
+	if err := validateTag("BEGIN", options.tag); err != nil {
+		return 0, err
+	}
 
 	release, err := c.holdConnection(ctx, "BEGIN")
 	if err != nil {
@@ -68,7 +75,7 @@ func (c *Client) Transaction(ctx context.Context, fn func(tx *Tx) error, opts ..
 	defer release()
 
 	for attempt := 0; ; attempt++ {
-		version, err := c.runTransaction(ctx, fn, options.readOnly)
+		version, err := c.runTransaction(ctx, fn, options)
 		var conflict *ConflictError
 		if !errors.As(err, &conflict) || attempt >= options.retries {
 			return version, err
@@ -95,16 +102,23 @@ func txBackoff(ctx context.Context, attempt int) error {
 
 // runTransaction runs fn once, from BEGIN to COMMIT or ROLLBACK. A returned
 // [*ConflictError] means the transaction ended with CONFLICT and may run again.
-func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, readOnly bool) (uint64, error) {
+func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, options txOptions) (uint64, error) {
 	established, err := c.connection(ctx)
 	if err != nil {
 		return 0, err
 	}
 	begin := "BEGIN"
-	if readOnly {
+	if options.readOnly {
 		begin = "BEGIN READ ONLY"
 	}
-	reply, err := c.execOn(ctx, established, "BEGIN", begin, nil)
+	var params [][]byte
+	if options.tag != nil {
+		begin, params = appendTag(begin, nil, options.tag)
+		if err := checkLimits(established.info, "BEGIN", begin, params); err != nil {
+			return 0, err
+		}
+	}
+	reply, err := c.execOn(ctx, established, "BEGIN", begin, params)
 	if err == nil {
 		err = expectSimple(reply, "BEGIN", "OK")
 	}
@@ -359,7 +373,7 @@ func (tx *Tx) SetChunk(ctx context.Context, table string, cx, cy int64, chunk *C
 	return tx.SetChunkWithOptions(ctx, table, cx, cy, chunk)
 }
 
-// SetChunkWithOptions stages the write with an optional [WithPublish] message.
+// SetChunkWithOptions stages the write with optional [WithPublish] and [WithTag].
 func (tx *Tx) SetChunkWithOptions(ctx context.Context, table string, cx, cy int64, chunk *Chunk, opts ...WriteOption) error {
 	clause, err := txChunkClause(opts)
 	if err != nil {
@@ -377,7 +391,7 @@ func (tx *Tx) SetChunkRaw(ctx context.Context, table string, cx, cy int64, form 
 	return tx.SetChunkRawWithOptions(ctx, table, cx, cy, form)
 }
 
-// SetChunkRawWithOptions stages the write with an optional [WithPublish] message.
+// SetChunkRawWithOptions stages the write with optional [WithPublish] and [WithTag].
 func (tx *Tx) SetChunkRawWithOptions(ctx context.Context, table string, cx, cy int64, form []byte, opts ...WriteOption) error {
 	clause, err := txChunkClause(opts)
 	if err != nil {
@@ -471,7 +485,7 @@ func (tx *Tx) SetChunk3D(ctx context.Context, table string, x, y, z int64, chunk
 	return tx.SetChunk3DWithOptions(ctx, table, x, y, z, chunk)
 }
 
-// SetChunk3DWithOptions stages the write with an optional [WithPublish] message.
+// SetChunk3DWithOptions stages the write with optional [WithPublish] and [WithTag].
 func (tx *Tx) SetChunk3DWithOptions(ctx context.Context, table string, x, y, z int64, chunk *Chunk, opts ...WriteOption) error {
 	clause, err := txChunkClause(opts)
 	if err != nil {
@@ -488,7 +502,7 @@ func (tx *Tx) SetChunkRaw3D(ctx context.Context, table string, x, y, z int64, fo
 	return tx.SetChunkRaw3DWithOptions(ctx, table, x, y, z, form)
 }
 
-// SetChunkRaw3DWithOptions stages the write with an optional [WithPublish] message.
+// SetChunkRaw3DWithOptions stages the write with optional [WithPublish] and [WithTag].
 func (tx *Tx) SetChunkRaw3DWithOptions(ctx context.Context, table string, x, y, z int64, form []byte, opts ...WriteOption) error {
 	clause, err := txChunkClause(opts)
 	if err != nil {

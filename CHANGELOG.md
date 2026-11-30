@@ -9,6 +9,11 @@ uses protocol 3 (CQL); see the engine's
 ## Unreleased
 
 ### Added
+- Add `CreateIndex`, `DropIndex` and `Schema.Indexes` for secondary indexes, including catalog changes and index build progress in `ShowConnections` (chunkdb/chunkdb#151).
+- Add paged `GetBlocksWhereRaw` value lookups with bounded RESP rows and explicit `AllowScan` for filtered block pages. Expose the rectangular lookup opt-in through HELLO session options (chunkdb/chunkdb#151).
+- Join durable slot member groups with `WatchOptions.Member`, report assigned partitions, qualify acknowledgements by generation, and rejoin on the original socket with `Watch.Rejoin` after a rebalance (chunkdb/chunkdb#151).
+- Add `WithTag` for block and chunk writes and `TxTag` for transactions, including explicit empty tags (chunkdb/chunkdb#151).
+- Add `PromoteTable` for direct follower promotion and expose continuous WAL archive counters in `TableStats` (chunkdb/chunkdb#151).
 - Accept ordered address lists in connection URIs or `Options.Addresses`. Discover a serving primary for the selected table, preserve definitive write errors and unknown outcomes, and resume watches from delivered positions after checking projection identity and slot progress. Numeric `IF VERSION` and connection controls use a direct endpoint (chunkdb/chunkdb#155).
 - Preserve the acknowledged `Applied` and `Version` of a block write with `RETURNING` when its rows fail to decode (chunkdb/chunkdb#155).
 - Filter ordinary watches and durable slots with `WatchOptions.Channels` and `SlotOptions.Channels`. Show the persisted channels through `Slots` and catalog feeds, and expose `TableStats.PresentBlocks` and `ConflictSnapshotBusy` (chunkdb/chunkdb#151).

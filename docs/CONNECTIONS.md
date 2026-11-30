@@ -43,6 +43,8 @@ URI-escape reserved password characters, or supply unescaped credentials through
 Every connection authenticates separately with SCRAM-SHA-256.
 Use TLS over an untrusted network because authentication does not encrypt subsequent data.
 
+Use `Options.SessionOptions` to request HELLO options. Set `"default_tag": []byte("import-42")` to give writes a default tag, or `"block_value_lookup": true` to require explicit scan permission for large filtered GET BLOCKS rectangles. Inspect `ServerInfo().Options` for applied values and `ServerInfo().NotApplied` for declined options. See [Write tags](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/write-tags.md) and [Secondary indexes](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/secondary-indexes.md).
+
 ## Connect to several addresses
 
 Use a comma-separated authority and select the table whose primary the client should find.
@@ -75,6 +77,8 @@ A projected watch reattaches by matching the original column IDs to their curren
 
 Before any event arrives on a watch opened without `AFTER`, a slot watch uses the slot's saved position and a catalog watch requests its initial snapshot. Slot watches keep their slot and filters and reattach without takeover. A slot schema push can share a revision with a change and leaves the resume position at the previous completed event. Promotion carries no slots. An absent slot returns the server's error, and a slot that starts ahead of the consumer returns a rebuild error before delivering later events. After a successful `ReplaceAreas`, automatic resume uses the replacement areas once delivery reaches the transition position. An earlier disconnect returns an error because part of the old-area stream may be missing.
 
+Use `Watch.Rejoin` on the original socket after a rebalance. After a disconnect, open a fresh [slot member watch](SLOTS.md#join-a-member-group) and account for the server's reservation window. Each watch receives its own assignment and generation.
+
 ## Timeouts and retries
 
 - `NewClient` connects on its first request; `Connect` and `ConnectURI` connect immediately.
@@ -86,7 +90,7 @@ Before any event arrives on a watch opened without `AFTER`, a slot watch uses th
 - Cancelling an in-flight request with no committed reply closes the connection. A reply the reader has committed takes precedence over a write failure or deadline.
 - A request whose connection is lost, or whose deadline or context ends, after it was sent fails with `ErrConnection`, `ErrTLS` or `ErrTimeout` and `Error.RetryClass` `unknown_outcome`: it may have applied, so check before repeating it.
 - Inside a transaction only COMMIT fails that way; the server rolls back the statements before it when the connection closes.
-- Requests pipelined behind a recognized connection-closing reply fail with `ErrConnection` and no retry class because the server did not execute them. The client uses the reply code and structured reason, such as `INVALID_ARGUMENT reason=statement_parameter_limit` for an aggregate parameter limit. A successful self-KILL map carries `reason: "self_kill"`. An older self-KILL reply can be identified from its requested connection ID. If the server closes without a recognized terminal reply, sent requests whose replies are lost can report `unknown_outcome`. See [connection-closing replies](https://github.com/chunkdb/chunkdb/blob/main/docs/PROTOCOL.md#connection-closing-replies).
+- Requests pipelined behind a recognized connection-closing reply fail with `ErrConnection` and no retry class because the server did not execute them. The client uses the reply code and structured reason, such as `INVALID_ARGUMENT reason=statement_parameter_limit` for an aggregate parameter limit. A successful self-KILL map carries `reason: "self_kill"`. An older self-KILL reply can be identified from its requested connection ID. If the server closes without a recognized terminal reply, sent requests whose replies are lost can report `unknown_outcome`. See [connection-closing replies](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/connection-closing-replies.md).
 
 ## TLS
 

@@ -161,6 +161,8 @@ func checkRoutedStatement(command, statement string) error {
 	statement = strings.TrimLeft(statement, " \t")
 	verb, rest := takeCQLWord(statement)
 	switch {
+	case strings.EqualFold(verb, "PROMOTE"):
+		return requestErrorf(command, "promotion requires a direct, single-address client")
 	case strings.EqualFold(verb, "KILL"), strings.EqualFold(verb, "CANCEL"):
 		return requestErrorf(command, "numeric connection controls require a direct, single-address client")
 	case strings.EqualFold(verb, "SET"), strings.EqualFold(verb, "DELETE"):
