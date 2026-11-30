@@ -82,10 +82,14 @@ jobs:
             fi
           )
 
-          # Fetch the exact checkout through Go's VCS and module archive path.
-          # The PR merge revision may only be advertised by the checkout's HEAD.
+          # Give Go a bare origin that advertises the exact checkout as a branch
+          # and can serve its full history when Go resolves a pseudo-version.
+          candidate_origin=$(mktemp -d)
+          git init --bare --initial-branch=ci-candidate "$candidate_origin"
+          git -C "$candidate_origin" fetch --tags "$GITHUB_WORKSPACE" HEAD:refs/heads/ci-candidate
+          test "$(git -C "$candidate_origin" rev-parse refs/heads/ci-candidate)" = "$GITHUB_SHA"
           GOPROXY=direct GOSUMDB=off GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="url.file://${GITHUB_WORKSPACE}/.insteadOf" \
+            GIT_CONFIG_KEY_0="url.file://${candidate_origin}/.insteadOf" \
             GIT_CONFIG_VALUE_0=https://github.com/chunkdb/chunkdb-go \
             smoke "$GITHUB_SHA"
 

@@ -8,6 +8,10 @@ Use the [organization contribution guide](https://github.com/chunkdb/.github/blo
 - Add a file in the package directory only for a new subject.
 - Add nothing to the repository root.
 
+## Release tags
+
+Tag the repository commit containing `v2/go.mod` with a tag such as `v2.0.0`. Go uses that repository-level tag for `github.com/chunkdb/chunkdb-go/v2`.
+
 ## Local checks
 
 Use the Go toolchain declared in `v2/go.mod`.

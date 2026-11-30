@@ -9,8 +9,10 @@ It requires Go 1.25 or newer and uses only the standard library.
 ## Install
 
 ```bash
-go get github.com/chunkdb/chunkdb-go/v2
+go get github.com/chunkdb/chunkdb-go/v2@latest
 ```
+
+Version 2 has no tagged release yet. Go can resolve `@latest` to a v2 pseudo-version from the default branch. To pin the install or example to a specific revision, replace `@latest` with a v2 commit or pseudo-version.
 
 ## Store and watch blocks
 
@@ -39,6 +41,7 @@ results, err := client.Migrate(ctx, []chunkdb.Migration{{
 ```
 
 A rerun skips the applied migration and prints `schema: skipped`.
+From a local checkout, use `go run ./examples/world` in `v2/`.
 See [Operations](docs/OPERATIONS.md) for migration rules.
 
 ## Data layout
