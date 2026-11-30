@@ -40,11 +40,6 @@ func TestParseColumnType(t *testing.T) {
 			t.Fatalf("ParseColumnType(%q): got %v, want an error", text, err)
 		}
 	}
-	for _, size := range []int64{1 << 31, math.MaxUint32} {
-		if int64(int(size)) == size && (TypeText(int(size)).validate() == nil || TypeBytes(int(size)).validate() == nil) {
-			t.Fatalf("size %d was accepted", size)
-		}
-	}
 	for _, text := range []string{"u10", "i8", "bool", "f32", "f64", "bits(3)", "text(16)", "bytes(4)"} {
 		parsed, _ := ParseColumnType(text)
 		if parsed.String() != text {

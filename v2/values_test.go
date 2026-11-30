@@ -9,6 +9,14 @@ import (
 	"github.com/chunkdb/chunkdb-go/v2/internal/wire"
 )
 
+func TestValidateColumnTypeRejectsOversize(t *testing.T) {
+	for _, size := range []int64{1 << 31, math.MaxUint32} {
+		if int64(int(size)) == size && (TypeText(int(size)).validate() == nil || TypeBytes(int(size)).validate() == nil) {
+			t.Fatalf("size %d was accepted", size)
+		}
+	}
+}
+
 func TestDecodeValue(t *testing.T) {
 	cases := []struct {
 		typ   ColumnType
