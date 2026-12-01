@@ -293,3 +293,112 @@ func TestChunkLocalThreeDimensionalOrder(t *testing.T) {
 		t.Fatalf("negative address: %d,%d,%d / %d,%d,%d", cx, cy, cz, x, y, z)
 	}
 }
+
+func TestChunkBlockEditsWire(t *testing.T) {
+	const write = "SET CHUNK -1 0 0 IN space BLOCKS (SET -2 0 0 n = $1), (DELETE -1 1 0)"
+	const staged = "SET CHUNK -1 0 0 IN space BLOCKS (SET -2 0 0 n = $1)"
+	const guarded = write + " IF VERSION 11 PUBLISH 'world.changes' $2 TAG $3"
+	s := fakeserver.New(t, fakeserver.WithHello(func(s *fakeserver.Server, c net.Conn, line string) {
+		switch line {
+		case "DESCRIBE space":
+			fakeserver.WriteRaw(c, testfixture.ModelDescription(3, false))
+		case "BEGIN":
+			fakeserver.WriteSimple(c, "OK")
+		case "COMMIT":
+			fakeserver.WriteRaw(c, ":13\r\n")
+		case guarded, staged:
+			params := s.ParamsOf(c)
+			if len(params) == 0 || !slices.Equal(params[0], []byte{9, 0, 0, 0, 0, 0, 0, 0}) {
+				t.Errorf("unexpected value frames %v", params)
+			}
+			if line == staged {
+				if len(params) != 1 {
+					t.Error(params)
+				}
+				fakeserver.WriteRaw(c, "_\r\n")
+			} else {
+				if len(params) != 3 || string(params[1]) != "changed" || params[2] == nil || len(params[2]) != 0 {
+					t.Error(params)
+				}
+				fakeserver.WriteRaw(c, ":12\r\n")
+			}
+		default:
+			t.Errorf("unexpected request %q", line)
+			fakeserver.WriteSimple(c, "unexpected")
+		}
+	}))
+	c := newTestClient(t, s, nil)
+	edits := []ChunkBlockEdit3D{
+		{Point: BlockPoint3D{X: -2}, Values: Record{"n": 9}},
+		{Point: BlockPoint3D{X: -1, Y: 1}, Delete: true},
+	}
+	version, err := c.SetChunkBlocks3D(t.Context(), "space", -1, 0, 0, edits,
+		IfVersion(11), WithPublish("world.changes", []byte("changed")), WithTag([]byte{}))
+	if err != nil || version != 12 {
+		t.Fatal(version, err)
+	}
+	version, err = c.Transaction(t.Context(), func(tx *Tx) error {
+		return tx.SetChunkBlocks3D(t.Context(), "space", -1, 0, 0, edits[:1])
+	})
+	if err != nil || version != 13 {
+		t.Fatal(version, err)
+	}
+	if _, err := c.SetChunkBlocks3D(t.Context(), "space", -1, 0, 0, nil); !errors.Is(err, ErrProtocol) {
+		t.Fatal(err)
+	}
+}
+
+func TestChunkBlockEditsCheckRequestBudgets(t *testing.T) {
+	payload := make([]byte, 16<<20)
+	description := fakeserver.DescribeReply("world", 1, []string{
+		testfixture.FakeColumn(1, "payload", "bytes(16777216)", false, false, "_\r\n"),
+		testfixture.FakeColumn(2, "n", "u8", false, false, "_\r\n"),
+	})
+	description = strings.Replace(description, testfixture.RespBulk("chunk")+"*2\r\n:2\r\n:2\r\n",
+		testfixture.RespBulk("chunk")+"*2\r\n:4\r\n:4\r\n", 1)
+	for _, tc := range []struct {
+		name, limitKey, limit, message string
+		edits                          []ChunkBlockEdit
+		opts                           []WriteOption
+	}{
+		{name: "payload bytes", message: "assignment limit", edits: []ChunkBlockEdit{
+			{Point: BlockPoint{X: 0, Y: 0}, Values: Record{"payload": payload}},
+			{Point: BlockPoint{X: 1, Y: 0}, Values: Record{"payload": payload}},
+			{Point: BlockPoint{X: 0, Y: 1}, Values: Record{"payload": payload}},
+			{Point: BlockPoint{X: 1, Y: 1}, Values: Record{"payload": payload}},
+			{Point: BlockPoint{X: 0, Y: 2}, Values: Record{"payload": payload}},
+		}},
+		{name: "parameter count including metadata", limitKey: "max_parameters", limit: ":2\r\n", message: "2-parameter limit",
+			edits: []ChunkBlockEdit{{Values: Record{"n": 1}}}, opts: []WriteOption{WithPublish("edits", []byte{}), WithTag([]byte{})}},
+		{name: "line bytes", limitKey: "max_line_bytes", limit: ":40\r\n", message: "40-byte line limit",
+			edits: []ChunkBlockEdit{{Values: Record{"n": 1, "payload": []byte{}}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hello := fakeserver.HelloReply
+			if tc.limitKey != "" {
+				old := testfixture.RespBulk(tc.limitKey) + ":65536\r\n"
+				if tc.limitKey == "max_parameters" {
+					old = testfixture.RespBulk(tc.limitKey) + ":65535\r\n"
+				}
+				hello = strings.Replace(hello, old, testfixture.RespBulk(tc.limitKey)+tc.limit, 1)
+			}
+			server := fakeserver.New(t, func(_ *fakeserver.Server, conn net.Conn, line string) {
+				switch line {
+				case "HELLO 3":
+					fakeserver.WriteRaw(conn, hello)
+				case "DESCRIBE world":
+					fakeserver.WriteRaw(conn, description)
+				default:
+					t.Errorf("oversized batch sent: %q", line)
+					fakeserver.WriteRaw(conn, ":1\r\n")
+				}
+			})
+			c := newTestClient(t, server, nil)
+			_, err := c.SetChunkBlocks(t.Context(), "world", 0, 0, tc.edits, tc.opts...)
+			var rejected *Error
+			if !errors.As(err, &rejected) || rejected.Phase != PhaseRequest || !strings.Contains(err.Error(), tc.message) {
+				t.Fatal(err)
+			}
+		})
+	}
+}

@@ -69,7 +69,7 @@ func slotName(command, name string) error {
 // CreateSlot creates a durable slot at the table's current frontier. An empty
 // table uses the default table. This needs ADMIN on the table.
 func (c *Client) CreateSlot(ctx context.Context, table, name string) error {
-	return c.slotStatement(ctx, "CREATE SLOT", "", table, name)
+	return c.CreateSlotWithOptions(ctx, table, name, SlotOptions{})
 }
 
 // DropSlot removes a slot and invalidates its active watch. An empty table
@@ -80,12 +80,27 @@ func (c *Client) DropSlot(ctx context.Context, table, name string, guard ...Guar
 	if err != nil {
 		return err
 	}
-	return c.slotStatement(ctx, "DROP SLOT", clause, table, name)
+	return c.dropSlot(ctx, table, name, clause, "")
 }
 
-// slotStatement sends command, then guard (a guard clause or ""), the slot
-// name and its table.
-func (c *Client) slotStatement(ctx context.Context, command, guard, table, name string) error {
+// DropSlotOptions selects existence and epoch guards for DROP SLOT.
+type DropSlotOptions struct {
+	IfExists bool
+	// IfEpoch requires this table epoch before removing the slot.
+	IfEpoch string
+}
+
+// DropSlotWithOptions removes a slot with optional existence and epoch guards.
+func (c *Client) DropSlotWithOptions(ctx context.Context, table, name string, opts DropSlotOptions) error {
+	guard := ""
+	if opts.IfExists {
+		guard = " IF EXISTS"
+	}
+	return c.dropSlot(ctx, table, name, guard, opts.IfEpoch)
+}
+
+func (c *Client) dropSlot(ctx context.Context, table, name, guard, epoch string) error {
+	const command = "DROP SLOT"
 	if err := slotName(command, name); err != nil {
 		return err
 	}
@@ -93,11 +108,25 @@ func (c *Client) slotStatement(ctx context.Context, command, guard, table, name 
 	if err != nil {
 		return err
 	}
-	reply, err := c.call(ctx, command+guard+" '"+name+"' ON "+table, nil)
+	epochClause, err := slotEpochClause(command, epoch)
+	if err != nil {
+		return err
+	}
+	reply, err := c.call(ctx, command+guard+" '"+name+"' ON "+table+epochClause, nil)
 	if err != nil {
 		return err
 	}
 	return expectSimple(reply, command, "OK")
+}
+
+func slotEpochClause(command, epoch string) (string, error) {
+	if epoch == "" {
+		return "", nil
+	}
+	if !wire.ValidEpoch(epoch) {
+		return "", requestErrorf(command, "epoch must be 32 hex digits")
+	}
+	return " IF EPOCH '" + epoch + "'", nil
 }
 
 // Slots lists durable slots, including lost ones. An empty table lists all
@@ -261,6 +290,13 @@ func (p *Pool) CreateSlot(ctx context.Context, table, name string) error {
 // DropSlot runs Client.DropSlot on a leased client.
 func (p *Pool) DropSlot(ctx context.Context, table, name string, guard ...Guard) error {
 	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error { return c.DropSlot(ctx, table, name, guard...) })
+}
+
+// DropSlotWithOptions runs [Client.DropSlotWithOptions] on a leased client.
+func (p *Pool) DropSlotWithOptions(ctx context.Context, table, name string, opts DropSlotOptions) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error {
+		return c.DropSlotWithOptions(ctx, table, name, opts)
+	})
 }
 
 // Slots runs Client.Slots on a leased client.
@@ -430,6 +466,8 @@ type SlotOptions struct {
 	NoBefore    bool
 	Chunks      bool
 	IfNotExists bool
+	// IfEpoch requires this table epoch before creating the slot.
+	IfEpoch string
 	// Channels persists a filter for mutations publishing on any listed
 	// channel. An empty list creates the slot without a channel filter.
 	Channels []string
@@ -455,6 +493,10 @@ func (c *Client) CreateSlotWithOptions(ctx context.Context, table, name string, 
 	if err != nil {
 		return err
 	}
+	epoch, err := slotEpochClause(command, opts.IfEpoch)
+	if err != nil {
+		return err
+	}
 	filters, err := feedFilterClause(command, append(optionalArea(opts.Area), opts.Areas...), append(optionalArea(opts.Area3D), opts.Areas3D...), opts.Columns, opts.NoBefore, opts.Chunks, opts.Channels)
 	if err != nil {
 		return err
@@ -475,7 +517,7 @@ func (c *Client) CreateSlotWithOptions(ctx context.Context, table, name string, 
 	if opts.IfNotExists {
 		statement += " IF NOT EXISTS"
 	}
-	statement += " '" + name + "' ON " + table + filters
+	statement += " '" + name + "' ON " + table + epoch + filters
 	reply, err := c.call(ctx, statement, nil)
 	if err != nil {
 		return err

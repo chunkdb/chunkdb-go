@@ -179,6 +179,28 @@ func (c *Client) resetSchemas(cn *conn) {
 	c.schemaMu.Lock()
 	defer c.schemaMu.Unlock()
 	c.schemaConn = cn
+	c.clearSchemasLocked()
+}
+
+func (c *Client) forgetAllSchemas() {
+	c.schemaMu.Lock()
+	defer c.schemaMu.Unlock()
+	c.clearSchemasLocked()
+}
+
+func (c *Client) invalidateCatalogSchemas() {
+	if c.pool == nil {
+		c.forgetAllSchemas()
+		return
+	}
+	c.pool.mu.Lock()
+	defer c.pool.mu.Unlock()
+	for client := range c.pool.clients {
+		client.forgetAllSchemas()
+	}
+}
+
+func (c *Client) clearSchemasLocked() {
 	clear(c.schemas)
 	for table, state := range c.schemaFetches {
 		state.generation++
@@ -297,6 +319,9 @@ type ColumnDef struct {
 	// DefaultCommitTime stamps a non-null u64 block column on commit.
 	// It excludes Default.
 	DefaultCommitTime bool
+	// Checks adds inline constraints in CREATE TABLE. An unnamed check uses
+	// this column's name. Expressions are trusted CQL text.
+	Checks []Check
 }
 
 // TableSpec describes a new table for [Client.CreateTable].
@@ -304,8 +329,8 @@ type TableSpec struct {
 	Columns []ColumnDef
 	// ChunkColumns describes one row of values attached to each chunk.
 	ChunkColumns []ColumnDef
-	// ChunkWidth and ChunkHeight are the blocks of a chunk; both are
-	// required.
+	// ChunkWidth and ChunkHeight are the blocks of a chunk; both zero
+	// use the server default for a two-dimensional table.
 	ChunkWidth  int
 	ChunkHeight int
 	// ChunkDepth selects three dimensions when positive; zero selects two.
@@ -318,6 +343,8 @@ type TableSpec struct {
 	Options     TableOptions
 	// FollowerEpoch creates a follower with this primary table epoch.
 	FollowerEpoch string
+	// Checks adds table-level constraints. Expressions are trusted CQL text.
+	Checks []Check
 }
 
 // Conversion is how [Client.AlterColumnType] converts stored values that the
@@ -374,7 +401,8 @@ func (c *Client) CreateTable(ctx context.Context, table string, spec TableSpec, 
 	if len(spec.Columns) == 0 {
 		return requestErrorf(command, "a table needs at least one column")
 	}
-	if spec.ChunkWidth <= 0 || spec.ChunkHeight <= 0 || spec.ChunkDepth < 0 {
+	if spec.ChunkWidth < 0 || spec.ChunkHeight < 0 || (spec.ChunkWidth == 0) != (spec.ChunkHeight == 0) ||
+		spec.ChunkDepth < 0 || (spec.ChunkWidth == 0 && spec.ChunkDepth != 0) {
 		return requestErrorf(command, "the chunk size must be positive, got %dx%d", spec.ChunkWidth, spec.ChunkHeight)
 	}
 	if spec.LargeWidth < 0 || spec.LargeHeight < 0 || (spec.LargeWidth == 0) != (spec.LargeHeight == 0) {
@@ -391,12 +419,21 @@ func (c *Client) CreateTable(ctx context.Context, table string, spec TableSpec, 
 		if err != nil {
 			return annotate(command, err)
 		}
+		for _, check := range column.Checks {
+			text, err := checkDefinition(command, check)
+			if err != nil {
+				return err
+			}
+			definition += " " + text
+		}
 		definitions = append(definitions, definition)
 	}
-	statement := "CREATE TABLE" + clause + " " + name + " (" + strings.Join(definitions, ", ") + ") CHUNK " +
-		strconv.Itoa(spec.ChunkWidth) + " x " + strconv.Itoa(spec.ChunkHeight)
-	if spec.ChunkDepth > 0 {
-		statement += " x " + strconv.Itoa(spec.ChunkDepth)
+	statement := "CREATE TABLE" + clause + " " + name + " (" + strings.Join(definitions, ", ") + ")"
+	if spec.ChunkWidth != 0 {
+		statement += " CHUNK " + strconv.Itoa(spec.ChunkWidth) + " x " + strconv.Itoa(spec.ChunkHeight)
+		if spec.ChunkDepth > 0 {
+			statement += " x " + strconv.Itoa(spec.ChunkDepth)
+		}
 	}
 	if spec.LargeWidth > 0 {
 		statement += " LARGE " + strconv.Itoa(spec.LargeWidth) + " x " + strconv.Itoa(spec.LargeHeight)
@@ -410,6 +447,9 @@ func (c *Client) CreateTable(ctx context.Context, table string, spec TableSpec, 
 			if column.DefaultCommitTime {
 				return requestErrorf(command, "chunk columns cannot use DEFAULT COMMIT_TIME")
 			}
+			if len(column.Checks) != 0 {
+				return requestErrorf(command, "chunk columns cannot declare CHECK constraints")
+			}
 			definition, err := columnDefinition(column)
 			if err != nil {
 				return annotate(command, err)
@@ -417,6 +457,13 @@ func (c *Client) CreateTable(ctx context.Context, table string, spec TableSpec, 
 			metadata = append(metadata, definition)
 		}
 		statement += " CHUNK COLUMNS (" + strings.Join(metadata, ", ") + ")"
+	}
+	for _, check := range spec.Checks {
+		text, err := checkDefinition(command, check)
+		if err != nil {
+			return err
+		}
+		statement += " " + text
 	}
 	options := optionAssignments(spec.Options)
 	if spec.Options.ExpireColumn != "" {
@@ -497,6 +544,9 @@ func optionAssignments(options TableOptions) []string {
 // that name is left as it is.
 func (c *Client) AddColumn(ctx context.Context, table string, column ColumnDef, guard ...Guard) error {
 	const command = "ALTER TABLE"
+	if len(column.Checks) != 0 {
+		return requestErrorf(command, "use AddCheck to add constraints to an existing table")
+	}
 	name, err := c.tableName(command, table)
 	if err != nil {
 		return err
@@ -1150,6 +1200,9 @@ func (c *Client) AddChunkColumn(ctx context.Context, table string, column Column
 	if column.DefaultCommitTime {
 		return requestErrorf("ALTER TABLE", "chunk columns cannot use DEFAULT COMMIT_TIME")
 	}
+	if len(column.Checks) != 0 {
+		return requestErrorf("ALTER TABLE", "chunk columns cannot declare CHECK constraints")
+	}
 	name, err := c.tableName("ALTER TABLE", table)
 	if err != nil {
 		return err
@@ -1317,17 +1370,25 @@ func (c *Client) AddCheck(ctx context.Context, table, name, condition string) er
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(condition) == "" {
-		return requestErrorf(command, "a CHECK needs a condition")
+	check, err := checkDefinition(command, Check{Name: name, Expression: condition})
+	if err != nil {
+		return err
 	}
-	statement := "ALTER TABLE " + tableName + " ADD CHECK "
-	if name != "" {
-		if err := checkNames(command, "check", name); err != nil {
-			return err
+	return c.tableStatement(ctx, tableName, command+" "+tableName+" ADD "+check)
+}
+
+func checkDefinition(command string, check Check) (string, error) {
+	if strings.TrimSpace(check.Expression) == "" {
+		return "", requestErrorf(command, "a CHECK needs a condition")
+	}
+	name := ""
+	if check.Name != "" {
+		if err := checkNames(command, "check", check.Name); err != nil {
+			return "", err
 		}
-		statement += name + " "
+		name = check.Name + " "
 	}
-	return c.tableStatement(ctx, tableName, statement+"("+condition+")")
+	return "CHECK " + name + "(" + check.Expression + ")", nil
 }
 
 // DropCheck drops a CHECK constraint by name; with ifExists an absent one is
@@ -1453,12 +1514,24 @@ type IndexDef struct {
 	// Prefix is zero when the server reports NULL (a full-column index).
 	Prefix uint64
 	State  string
+	// ChunksDone and ChunksTotal report progress for a building index.
+	// Both are zero when DESCRIBE omits progress.
+	ChunksDone, ChunksTotal uint64
 }
+
+// IndexOptions selects a secondary index key. Prefix zero uses the full
+// fixed-width value. Text and bytes require a prefix of 1 to 256 bytes.
+type IndexOptions struct{ Prefix uint64 }
 
 // CreateIndex builds a secondary index on one fixed-width block column.
 // It requires ADMIN on the table and activation of secondary_indexes.
 // An empty table uses the default table. [IfNotExists] accepts an existing name.
 func (c *Client) CreateIndex(ctx context.Context, table, index, column string, guard ...Guard) error {
+	return c.CreateIndexWithOptions(ctx, table, index, column, IndexOptions{}, guard...)
+}
+
+// CreateIndexWithOptions builds a secondary index with an optional byte prefix.
+func (c *Client) CreateIndexWithOptions(ctx context.Context, table, index, column string, opts IndexOptions, guard ...Guard) error {
 	const command = "CREATE INDEX"
 	name, err := c.tableName(command, table)
 	if err != nil {
@@ -1473,6 +1546,12 @@ func (c *Client) CreateIndex(ctx context.Context, table, index, column string, g
 	}
 	if err := checkNames(command, "column", column); err != nil {
 		return err
+	}
+	if opts.Prefix > 256 {
+		return requestErrorf(command, "index prefix exceeds 256 bytes")
+	}
+	if opts.Prefix != 0 {
+		column += " PREFIX " + strconv.FormatUint(opts.Prefix, 10)
 	}
 	return c.tableStatement(ctx, name, command+clause+" "+index+" ON "+name+" ("+column+")")
 }
@@ -1524,6 +1603,16 @@ func parseIndexes(reply Reply) ([]IndexDef, error) {
 			}
 			index.Prefix = n
 		}
+		done, hasDone := entry.Lookup("chunks_done")
+		total, hasTotal := entry.Lookup("chunks_total")
+		if hasDone || hasTotal {
+			completed, completeOK := done.Uint64()
+			estimated, estimateOK := total.Uint64()
+			if !completeOK || !estimateOK {
+				return nil, protocolErrorf(command, "invalid index build progress")
+			}
+			index.ChunksDone, index.ChunksTotal = completed, estimated
+		}
 		indexes = append(indexes, index)
 	}
 	return indexes, nil
@@ -1533,6 +1622,13 @@ func parseIndexes(reply Reply) ([]IndexDef, error) {
 func (p *Pool) CreateIndex(ctx context.Context, table, index, column string, guard ...Guard) error {
 	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error {
 		return c.CreateIndex(ctx, table, index, column, guard...)
+	})
+}
+
+// CreateIndexWithOptions runs [Client.CreateIndexWithOptions] on a leased client.
+func (p *Pool) CreateIndexWithOptions(ctx context.Context, table, index, column string, opts IndexOptions, guard ...Guard) error {
+	return p.withTableClient(ctx, table, func(ctx context.Context, c *Client) error {
+		return c.CreateIndexWithOptions(ctx, table, index, column, opts, guard...)
 	})
 }
 

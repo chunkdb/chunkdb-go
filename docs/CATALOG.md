@@ -51,3 +51,16 @@ for {
 - A catalog watch has no slot, so `Ack` is refused.
 
 See [WATCH CATALOG](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/watch-catalog.md) for the event contents.
+
+## Replay a catalog on a receiver
+
+Connect directly to the receiver with REPLICATION rights. The receiver needs an exclusive writer with the `catalog_revision` and `catalog_apply` directory features.
+Read its last saved position with `AppliedCatalog`. If the position is nil, open a fresh `WatchCatalog` and require a complete snapshot before forwarding any delta or progress. Otherwise resume the source with `WatchCatalogAfter` at the saved position. `Status` also exposes the receiver's position in `AppliedCatalog`.
+
+- On `CatalogEvent`, call `event.ApplyBytes()`. If it returns nil, stop forwarding immediately, including later progress. An incomplete snapshot, missing marker, or unknown marker requires a fresh watch that yields a complete replayable snapshot.
+- After bootstrap or `ResyncEvent`, start with a `snapshot` event for which `Whole` is true and `ApplyBytes()` returns a frame. Apply it before forwarding other events.
+- Send each replayable catalog frame to `receiver.ApplyCatalog(ctx, push)`. Once the receiver has accepted a complete snapshot for the epoch, forward `ProgressEvent` with `receiver.ApplyCatalogProgress(ctx, event.Position)`. Forward progress only after applying every preceding catalog event.
+
+Forward pushes in stream order. If apply fails, stop sending later pushes and resume from the receiver's saved position. Table data uses a separate `WatchReplication` and `Apply` stream. See [APPLY CATALOG](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/apply.md#apply-catalog).
+
+`APPLY GROUP` is reserved for commit-group replication. The current server rejects it even when sent as raw CQL with `Do(ctx, "APPLY GROUP $1", push)`.

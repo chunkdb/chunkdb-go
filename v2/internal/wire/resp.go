@@ -18,6 +18,9 @@ import (
 // unbounded allocation.
 const MaxBulkBytes = 160 << 20
 
+// MaxBlockBatchPoints is the protocol limit for a point-list GET BLOCKS.
+const MaxBlockBatchPoints = 1024
+
 // maxReplyLineBytes bounds simple-string, error, and header lines.
 const maxReplyLineBytes = 1 << 20
 
@@ -86,6 +89,69 @@ type Reply struct {
 type MapEntry struct {
 	Key   Reply
 	Value Reply
+}
+
+// AppendPush encodes a push produced by the reply reader for replay.
+func AppendPush(out []byte, values []Reply) []byte {
+	return appendReadReply(out, Reply{Kind: ReplyPush, Array: values})
+}
+
+func appendReadReply(out []byte, r Reply) []byte {
+	line := func(out []byte) []byte { return append(out, '\r', '\n') }
+	count := func(prefix byte, n int) []byte {
+		return line(strconv.AppendInt(append(out, prefix), int64(n), 10))
+	}
+	switch r.Kind {
+	case ReplySimple:
+		return line(append(append(out, '+'), r.Text...))
+	case ReplyInteger:
+		prefix := byte(':')
+		if !r.negative && r.magnitude > math.MaxInt64 {
+			prefix = '('
+		}
+		out = append(out, prefix)
+		if r.negative {
+			out = append(out, '-')
+		}
+		return line(strconv.AppendUint(out, r.magnitude, 10))
+	case ReplyBigNumber:
+		return line(r.BigNumber.Append(append(out, '('), 10))
+	case ReplyDouble:
+		switch {
+		case math.IsNaN(r.Double):
+			return append(out, ",nan\r\n"...)
+		case math.IsInf(r.Double, 1):
+			return append(out, ",inf\r\n"...)
+		case math.IsInf(r.Double, -1):
+			return append(out, ",-inf\r\n"...)
+		}
+		return line(strconv.AppendFloat(append(out, ','), r.Double, 'g', -1, 64))
+	case ReplyBoolean:
+		if r.Bool {
+			return append(out, "#t\r\n"...)
+		}
+		return append(out, "#f\r\n"...)
+	case ReplyNull:
+		return append(out, "_\r\n"...)
+	case ReplyBulk:
+		return line(append(count('$', len(r.Bulk)), r.Bulk...))
+	case ReplyArray, ReplyPush:
+		prefix := byte('*')
+		if r.Kind == ReplyPush {
+			prefix = '>'
+		}
+		out = count(prefix, len(r.Array))
+		for _, value := range r.Array {
+			out = appendReadReply(out, value)
+		}
+	case ReplyMap:
+		out = count('%', len(r.Map))
+		for _, entry := range r.Map {
+			out = appendReadReply(out, entry.Key)
+			out = appendReadReply(out, entry.Value)
+		}
+	}
+	return out
 }
 
 // Int64 returns the value of a [ReplyInteger] and whether it fits an int64.
@@ -434,13 +500,14 @@ var areaReadPrefix = regexp.MustCompile(`(?i)^[ \t]*GET[ \t]+(?:AREA|BLOCKS)\b`)
 
 func IsAreaReadStatement(statement string) bool { return areaReadPrefix.MatchString(statement) }
 
-// AreaReplyOptions describes the expected framing of an area or block lookup.
+// AreaReplyOptions describes the expected framing of an area or block batch.
 type AreaReplyOptions struct {
 	KnownShape bool
 	Page       bool
 	WithSchema bool
 	Limit      uint64
 	LookupRows uint64
+	PointRows  uint64
 }
 
 // AreaReplyLimits bounds bytes and rows before they are allocated.
@@ -634,6 +701,9 @@ func RawAreaReplyOptions(statement string) AreaReplyOptions {
 		}
 	}
 	options := AreaReplyOptions{KnownShape: true}
+	if words[1] == "BLOCKS" && words[2] == "(" {
+		options.PointRows = MaxBlockBatchPoints
+	}
 	for at < len(words) {
 		switch words[at] {
 		case "LIMIT":
@@ -662,10 +732,16 @@ func RawAreaReplyOptions(statement string) AreaReplyOptions {
 				return AreaReplyOptions{}
 			}
 		case "WITH":
-			if at+1 >= len(words) || words[at+1] != "SCHEMA" {
+			if at+1 >= len(words) {
 				return AreaReplyOptions{}
 			}
-			options.WithSchema = true
+			switch {
+			case words[at+1] == "SCHEMA":
+				options.WithSchema = true
+			case words[at+1] == "VERSION" && options.PointRows != 0:
+			default:
+				return AreaReplyOptions{}
+			}
 			at += 2
 		default:
 			return AreaReplyOptions{}

@@ -1277,9 +1277,10 @@ func slotReply(acked, retained string) string {
 }
 
 func TestSlotsStatementsAndTypes(t *testing.T) {
+	const maxUnsigned = "(18446744073709551615\r\n"
 	s := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, cn net.Conn, command string) {
 		if strings.HasPrefix(command, "SHOW SLOTS") {
-			fakeserver.WriteRaw(cn, testfixture.RespArray(slotReply(":18446744073709551615\r\n", ":18446744073709551615\r\n")))
+			fakeserver.WriteRaw(cn, testfixture.RespArray(slotReply(maxUnsigned, maxUnsigned)))
 		} else {
 			fakeserver.WriteSimple(cn, "OK")
 		}
@@ -1973,6 +1974,50 @@ func TestWatchWaitMalformedProgress(t *testing.T) {
 		cancel()
 		if !errors.Is(err, ErrProtocol) {
 			t.Fatal("malformed progress did not fail decoding", err)
+		}
+	}
+}
+
+func catalogSnapshotFields() []string {
+	// A version-one committed DESCRIBE descriptor needs no schema histories.
+	// The catalog feed omits the table's revision.
+	descriptor := fakeserver.DescribeReply("world", 1, []string{
+		testfixture.FakeColumn(1, "v", "u8", false, false, "_\r\n"),
+		testfixture.FakeColumn(2, "n", "bytes(8)", false, false, testfixture.RespBulk("\x00\r\n\xff")),
+	})
+	descriptor = strings.Replace(descriptor, "%6\r\n", "%9\r\n", 1) +
+		testfixture.RespBulk("epoch") + testfixture.RespBulk(strings.Repeat("b", 32)) +
+		testfixture.RespBulk("dims") + ":2\r\n" +
+		testfixture.RespBulk("chunk_columns") + "*0\r\n"
+	return []string{testfixture.RespBulk("catalog"), testfixture.RespBulk(testfixture.WatchEpoch), ":6\r\n",
+		":1000\r\n", "_\r\n", testfixture.RespArray(testfixture.CatalogEntry("table", "create", "world", "_\r\n", descriptor)), "_\r\n"}
+}
+
+func TestCatalogReplayMarkerAndFrames(t *testing.T) {
+	fields := catalogSnapshotFields()
+	snapshot := testfixture.Push(append(slices.Clone(fields), "#t\r\n", testfixture.RespBulk("snapshot"))...)
+	withExtra := testfixture.Push(append(slices.Clone(fields), "#t\r\n", testfixture.RespBulk("snapshot"), ":0\r\n")...)
+	delta := testfixture.Push(append(slices.Clone(fields), "#f\r\n", testfixture.RespBulk("delta"))...)
+	incomplete := testfixture.Push(append(slices.Clone(fields), "#f\r\n", testfixture.RespBulk("incomplete"))...)
+	legacy := testfixture.Push(append(slices.Clone(fields), "#t\r\n")...)
+	future := testfixture.Push(append(slices.Clone(fields), "#t\r\n", testfixture.RespBulk("future"))...)
+	s := fakeCatalogServer(t, catalogHello, withExtra+delta+incomplete+legacy+future)
+	c := newTestClient(t, s, nil)
+	watch, err := c.WatchCatalog(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watch.Close()
+	for _, want := range []struct {
+		marker string
+		whole  bool
+		frame  string
+	}{
+		{"snapshot", true, snapshot}, {"delta", false, delta}, {"incomplete", false, ""}, {"", true, ""}, {"future", true, ""},
+	} {
+		event := nextWatch(t, watch).(*CatalogEvent)
+		if event.Marker != want.marker || event.Whole != want.whole || string(event.ApplyBytes()) != want.frame {
+			t.Fatalf("marker %q, whole %t, replay frame %q", event.Marker, event.Whole, event.ApplyBytes())
 		}
 	}
 }

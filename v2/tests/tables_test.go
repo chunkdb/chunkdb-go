@@ -318,3 +318,57 @@ func TestClientForgetsSchemaAfterTableStatements(t *testing.T) {
 		t.Fatalf("got %v and %d DESCRIBE, want Describe to ask the server", err, describes())
 	}
 }
+
+func TestCreateTableChecksWire(t *testing.T) {
+	const want = "CREATE TABLE IF NOT EXISTS world (n u8 CHECK (n < 100)) CHECK n_nonzero (n > 0)"
+	s := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, c net.Conn, line string) {
+		if line != want {
+			t.Errorf("got %q, want %q", line, want)
+		}
+		fakeserver.WriteSimple(c, "OK")
+	}))
+	c := newTestClient(t, s, nil)
+	err := c.CreateTable(t.Context(), "world", TableSpec{
+		Columns: []ColumnDef{{Name: "n", Type: TypeUint(8), Checks: []Check{{Expression: "n < 100"}}}},
+		Checks:  []Check{{Name: "n_nonzero", Expression: "n > 0"}},
+	}, IfNotExists)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPrefixedIndexAndBuildProgressWire(t *testing.T) {
+	ready := testfixture.RespMap("name", testfixture.RespBulk("by_n"), "column", testfixture.RespBulk("n"), "prefix", "_\r\n",
+		"state", testfixture.RespBulk("ready"))
+	building := testfixture.RespMap("name", testfixture.RespBulk("by_label"), "column", testfixture.RespBulk("label"), "prefix", ":2\r\n",
+		"state", testfixture.RespBulk("building"), "chunks_done", ":7\r\n", "chunks_total", ":9\r\n", "future", "_\r\n")
+	description := testfixture.ModelDescription(2, false)
+	n := testfixture.FakeColumn(1, "n", "u8", false, false, ":0\r\n")
+	label := testfixture.FakeColumn(2, "label", "text(16)", true, false, "_\r\n")
+	description = strings.Replace(description, testfixture.RespArray(n), testfixture.RespArray(n, label), 1)
+	description = strings.Replace(description, "%9\r\n", "%10\r\n", 1) +
+		testfixture.RespBulk("indexes") + testfixture.RespArray(ready, building)
+	s := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, c net.Conn, line string) {
+		switch line {
+		case "CREATE INDEX IF NOT EXISTS by_label ON space (label PREFIX 2)":
+			fakeserver.WriteSimple(c, "OK")
+		case "DESCRIBE space":
+			fakeserver.WriteRaw(c, description)
+		default:
+			t.Errorf("unexpected request %q", line)
+			fakeserver.WriteSimple(c, "unexpected")
+		}
+	}))
+	c := newTestClient(t, s, nil)
+	if err := c.CreateIndexWithOptions(t.Context(), "space", "by_label", "label", IndexOptions{Prefix: 2}, IfNotExists); err != nil {
+		t.Fatal(err)
+	}
+	schema, err := c.Describe(t.Context(), "space")
+	want := []IndexDef{
+		{Name: "by_n", Column: "n", State: "ready"},
+		{Name: "by_label", Column: "label", Prefix: 2, State: "building", ChunksDone: 7, ChunksTotal: 9},
+	}
+	if err != nil || !reflect.DeepEqual(schema.Indexes, want) {
+		t.Fatal(schema, err)
+	}
+}

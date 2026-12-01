@@ -258,6 +258,11 @@ func valueError(column string, t ColumnType, format string, args ...any) error {
 // float32, float64, [Bits], string, []byte) and checks that t holds it. nil
 // stays nil.
 func normalize(column string, t ColumnType, v any) (any, error) {
+	return normalizeValue(column, t, v, true)
+}
+
+// A request builder can borrow binary values until it has checked its budget.
+func normalizeValue(column string, t ColumnType, v any, copyBinary bool) (any, error) {
 	if v == nil {
 		return nil, nil
 	}
@@ -317,7 +322,10 @@ func normalize(column string, t ColumnType, v any) (any, error) {
 		if tail := t.Size % 8; tail != 0 && b.Bytes[len(b.Bytes)-1]>>tail != 0 {
 			return fail("has bits set past its width")
 		}
-		return Bits{N: b.N, Bytes: bytes.Clone(b.Bytes)}, nil
+		if copyBinary {
+			b.Bytes = bytes.Clone(b.Bytes)
+		}
+		return b, nil
 	case ColumnText:
 		value := reflect.ValueOf(v)
 		if value.Kind() != reflect.String {
@@ -341,7 +349,10 @@ func normalize(column string, t ColumnType, v any) (any, error) {
 			return fail("%d bytes is longer than %d", len(data), t.Size)
 		}
 		// Never nil: a nil []byte is the empty value, not NULL.
-		return append([]byte{}, data...), nil
+		if copyBinary || data == nil {
+			data = append([]byte{}, data...)
+		}
+		return data, nil
 	}
 	return fail("unknown column type")
 }

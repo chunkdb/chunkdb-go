@@ -47,6 +47,8 @@ notes_label skipped
 
 `MigrateUnit(ctx, name, statements...)` applies up to 64 changes on one table or grant target atomically under one migration name. Each step sees the changes of earlier steps in the unit. A refusal before the decision discards the whole unit. Retry with the same name and statements in the same order. See [MIGRATE](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/migrations/migrate.md#steps) for allowed schema, slot and rights changes.
 
+Use `TableSpec.Checks` to declare table-level CHECK constraints and `ColumnDef.Checks` for inline constraints at creation. Each `chunkdb.Check` takes a trusted CQL expression and an optional name. When you omit an inline CHECK's name, the server uses the column's name. Use `AddCheck` on an existing table.
+
 ## Online backup
 
 BACKUP TO requires the server to start with `--backup-dir <path>`.
@@ -68,7 +70,6 @@ backup complete: true
 
 The backup destination must be absent or empty.
 Only one backup runs at a time; another receives `CodeBusy`.
-The reply describes each table's cut; different tables need not share one simultaneous cut.
 
 After connection failure, inspect the server-side result before assuming completion.
 See [Backup](https://github.com/chunkdb/chunkdb/blob/main/docs/BACKUP.md) for verification and restore.
@@ -96,9 +97,13 @@ Restore never replaces a table; `SwapTables(ctx, a, b)` then exchanges the two n
 
 ## Followers
 
+Use the [catalog replay guide](CATALOG.md#replay-a-catalog-on-a-receiver) to forward table topology before starting the separate table data streams.
+
 Create an empty follower with the primary’s schema and `TableSpec.FollowerEpoch` set to the primary’s epoch. `Schema.Follower` reports this state. The primary and its follower live on different servers. The follower rejects local data writes. Authenticated clients need REPLICATION to create a follower table or send APPLY.
 
 `Apply(ctx, push)` sends the RESP3 bytes of one replication or progress push and returns `ApplyApplied` or `ApplySkipped`. Use `ReplicationEvent.ApplyBytes()` to encode a commit received from a [replication watch](CHANGE_FEED.md#replication-watch). An applied replication commit preserves the primary’s revision, versions and commit time and is durable when APPLY replies. Use `ApplyProgress` with a `Position` to advance the in-memory frontier. After restart, it resumes at the last durable commit. See [APPLY](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/apply.md) for the wire payload and required rights.
+
+Stop table replay at a stream gap or a `schema`, `collect` or `compact` push. Table APPLY rejects those pushes. Forwarding a later commit or progress can advance the receiver past a change it never applied. Re-establish a consistent table state before continuing. Catalog replay only maintains topology and cannot repair missing table changes.
 
 Fence the former primary and stop incoming replication before calling `PromoteTable(ctx, table)` on a direct connection to the follower. The result gives the writable table's new `Epoch` and the previously applied `Parent` position. Refresh any saved version tokens before issuing a conditional write. If promotion reports `OUTCOME_UNKNOWN`, recover the table and inspect its role and epoch before attempting promotion again. See [Manual promotion](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/tables/manual-promotion.md).
 

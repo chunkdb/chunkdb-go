@@ -91,6 +91,11 @@ func (c *Client) call(ctx context.Context, statement string, params [][]byte, op
 		return Reply{}, err
 	}
 	defer release()
+	if command == "APPLY CATALOG" {
+		// Replay can change several names before it advances the position,
+		// including when the server reports an error.
+		defer c.invalidateCatalogSchemas()
+	}
 	return c.exec(ctx, command, statement, params, options...)
 }
 

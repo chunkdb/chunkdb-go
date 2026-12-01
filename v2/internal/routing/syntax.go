@@ -102,7 +102,18 @@ func Command(statement string) string {
 		return ""
 	}
 	switch fields[0] {
-	case "GET", "SET", "DELETE", "CREATE", "ALTER", "DROP", "SHOW", "FLUSH", "SCAN", "CHECK", "PROMOTE":
+	case "APPLY":
+		if len(fields) > 1 && (fields[1] == "CATALOG" || strings.HasPrefix(fields[1], "CATALOG$")) {
+			return "APPLY CATALOG"
+		}
+	case "SHOW":
+		if len(fields) > 2 && fields[1] == "APPLIED" && fields[2] == "CATALOG" {
+			return "SHOW APPLIED CATALOG"
+		}
+		if len(fields) > 1 {
+			return fields[0] + " " + fields[1]
+		}
+	case "GET", "SET", "DELETE", "CREATE", "ALTER", "DROP", "FLUSH", "SCAN", "CHECK", "PROMOTE":
 		if len(fields) > 1 {
 			return fields[0] + " " + fields[1]
 		}
