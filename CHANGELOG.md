@@ -9,6 +9,9 @@ uses protocol 3 (CQL); see the engine's
 ## Unreleased
 
 ### Added
+- Read point lists with `GetBlockPoints` and edit one chunk atomically with `SetChunkBlocks`, including 3D and transaction forms. Add typed lookup parameters, unpaged filtered or scaled selections, and binary block version guards (chunkdb/chunkdb#151).
+- Replay catalog events and progress with `ApplyCatalog` and `ApplyCatalogProgress`, and read the receiver's saved position with `AppliedCatalog` or `Status` (chunkdb/chunkdb#151).
+- Support slot epoch guards, CREATE TABLE checks and default geometry, and prefix indexes. Decode DESCRIBE index progress, archive time bounds and additional structured error keys (chunkdb/chunkdb#151).
 - Add `CreateIndex`, `DropIndex` and `Schema.Indexes` for secondary indexes, including catalog changes and index build progress in `ShowConnections` (chunkdb/chunkdb#151).
 - Add paged `GetBlocksWhereRaw` value lookups with bounded RESP rows and explicit `AllowScan` for filtered block pages. Expose the rectangular lookup opt-in through HELLO session options (chunkdb/chunkdb#151).
 - Join durable slot member groups with `WatchOptions.Member`, report assigned partitions, qualify acknowledgements by generation, and rejoin on the original socket with `Watch.Rejoin` after a rebalance (chunkdb/chunkdb#151).
@@ -64,6 +67,7 @@ uses protocol 3 (CQL); see the engine's
 - An out-of-range integer or `f32` value error names the range of the column type.
 
 ### Documentation
+- Inventory server statements and reply shapes in [Statement and reply coverage](docs/statement-coverage.md) (chunkdb/chunkdb#151).
 - Show transactions reading tables at a common snapshot and writing to one table, explain block rebasing, and document immediate slot takeover and server I/O deadlines (chunkdb/chunkdb#151).
 - `Status` needs MONITOR or ADMIN on `*`. Backups take BACKUP or MANAGES USERS. SHOW MIGRATIONS lists the records within your rights. MONITOR lists every connection. When authentication is enabled, APPLY and follower table creation require REPLICATION. `RATE_LIMITED` also names `auth_ban`. `RESYNC_REQUIRED` after COMPACT TOMBSTONES answers scans with `Since` (chunkdb/chunkdb#151).
 - CONNECTIONS.md: a TLS proxy that opens its own TLS connection to the server gets `AUTH_FAILED` with reason `channel_binding`, and one that forwards plain TCP gets `INVALID_ARGUMENT`. (#40)

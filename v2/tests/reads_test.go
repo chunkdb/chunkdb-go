@@ -614,3 +614,97 @@ func TestFilteredScanTransactionWire(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestPointBatchWire(t *testing.T) {
+	const command = "GET BLOCKS (-1 2 0), (8 9 0), (-1 2 0) FROM space COLUMNS n"
+	value := testfixture.RespArray(":42\r\n")
+	row := testfixture.RespArray("(18446744073709551615\r\n", value)
+	versioned := testfixture.RespArray(row, testfixture.RespArray(testfixture.RespNull, testfixture.RespNull), row)
+	plain := testfixture.RespArray(value, testfixture.RespNull, value)
+	server := fakeserver.New(t, func(_ *fakeserver.Server, conn net.Conn, line string) {
+		switch line {
+		case "HELLO 3":
+			fakeserver.WriteRaw(conn, fakeserver.HelloReplyWithLimits(testfixture.RespNull, 1, 1024, "block_batches", "future"))
+		case "DESCRIBE space":
+			fakeserver.WriteRaw(conn, testfixture.ModelDescription(3, false))
+		case command:
+			fakeserver.WriteRaw(conn, plain)
+		case command + " WITH VERSION":
+			fakeserver.WriteRaw(conn, versioned)
+		case command + " WITH SCHEMA":
+			fakeserver.WriteRaw(conn, testfixture.RespArray(testfixture.RespInt(7), plain))
+		case command + " WITH VERSION WITH SCHEMA":
+			fakeserver.WriteRaw(conn, testfixture.RespArray(testfixture.RespInt(7), versioned))
+		default:
+			t.Errorf("unexpected request %q", line)
+			fakeserver.WriteSimple(conn, "unexpected")
+		}
+	})
+	c := newTestClient(t, server, nil)
+	points := []BlockPoint3D{{X: -1, Y: 2}, {X: 8, Y: 9}, {X: -1, Y: 2}}
+	for _, opts := range []ReadOptions{{}, {WithVersion: true}, {WithSchema: true}, {WithVersion: true, WithSchema: true}} {
+		got, err := c.GetBlockPoints3D(t.Context(), "space", points, opts, "n")
+		if err != nil || len(got.Blocks) != 3 {
+			t.Fatal(got, err)
+		}
+		if got.Blocks[0].Record["n"] != uint64(42) || got.Blocks[1].Record != nil || got.Blocks[1].Version != nil ||
+			!reflect.DeepEqual(got.Blocks[0], got.Blocks[2]) {
+			t.Fatal(got)
+		}
+		if (got.SchemaVersion == 7) != opts.WithSchema || got.Blocks[0].SchemaVersion != got.SchemaVersion {
+			t.Fatal(got)
+		}
+		if version := got.Blocks[0].Version; (version != nil) != opts.WithVersion || version != nil && *version != ^uint64(0) {
+			t.Fatal(got)
+		}
+	}
+	if _, err := c.GetBlockPoints(t.Context(), "space", nil, ReadOptions{}); !errors.Is(err, ErrProtocol) {
+		t.Fatal(err)
+	}
+}
+
+func TestPointBatchRejectsWrongReplyCount(t *testing.T) {
+	s := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, c net.Conn, line string) {
+		switch line {
+		case "DESCRIBE space":
+			fakeserver.WriteRaw(c, testfixture.ModelDescription(2, false))
+		case "GET BLOCKS (0 0), (1 2) FROM space COLUMNS n":
+			fakeserver.WriteRaw(c, "*1\r\n_\r\n")
+		default:
+			t.Errorf("unexpected request %q", line)
+			fakeserver.WriteSimple(c, "unexpected")
+		}
+	}))
+	client := newTestClient(t, s, nil)
+	if _, err := client.GetBlockPoints(t.Context(), "space", []BlockPoint{{}, {X: 1, Y: 2}}, ReadOptions{}, "n"); !errors.Is(err, ErrProtocol) {
+		t.Fatal(err)
+	}
+}
+
+func TestTypedValueLookupWire(t *testing.T) {
+	s := fakeserver.New(t, func(s *fakeserver.Server, c net.Conn, line string) {
+		switch line {
+		case "HELLO 3":
+			fakeserver.WriteRaw(c, fakeserver.HelloReplyWith(testfixture.RespNull, "block_value_lookup"))
+		case "DESCRIBE space":
+			fakeserver.WriteRaw(c, testfixture.ModelDescription(2, false))
+		case "GET BLOCKS FROM space WHERE n = $1 COLUMNS n LIMIT 2 AFTER 'resume' ALLOW SCAN":
+			if params := s.ParamsOf(c); !reflect.DeepEqual(params, [][]byte{{42, 0, 0, 0, 0, 0, 0, 0}}) {
+				t.Error(params)
+			}
+			fakeserver.WriteRaw(c, testfixture.RespMap("rows", "*1\r\n*3\r\n:-1\r\n:2\r\n:42\r\n", "more", "#f\r\n", "after", "_\r\n"))
+		default:
+			t.Errorf("unexpected request %q", line)
+			fakeserver.WriteSimple(c, "unexpected")
+		}
+	})
+	c := newTestClient(t, s, nil)
+	page, err := c.GetBlocksWhere(t.Context(), "space", Where("n = $1", Arg{Column: "n", Value: 42}),
+		BlockLookupOptions{Limit: 2, After: "resume", AllowScan: true}, "n")
+	if err != nil || page.More || page.After != "" || len(page.Rows) != 1 || len(page.Rows[0]) != 3 {
+		t.Fatal(page, err)
+	}
+	if got, ok := page.Rows[0][2].Int64(); !ok || got != 42 {
+		t.Fatal(page)
+	}
+}

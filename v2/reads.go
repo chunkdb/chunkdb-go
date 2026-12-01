@@ -34,6 +34,9 @@ func limitsForArea(info *ServerInfo, options []areaReplyOptions) (*wire.AreaRepl
 	if limits.Limit != 0 && limits.Limit < limits.MaxChunks {
 		limits.MaxChunks = limits.Limit
 	}
+	if limits.PointRows != 0 {
+		limits.MaxChunks = limits.PointRows
+	}
 	return limits, nil
 }
 
@@ -493,6 +496,9 @@ type ScanPage struct {
 type AreaPageOptions struct {
 	Limit uint64
 	After *ChunkCoord
+	// Unpaged requests the whole selection in one reply within server limits.
+	// It requires zero Limit and nil After.
+	Unpaged bool
 	// Scale and Reduction read each chunk downsampled: every Scale blocks on
 	// each axis become one sample whose values Reduction picks from the
 	// group's present blocks; a sample is present when one of them is.
@@ -509,8 +515,10 @@ type AreaPageOptions struct {
 
 // AreaPageOptions3D selects one bounded three-dimensional area page.
 type AreaPageOptions3D struct {
-	Limit     uint64
-	After     *ChunkCoord3D
+	Limit uint64
+	After *ChunkCoord3D
+	// Unpaged has the same semantics as [AreaPageOptions.Unpaged].
+	Unpaged   bool
 	Scale     int
 	Reduction Reduction
 	// Where keeps only blocks that satisfy a server condition.
@@ -542,6 +550,7 @@ type areaPageRequest struct {
 	radius      *uint64
 	after       *[3]int64
 	limit       uint64
+	unpaged     bool
 	scale       int
 	reduction   Reduction
 	where       *Condition
@@ -620,7 +629,7 @@ func copyAreaPageOptions3D(options AreaPageOptions3D) AreaPageOptions3D {
 }
 
 func areaPage2D(x0, y0, x1, y1 int64, radius *int64, options AreaPageOptions) areaPageRequest {
-	request := areaPageRequest{dims: 2, first: [3]int64{x0, y0}, last: [3]int64{x1, y1}, limit: options.Limit, scale: options.Scale, reduction: options.Reduction, where: options.Where, allowScan: options.AllowScan}
+	request := areaPageRequest{dims: 2, first: [3]int64{x0, y0}, last: [3]int64{x1, y1}, limit: options.Limit, unpaged: options.Unpaged, scale: options.Scale, reduction: options.Reduction, where: options.Where, allowScan: options.AllowScan}
 	if radius != nil {
 		r := uint64(*radius)
 		request.radius = &r
@@ -633,7 +642,7 @@ func areaPage2D(x0, y0, x1, y1 int64, radius *int64, options AreaPageOptions) ar
 }
 
 func areaPage3D(x0, y0, z0, x1, y1, z1 int64, radius *int64, options AreaPageOptions3D) areaPageRequest {
-	request := areaPageRequest{dims: 3, first: [3]int64{x0, y0, z0}, last: [3]int64{x1, y1, z1}, limit: options.Limit, scale: options.Scale, reduction: options.Reduction, where: options.Where, allowScan: options.AllowScan}
+	request := areaPageRequest{dims: 3, first: [3]int64{x0, y0, z0}, last: [3]int64{x1, y1, z1}, limit: options.Limit, unpaged: options.Unpaged, scale: options.Scale, reduction: options.Reduction, where: options.Where, allowScan: options.AllowScan}
 	if radius != nil {
 		r := uint64(*radius)
 		request.radius = &r
@@ -646,6 +655,9 @@ func areaPage3D(x0, y0, z0, x1, y1, z1 int64, radius *int64, options AreaPageOpt
 }
 
 func (r areaPageRequest) valid() error {
+	if r.unpaged && (r.limit != 0 || r.after != nil) {
+		return requestErrorf("GET AREA", "an unpaged selection takes no LIMIT or AFTER")
+	}
 	if r.radius != nil && *r.radius > math.MaxInt64 {
 		return requestErrorf("GET AREA", "radius must be nonnegative and fit int64")
 	}
@@ -783,28 +795,31 @@ func validateAreaPage(reply Reply, request areaPageRequest, maxChunks uint64, ch
 	bad := func(message string) ([]Reply, bool, *[3]int64, error) {
 		return nil, false, nil, protocolErrorf("GET AREA", "%s", message)
 	}
-	if reply.Kind != ReplyMap {
-		return bad("expected an area page map")
-	}
-	fields := make(map[string]Reply, 3)
-	for _, entry := range reply.Map {
-		if err := areaCheckpoint(check); err != nil {
-			return nil, false, nil, err
+	chunks, more, cursor := reply, Reply{Kind: ReplyBoolean}, Reply{Kind: ReplyNull}
+	if !request.unpaged {
+		if reply.Kind != ReplyMap {
+			return bad("expected an area page map")
 		}
-		name := ""
-		if entry.Key.Kind == ReplyBulk {
-			name = string(entry.Key.Bulk)
-		} else if entry.Key.Kind == ReplySimple {
-			name = entry.Key.Text
-		}
-		if name == "chunks" || name == "more" || name == "after" {
-			if _, exists := fields[name]; exists {
-				return bad("duplicate page field")
+		fields := make(map[string]Reply, 3)
+		for _, entry := range reply.Map {
+			if err := areaCheckpoint(check); err != nil {
+				return nil, false, nil, err
 			}
-			fields[name] = entry.Value
+			name := ""
+			if entry.Key.Kind == ReplyBulk {
+				name = string(entry.Key.Bulk)
+			} else if entry.Key.Kind == ReplySimple {
+				name = entry.Key.Text
+			}
+			if name == "chunks" || name == "more" || name == "after" {
+				if _, exists := fields[name]; exists {
+					return bad("duplicate page field")
+				}
+				fields[name] = entry.Value
+			}
 		}
+		chunks, more, cursor = fields["chunks"], fields["more"], fields["after"]
 	}
-	chunks, more, cursor := fields["chunks"], fields["more"], fields["after"]
 	if chunks.Kind != ReplyArray || more.Kind != ReplyBoolean || cursor.Kind == 0 {
 		return bad("missing page fields")
 	}
@@ -917,7 +932,7 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 	if err != nil {
 		return AreaPage3D{}, err
 	}
-	if !info.Supports("area_paging") {
+	if !request.unpaged && !info.Supports("area_paging") {
 		return AreaPage3D{}, requestErrorf("GET AREA", "the server does not support area_paging")
 	}
 	if (request.blocks || request.where != nil) && !info.Supports("block_selection") {
@@ -967,7 +982,10 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 				return AreaPage3D{}, err
 			}
 		}
-		statement := command + " " + request.clause() + " FROM " + name + columnsClause(names) + " LIMIT " + strconv.FormatUint(limit, 10)
+		statement := command + " " + request.clause() + " FROM " + name + columnsClause(names)
+		if !request.unpaged {
+			statement += " LIMIT " + strconv.FormatUint(limit, 10)
+		}
 		if request.after != nil {
 			statement += " AFTER " + areaPointText(*request.after, request.dims)
 		}
@@ -983,7 +1001,7 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 			}
 		}
 		var responseControl *areaResponseControl
-		reply, err := s.call(ctx, statement, params, areaReplyOptions{response: &responseControl, AreaReplyOptions: wire.AreaReplyOptions{KnownShape: true, Page: true, WithSchema: true, Limit: limit}})
+		reply, err := s.call(ctx, statement, params, areaReplyOptions{response: &responseControl, AreaReplyOptions: wire.AreaReplyOptions{KnownShape: true, Page: !request.unpaged, WithSchema: true, Limit: limit}})
 		if err != nil {
 			if isStaleInvalidArgument(err) {
 				return AreaPage3D{}, &staleSchemaError{err: err}
@@ -1395,7 +1413,162 @@ type AreaRead struct {
 	SchemaVersion uint64
 }
 
+// BlockPoint names a two-dimensional absolute block coordinate.
+type BlockPoint struct{ X, Y int64 }
+
+// BlockPoint3D names a three-dimensional absolute block coordinate.
+type BlockPoint3D struct{ X, Y, Z int64 }
+
+func (p BlockPoint) cql() string   { return coordinatePoint(p.X, p.Y) }
+func (p BlockPoint3D) cql() string { return coordinatePoint(p.X, p.Y, p.Z) }
+
+// BlockBatchRead holds one entry per requested point, in request order.
+// SchemaVersion is set when WithSchema was requested.
+type BlockBatchRead struct {
+	Blocks        []BlockRead
+	SchemaVersion uint64
+}
+
+// GetBlockPoints reads up to 1024 points in one statement. Missing blocks
+// have a nil Record, and repeated points keep their original positions.
+func (c *Client) GetBlockPoints(ctx context.Context, table string, points []BlockPoint, opts ReadOptions, columns ...string) (BlockBatchRead, error) {
+	return getBlockPoints(ctx, c, table, points, opts, columns)
+}
+
+// GetBlockPoints3D reads a list of three-dimensional points.
+func (c *Client) GetBlockPoints3D(ctx context.Context, table string, points []BlockPoint3D, opts ReadOptions, columns ...string) (BlockBatchRead, error) {
+	return getBlockPoints(ctx, c, table, points, opts, columns)
+}
+
+// GetBlockPoints reads points from the transaction's snapshot and staged writes.
+func (tx *Tx) GetBlockPoints(ctx context.Context, table string, points []BlockPoint, opts ReadOptions, columns ...string) (BlockBatchRead, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return getBlockPoints(ctx, tx, table, points, opts, columns)
+}
+
+// GetBlockPoints3D reads three-dimensional points in the transaction.
+func (tx *Tx) GetBlockPoints3D(ctx context.Context, table string, points []BlockPoint3D, opts ReadOptions, columns ...string) (BlockBatchRead, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return getBlockPoints(ctx, tx, table, points, opts, columns)
+}
+
+// GetBlockPoints runs [Client.GetBlockPoints] on a leased client.
+func (p *Pool) GetBlockPoints(ctx context.Context, table string, points []BlockPoint, opts ReadOptions, columns ...string) (BlockBatchRead, error) {
+	return withPooledTableClient(ctx, p, table, func(ctx context.Context, c *Client) (BlockBatchRead, error) {
+		return c.GetBlockPoints(ctx, table, points, opts, columns...)
+	})
+}
+
+// GetBlockPoints3D runs [Client.GetBlockPoints3D] on a leased client.
+func (p *Pool) GetBlockPoints3D(ctx context.Context, table string, points []BlockPoint3D, opts ReadOptions, columns ...string) (BlockBatchRead, error) {
+	return withPooledTableClient(ctx, p, table, func(ctx context.Context, c *Client) (BlockBatchRead, error) {
+		return c.GetBlockPoints3D(ctx, table, points, opts, columns...)
+	})
+}
+
+type blockPoint interface {
+	BlockPoint | BlockPoint3D
+	cql() string
+}
+
+func getBlockPoints[P blockPoint](ctx context.Context, s session, table string, points []P, opts ReadOptions, columns []string) (BlockBatchRead, error) {
+	const command = "GET BLOCKS"
+	if len(points) == 0 || len(points) > wire.MaxBlockBatchPoints {
+		return BlockBatchRead{}, requestErrorf(command, "expected 1 to %d points", wire.MaxBlockBatchPoints)
+	}
+	name, err := s.tableName(command, table)
+	if err != nil {
+		return BlockBatchRead{}, err
+	}
+	if err := checkNames(command, "column", columns...); err != nil {
+		return BlockBatchRead{}, err
+	}
+	var statement strings.Builder
+	statement.WriteString(command + " ")
+	for i, point := range points {
+		if i != 0 {
+			statement.WriteString(", ")
+		}
+		statement.WriteString("(" + point.cql() + ")")
+	}
+	statement.WriteString(" FROM " + name)
+	return withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (BlockBatchRead, error) {
+		indexes, err := formColumns(schema, columns)
+		if err != nil {
+			return BlockBatchRead{}, &staleSchemaError{err: err, local: true}
+		}
+		var control *areaResponseControl
+		line := statement.String() + columnsClause(columnNames(schema, indexes)) + opts.clauses()
+		reply, err := s.call(ctx, line, nil, areaReplyOptions{response: &control, AreaReplyOptions: wire.AreaReplyOptions{
+			KnownShape: true, WithSchema: opts.WithSchema, PointRows: uint64(len(points)),
+		}})
+		if err != nil {
+			if isStaleInvalidArgument(err) {
+				return BlockBatchRead{}, &staleSchemaError{err: err}
+			}
+			return BlockBatchRead{}, err
+		}
+		return decodeAreaResponse(control, func() (BlockBatchRead, error) {
+			return decodeBlockBatch(reply, schema, indexes, len(points), opts, control.checkpoint)
+		})
+	})
+}
+
+func decodeBlockBatch(reply Reply, schema *Schema, indexes []int, count int, opts ReadOptions, checkpoint func() error) (BlockBatchRead, error) {
+	const command = "GET BLOCKS"
+	var result BlockBatchRead
+	if opts.WithSchema {
+		if reply.Kind != ReplyArray || len(reply.Array) < 2 {
+			return result, protocolErrorf(command, "invalid batch schema envelope")
+		}
+		version, ok := reply.Array[0].Uint64()
+		if !ok {
+			return result, protocolErrorf(command, "invalid batch schema version")
+		}
+		if version != schema.Version {
+			return result, &staleSchemaError{err: protocolErrorf(command, "schema version changed during read")}
+		}
+		result.SchemaVersion, reply = version, reply.Array[1]
+	}
+	if reply.Kind != ReplyArray || len(reply.Array) != count {
+		return BlockBatchRead{}, protocolErrorf(command, "expected %d point entries", count)
+	}
+	result.Blocks = make([]BlockRead, 0, count)
+	for _, entry := range reply.Array {
+		if err := checkpoint(); err != nil {
+			return BlockBatchRead{}, err
+		}
+		block, row, err := parseBlockEnvelopeFor(command, entry, ReadOptions{WithVersion: opts.WithVersion})
+		if err != nil {
+			return BlockBatchRead{}, err
+		}
+		block.SchemaVersion = result.SchemaVersion
+		if row.Kind != ReplyNull {
+			if row.Kind != ReplyArray || len(row.Array) < len(indexes) {
+				return BlockBatchRead{}, &staleSchemaError{err: protocolErrorf(command, "expected %d values", len(indexes))}
+			}
+			block.Record = make(Record, len(indexes))
+			for i, index := range indexes {
+				column := schema.Columns[index]
+				value, err := decodeValue(column.Type, row.Array[i])
+				if err != nil {
+					return BlockBatchRead{}, &staleSchemaError{err: annotate(command, err)}
+				}
+				block.Record[column.Name] = value
+			}
+		}
+		result.Blocks = append(result.Blocks, block)
+	}
+	return result, nil
+}
+
 func parseBlockEnvelope(reply Reply, opts ReadOptions) (BlockRead, Reply, error) {
+	return parseBlockEnvelopeFor("GET BLOCK", reply, opts)
+}
+
+func parseBlockEnvelopeFor(command string, reply Reply, opts ReadOptions) (BlockRead, Reply, error) {
 	var result BlockRead
 	if !opts.WithVersion && !opts.WithSchema {
 		return result, reply, nil
@@ -1408,7 +1581,7 @@ func parseBlockEnvelope(reply Reply, opts ReadOptions) (BlockRead, Reply, error)
 		fields++
 	}
 	bad := func() (BlockRead, Reply, error) {
-		return BlockRead{}, Reply{}, protocolErrorf("GET BLOCK", "invalid metadata envelope")
+		return BlockRead{}, Reply{}, protocolErrorf(command, "invalid metadata envelope")
 	}
 	if reply.Kind != ReplyArray || len(reply.Array) < fields {
 		return bad()
@@ -2339,6 +2512,52 @@ type BlockLookupPage struct {
 	Rows  [][]Reply
 	More  bool
 	After string
+}
+
+// GetBlocksWhere runs a value lookup with typed WHERE parameters. Rows
+// retain their RESP values because the reply has no schema identity.
+func (c *Client) GetBlocksWhere(ctx context.Context, table string, where *Condition, opts BlockLookupOptions, columns ...string) (BlockLookupPage, error) {
+	return getBlocksWhere(ctx, c, table, where, opts, columns)
+}
+
+// GetBlocksWhere searches the transaction's snapshot and staged writes.
+// Set [BlockLookupOptions.AllowScan] to permit this scan.
+func (tx *Tx) GetBlocksWhere(ctx context.Context, table string, where *Condition, opts BlockLookupOptions, columns ...string) (BlockLookupPage, error) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return getBlocksWhere(ctx, tx, table, where, opts, columns)
+}
+
+// GetBlocksWhere runs [Client.GetBlocksWhere] on a leased client.
+func (p *Pool) GetBlocksWhere(ctx context.Context, table string, where *Condition, opts BlockLookupOptions, columns ...string) (BlockLookupPage, error) {
+	return withPooledTableClient(ctx, p, table, func(ctx context.Context, c *Client) (BlockLookupPage, error) {
+		return c.GetBlocksWhere(ctx, table, where, opts, columns...)
+	})
+}
+
+func getBlocksWhere(ctx context.Context, s session, table string, where *Condition, opts BlockLookupOptions, columns []string) (BlockLookupPage, error) {
+	const command = "GET BLOCKS"
+	if where == nil {
+		return BlockLookupPage{}, requestErrorf(command, "a WHERE condition is required")
+	}
+	if len(where.Args) == 0 {
+		return getBlocksWhereRaw(ctx, s, table, where.Text, nil, opts, columns)
+	}
+	name, err := s.tableName(command, table)
+	if err != nil {
+		return BlockLookupPage{}, err
+	}
+	return withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (BlockLookupPage, error) {
+		params, err := encodeArgs(command, schema, where.Args)
+		if err != nil {
+			return BlockLookupPage{}, err
+		}
+		page, err := getBlocksWhereRaw(ctx, s, name, where.Text, params, opts, columns)
+		if isStaleInvalidArgument(err) {
+			return BlockLookupPage{}, &staleSchemaError{err: err}
+		}
+		return page, err
+	})
 }
 
 // GetBlocksWhereRaw finds present blocks by value, without a spatial selector.

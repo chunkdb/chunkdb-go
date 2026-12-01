@@ -81,3 +81,27 @@ func TestSlotPartitionsWire(t *testing.T) {
 		t.Fatal(server.Commands())
 	}
 }
+
+func TestSlotEpochGuardsWire(t *testing.T) {
+	epoch := " IF EPOCH '" + testfixture.WatchEpoch + "'"
+	create := "CREATE SLOT IF NOT EXISTS 'consumer' ON world" + epoch + " NO BEFORE"
+	drop := "DROP SLOT IF EXISTS 'consumer' ON world" + epoch
+	s := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, c net.Conn, line string) {
+		switch line {
+		case create:
+			fakeserver.WriteSimple(c, "OK")
+		case drop:
+			fakeserver.WriteRaw(c, "-ERR INVALID_ARGUMENT reason=invalid_argument slot table epoch does not match IF EPOCH\r\n")
+		default:
+			t.Errorf("unexpected request %q", line)
+			fakeserver.WriteSimple(c, "unexpected")
+		}
+	}))
+	c := newTestClient(t, s, nil)
+	if err := c.CreateSlotWithOptions(t.Context(), "world", "consumer", SlotOptions{IfNotExists: true, IfEpoch: testfixture.WatchEpoch, NoBefore: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DropSlotWithOptions(t.Context(), "world", "consumer", DropSlotOptions{IfExists: true, IfEpoch: testfixture.WatchEpoch}); !IsCode(err, CodeInvalidArgument) {
+		t.Fatal(err)
+	}
+}

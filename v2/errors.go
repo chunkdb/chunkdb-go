@@ -156,6 +156,16 @@ type ErrorMetadata struct {
 	LoginReason, SlotReason string
 	// DISK_FULL reports Limit and either Available for the server or Used for the table.
 	Available, Used, Limit *uint64
+	// Check, Feature and Option name a rejected constraint, capability or HELLO option.
+	Check, Feature, Option string
+	// Bound names the RETURNING limit. Required gives the encoded bytes needed
+	// for an oversized area entry when the server could determine them.
+	Bound    string
+	Required *uint64
+	// Chunk and Columns preserve the server's comma-separated coordinates
+	// and index lookup columns. Applied is set only with explicit outcome metadata.
+	Chunk, Columns string
+	Applied        *bool
 }
 
 const (
@@ -570,7 +580,7 @@ var errNotExecuted = errors.New("the server did not execute the request")
 // before COMMIT, which the server rolls back when the connection closes.
 func mayApply(command string, inTransaction bool) bool {
 	switch command {
-	case "HELLO", "AUTH", "BEGIN", "ROLLBACK", "WATCH AREA", "CHECK TABLE", backupStreamCommand:
+	case "HELLO", "AUTH", "BEGIN", "ROLLBACK", "WATCH AREA", "CHECK TABLE", "SHOW APPLIED CATALOG", backupStreamCommand:
 		return false
 	case "COMMIT":
 		return true
@@ -614,11 +624,17 @@ func errorMetadata(keys map[string]string) ErrorMetadata {
 	m := ErrorMetadata{
 		Reason: keys["reason"], Table: keys["table"], Column: keys["column"], Epoch: keys["epoch"], Stage: keys["stage"],
 		LoginReason: keys["login_reason"], SlotReason: keys["slot_reason"],
+		Check: keys["check"], Feature: keys["feature"], Option: keys["option"],
+		Bound: keys["bound"], Chunk: keys["chunk"], Columns: keys["columns"],
 	}
-	for key, dest := range map[string]**uint64{"current": &m.Current, "expected": &m.Expected, "actual": &m.Actual, "revision": &m.Revision, "connection_id": &m.ConnectionID, "retry_after_ms": &m.RetryAfterMS, "floor": &m.Floor, "available": &m.Available, "used": &m.Used, "limit": &m.Limit} {
+	for key, dest := range map[string]**uint64{"current": &m.Current, "expected": &m.Expected, "actual": &m.Actual, "revision": &m.Revision, "connection_id": &m.ConnectionID, "retry_after_ms": &m.RetryAfterMS, "floor": &m.Floor, "available": &m.Available, "used": &m.Used, "limit": &m.Limit, "required": &m.Required} {
 		if value, err := strconv.ParseUint(keys[key], 10, 64); err == nil {
 			*dest = &value
 		}
+	}
+	if text := keys["applied"]; text == "false" || text == "true" {
+		applied := text == "true"
+		m.Applied = &applied
 	}
 	return m
 }

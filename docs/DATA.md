@@ -37,6 +37,26 @@ conditional write: applied
 - Re-read the chunk before retrying a conditional write after RESTORE TABLE, SWAP TABLES, RENAME TO or PROMOTE TABLE. These operations can invalidate versions read under the affected names, even when the catalog statement reports an error.
 - `DeleteBlock` removes a block and returns the new chunk version.
 
+## Read or edit several blocks at once
+
+`GetBlockPoints` reads up to 1024 absolute block coordinates in one request.
+Use `GetBlockPoints3D` with `BlockPoint3D` for three-dimensional tables.
+Results follow the input order, including duplicate points. An absent block has a nil record and can still have a retained chunk version.
+
+```go
+batch, err := client.GetBlockPoints(ctx, "world_go",
+	[]chunkdb.BlockPoint{{X: 0, Y: 0}, {X: 8, Y: 9}},
+	chunkdb.ReadOptions{WithVersion: true, WithSchema: true}, "tile")
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(batch.Blocks[0].Record, batch.SchemaVersion)
+```
+
+`SetChunkBlocks` and `SetChunkBlocks3D` apply up to 1024 edits atomically to one chunk.
+Each edit takes absolute block coordinates. It either sets named values or deletes the block with `Delete: true`. Points must be distinct and belong to the destination chunk.
+The batch returns one producing version. In a transaction it stages one chunk write. Use `IfVersion` or `IfAbsent` for a standalone conditional batch.
+
 ## Conditions and computed values
 
 <!-- go-example: ExampleClient_SetBlock_condition -->
@@ -71,6 +91,7 @@ tile is already at the limit
 - An argument compared with a position or `NOW()` only, as in `POS_X > $1`, has no column to take its type from; compare a column instead, or write the value into the condition.
 - A false or NULL condition writes nothing and returns server code `CONDITION_FAILED`, with the chunk's version in `Metadata.Current`.
 - A computed value outside its column returns `OUT_OF_RANGE`; `If` excludes `IfVersion`.
+- Use `If("NOT EXISTS")` to test that a block is absent. `IfVersionParameter` sends an unsigned binary version guard on a standalone block write over a direct connection.
 - `DeleteBlock`, the 3D writes and `Tx` block writes take `If` and `WithArgs` too; a transaction refuses `IfVersion`.
 - `Expr` is taken only as a `SetBlock` value; chunk forms, chunk columns and arguments refuse it.
 - `SetBlockReturning` and `DeleteBlockReturning` add RETURNING: a `WriteResult` with `Applied`, the chunk `Version` and the returned rows; a refused condition or version returns `Applied` false instead of an error. `Returning{Old: true}` returns the block before the write, which DELETE requires.
@@ -85,18 +106,13 @@ Use [TxTag](TRANSACTIONS.md#write-tags) to tag a transaction.
 
 To create an index, an administrator first enables `secondary_indexes` with `EnableFeature`. Use `CreateIndex(ctx, "world_go", "by_tile", "tile", chunkdb.IfNotExists)` to index one fixed-width block column. `Schema.Indexes` lists definitions. Use `DropIndex(ctx, "world_go", "by_tile", chunkdb.IfExists)` to remove the index. See [Secondary indexes](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/tables/secondary-indexes.md).
 
+For text or bytes, use `CreateIndexWithOptions` with `IndexOptions{Prefix: n}`, where `n` is 1 to 256 bytes. Use `Describe` to read current build progress through `IndexDef.ChunksDone` and `ChunksTotal`.
+
 ```go
-tileType, err := chunkdb.ParseColumnType("u8")
-if err != nil {
-	log.Fatal(err)
-}
-tile, err := chunkdb.EncodeValue(tileType, 3)
-if err != nil {
-	log.Fatal(err)
-}
+where := chunkdb.Where("tile = $1", chunkdb.Arg{Column: "tile", Value: 3})
 opts := chunkdb.BlockLookupOptions{Limit: 100, Dims: 2}
 for {
-	page, err := client.GetBlocksWhereRaw(ctx, "world_go", "tile = $1", [][]byte{tile}, opts, "label")
+	page, err := client.GetBlocksWhere(ctx, "world_go", where, opts, "label")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -112,11 +128,13 @@ for {
 }
 ```
 
-`GetBlocksWhereRaw` needs the `block_value_lookup` capability. Each row contains absolute coordinates followed by the projected values as RESP replies. The server's page carries no schema identity. Pass parameter frames encoded for the intended types and interpret the values according to your application's schema. Set `Dims: 3` to validate three coordinate fields.
+These lookups need the `block_value_lookup` capability. Each row contains absolute coordinates followed by the projected values as RESP replies. The server's page carries no schema identity, so interpret the values according to your application's schema. Set `Dims: 3` to validate all three coordinate fields. Use `GetBlocksWhereRaw` when you already have encoded parameter frames.
 
 Continue while `More` is true, even on an empty page. Keep the filter, arguments and projection the same. When the query needs a scan, set `BlockLookupOptions.AllowScan` on each page. Transactions and read-only servers need that permission. If an indexed continuation returns `INVALID_ARGUMENT reason=index_unavailable` after an index is dropped or becomes unusable, clear `After` and restart from the first page with `AllowScan: true`. See [Find blocks by value](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/blocks/block-value-lookups.md).
 
 ## Chunks and areas
+
+Set `Unpaged: true` in `AreaPageOptions` or `AreaPageOptions3D` to request one complete area, radius or rectangular block selection within the server's limits. It accepts projection, WHERE and SCALE options. Omit `Limit` and `After` for this form.
 
 <!-- go-example: ExampleClient_GetChunk -->
 ```go

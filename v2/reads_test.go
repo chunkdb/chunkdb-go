@@ -3,6 +3,7 @@ package chunkdb
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -1363,5 +1364,53 @@ func TestAreaSemanticFailureClosesConnection(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestUnpagedScaledAreaWire(t *testing.T) {
+	// typed_chunk_form.cpp emits these sections in order for one 3D FIRST
+	// sample projected to u8 column n, with the text chunk column title.
+	form, err := hex.DecodeString(
+		"434b4346010001000b000000000000000700000000000000640000000000000005000000" +
+			"01000000600000000100000002000000610000000100000005000000620000001a000000" +
+			"060000007c0000001c000000070000009800000008000000" +
+			"0104" +
+			"010000000100000000000000140000000600000073616d706c65" +
+			"01000000010000000800000000000000010000000000000000000000" +
+			"0200000004000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := testfixture.RespArray(":7\r\n", testfixture.RespArray(testfixture.RespArray(
+		":0\r\n", ":0\r\n", ":0\r\n", testfixture.RespBulk(string(form)))))
+	server := fakeserver.New(t, func(s *fakeserver.Server, c net.Conn, line string) {
+		switch line {
+		case "HELLO 3":
+			fakeserver.WriteRaw(c, fakeserver.HelloReplyWith(testfixture.RespNull, "area_scale", "block_selection"))
+		case "DESCRIBE space":
+			fakeserver.WriteRaw(c, testfixture.ModelDescription(3, false))
+		case "GET AREA AROUND 0 0 0 RADIUS 0 FROM space COLUMNS n WITH SCHEMA SCALE 2 USING FIRST WHERE n = $1":
+			if params := s.ParamsOf(c); !reflect.DeepEqual(params, [][]byte{{4, 0, 0, 0, 0, 0, 0, 0}}) {
+				t.Error(params)
+			}
+			fakeserver.WriteRaw(c, reply)
+		default:
+			t.Errorf("unexpected request %q", line)
+			fakeserver.WriteSimple(c, "unexpected")
+		}
+	})
+	c, err := Connect(t.Context(), Options{URI: server.URI("")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	page, err := c.GetAreaAroundPage3D(t.Context(), "space", 0, 0, 0, 0,
+		AreaPageOptions3D{Unpaged: true, Scale: 2, Reduction: ReduceFirst, Where: Where("n = $1", Arg{Column: "n", Value: 4})}, "n")
+	if err != nil || page.More || page.After != nil || page.SchemaVersion != 7 || len(page.Chunks) != 1 {
+		t.Fatal(page, err)
+	}
+	chunk := page.Chunks[0].Chunk
+	if !chunk.Projected || chunk.Scale != 2 || chunk.Depth != 1 || chunk.Block3D(0, 0, 0)["n"] != uint64(4) || chunk.Metadata["title"] != "sample" {
+		t.Fatal(chunk)
 	}
 }

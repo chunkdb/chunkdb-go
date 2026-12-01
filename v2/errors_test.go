@@ -294,3 +294,54 @@ func TestClosingReasonsPreserveUnderlyingDiagnosis(t *testing.T) {
 		t.Fatal(err, conflict)
 	}
 }
+
+func TestAuditErrorKeys(t *testing.T) {
+	for _, raw := range []string{
+		"-ERR OUT_OF_RANGE reason=area_entry_too_large chunk=-1,2,0 required=200 limit=100 extra=a%20b\r\n",
+		"-ERR OUT_OF_RANGE reason=returning_limit bound=max_returning_rows limit=65536\r\n",
+		"-ERR CHECK_FAILED check=valid_height reason=check_failed\r\n",
+		"-ERR INVALID_ARGUMENT reason=feature_disabled feature=write_tags\r\n",
+		"-ERR INVALID_ARGUMENT reason=option_value option=client_name\r\n",
+		"-ERR INVALID_ARGUMENT reason=no_index columns=chunk.name,height\r\n",
+		"-ERR CANCELLED applied=false reason=connection_killed\r\n",
+	} {
+		reply := fakeserver.ReadOne(t, raw)
+		var err *Error
+		if !errors.As(replyError(PhaseResponse, "TEST", reply), &err) {
+			t.Fatal(raw)
+		}
+		m := err.Metadata
+		switch m.Reason {
+		case "area_entry_too_large":
+			if m.Chunk != "-1,2,0" || m.Required == nil || *m.Required != 200 || m.Limit == nil || *m.Limit != 100 || err.ServerKeys["extra"] != "a b" {
+				t.Fatal(err)
+			}
+		case "returning_limit":
+			if m.Bound != "max_returning_rows" || m.Limit == nil || *m.Limit != 65536 {
+				t.Fatal(err)
+			}
+		case "check_failed":
+			if m.Check != "valid_height" {
+				t.Fatal(err)
+			}
+		case "feature_disabled":
+			if m.Feature != "write_tags" {
+				t.Fatal(err)
+			}
+		case "option_value":
+			if m.Option != "client_name" {
+				t.Fatal(err)
+			}
+		case "no_index":
+			if m.Columns != "chunk.name,height" {
+				t.Fatal(err)
+			}
+		case "connection_killed":
+			if m.Applied == nil || *m.Applied {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal(err)
+		}
+	}
+}

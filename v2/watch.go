@@ -823,16 +823,34 @@ type CatalogEvent struct {
 	// Whole reports that this snapshot includes every table identity.
 	// It is false for incremental events, incomplete snapshots and legacy replies.
 	Whole bool
+	// Marker distinguishes snapshot, delta and incomplete. Older servers
+	// may omit it, and future servers can report additional markers.
+	Marker     string
+	applyFrame []Reply
 }
 
 func (e *CatalogEvent) GetPosition() Position { return e.Position }
 
+// ApplyBytes encodes the received catalog event for [Client.ApplyCatalog].
+// It returns nil for an incomplete snapshot or a frame without a supported
+// replay marker.
+func (e *CatalogEvent) ApplyBytes() []byte {
+	if len(e.applyFrame) == 0 {
+		return nil
+	}
+	return wire.AppendPush(nil, e.applyFrame)
+}
+
 func parsePositionMap(r Reply) (Position, error) {
+	return parsePositionMapFor("WATCH", r)
+}
+
+func parsePositionMapFor(command string, r Reply) (Position, error) {
 	epoch, _ := r.Lookup("epoch")
 	revision, _ := r.Lookup("revision")
 	n, ok := revision.Uint64()
 	if r.Kind != ReplyMap || epoch.Kind != ReplyBulk || !wire.ValidEpoch(string(epoch.Bulk)) || !ok {
-		return Position{}, protocolErrorf("WATCH", "invalid position map")
+		return Position{}, protocolErrorf(command, "invalid position map")
 	}
 	return Position{string(epoch.Bulk), n}, nil
 }
@@ -1187,11 +1205,26 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 			return nil, err
 		}
 		event := &CatalogEvent{Position: pos, CommitTimeMs: ms, User: user, Events: events, Txn: txn}
-		if len(a) >= 8 {
-			if a[7].Kind != ReplyBoolean {
-				return bad()
-			}
+		markerIndex := 7
+		if len(a) >= 8 && a[7].Kind == ReplyBoolean {
 			event.Whole = a[7].Bool
+			markerIndex++
+		}
+		if len(a) > markerIndex && a[markerIndex].Kind == ReplyBulk {
+			event.Marker = string(a[markerIndex].Bulk)
+			switch event.Marker {
+			case "snapshot", "delta", "incomplete":
+				whole := event.Marker == "snapshot"
+				if markerIndex == 8 && event.Whole != whole {
+					return bad()
+				}
+				event.Whole = whole
+				if event.Marker != "incomplete" {
+					event.applyFrame = a[:markerIndex+1]
+				}
+			}
+		} else if len(a) >= 8 && markerIndex == 7 {
+			return bad()
 		}
 		return event, nil
 	}
@@ -1499,7 +1532,7 @@ func parseMessages(r Reply) ([]Message, error) {
 
 func txChunkClause(opts []WriteOption) (blockClause, error) {
 	resolved := resolveWriteOptions(opts)
-	if resolved.ifAbsent || resolved.ifVersion != nil || resolved.condition != nil || len(resolved.args) != 0 {
+	if resolved.ifAbsent || resolved.ifVersion != nil || resolved.versionParameter != nil || resolved.condition != nil || len(resolved.args) != 0 {
 		return blockClause{}, requestErrorf("SET CHUNK", "only PUBLISH and TAG are supported on transaction chunk writes")
 	}
 	return blockClause{publish: resolved.publish, tag: resolved.tag}, validateWriteMetadata("SET CHUNK", resolved)

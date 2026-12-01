@@ -52,12 +52,13 @@ func (p *Pool) DeleteBlock3D(ctx context.Context, table string, x, y, z int64, o
 type WriteOption func(*writeOptions)
 
 type writeOptions struct {
-	ifVersion *uint64
-	ifAbsent  bool
-	condition *string
-	args      []Arg
-	publish   *Message
-	tag       []byte
+	ifVersion        *uint64
+	versionParameter *uint64
+	ifAbsent         bool
+	condition        *string
+	args             []Arg
+	publish          *Message
+	tag              []byte
 }
 
 // IfVersion makes a write conditional: it applies only while the chunk is
@@ -67,6 +68,12 @@ type writeOptions struct {
 // Use a direct, single-address client for this numeric condition.
 func IfVersion(version uint64) WriteOption {
 	return func(o *writeOptions) { o.ifVersion = &version }
+}
+
+// IfVersionParameter is [IfVersion] with the version sent as a binary u64
+// parameter. It is available on standalone block writes using a direct client.
+func IfVersionParameter(version uint64) WriteOption {
+	return func(o *writeOptions) { o.versionParameter = &version }
 }
 
 // IfAbsent applies a chunk write only when no populated chunk exists.
@@ -94,6 +101,9 @@ func writeClause(command string, opts []WriteOption, chunk bool) (blockClause, e
 }
 
 func writeConditionClause(command string, options writeOptions, chunk bool) (string, error) {
+	if chunk && options.versionParameter != nil {
+		return "", requestErrorf(command, "a parameterized IF VERSION needs a block write")
+	}
 	if chunk && (options.condition != nil || len(options.args) > 0) {
 		return "", requestErrorf(command, "an IF condition and parameters need a block write")
 	}
@@ -185,8 +195,8 @@ func setBlock(ctx context.Context, s session, table string, x, y int64, values R
 			params = append(params, param)
 			statement.WriteString(columnName + " = $" + strconv.Itoa(len(params)))
 		}
-		statement.WriteString(clause.text)
-		reply, err := callWrite(ctx, s, statement.String(), params, clause)
+		line, params := clause.appendBlockCondition(statement.String(), params)
+		reply, err := callWrite(ctx, s, line, params, clause)
 		if err != nil {
 			if isStaleInvalidArgument(err) {
 				return Reply{}, &staleSchemaError{err: err}
@@ -221,16 +231,18 @@ func deleteBlock(ctx context.Context, s session, table string, x, y int64, claus
 	if err != nil {
 		return Reply{}, err
 	}
-	statement := "DELETE BLOCK " + coordinatePoint(x, y, z...) + " FROM " + name + clause.text
+	statement := "DELETE BLOCK " + coordinatePoint(x, y, z...) + " FROM " + name
 	if len(clause.args) == 0 && clause.returnedSchema == nil {
-		return callWrite(ctx, s, statement, nil, clause)
+		line, params := clause.appendBlockCondition(statement, nil)
+		return callWrite(ctx, s, line, params, clause)
 	}
 	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		params, err := encodeArgs(command, schema, clause.args)
 		if err != nil {
 			return Reply{}, err
 		}
-		reply, err := callWrite(ctx, s, statement, params, clause)
+		line, params := clause.appendBlockCondition(statement, params)
+		reply, err := callWrite(ctx, s, line, params, clause)
 		if isStaleInvalidArgument(err) {
 			return Reply{}, &staleSchemaError{err: err}
 		}
@@ -292,11 +304,20 @@ func WithArgs(args ...Arg) WriteOption {
 
 // blockClause holds the suffix and parameters of a block or chunk write.
 type blockClause struct {
-	text           string
-	args           []Arg
-	publish        *Message
-	tag            []byte
-	returnedSchema **Schema // receives the schema of the successful attempt
+	text             string
+	args             []Arg
+	publish          *Message
+	tag              []byte
+	versionParameter *uint64
+	returnedSchema   **Schema // receives the schema of the successful attempt
+}
+
+func (c blockClause) appendBlockCondition(statement string, params [][]byte) (string, [][]byte) {
+	if c.versionParameter != nil {
+		params = append(params, encodeNormalized(*c.versionParameter))
+		statement += " IF VERSION $" + strconv.Itoa(len(params))
+	}
+	return statement + c.text, params
 }
 
 func blockWriteClause(command string, opts []WriteOption) (blockClause, error) {
@@ -306,6 +327,9 @@ func blockWriteClause(command string, opts []WriteOption) (blockClause, error) {
 	}
 	if options.ifAbsent {
 		return blockClause{}, requestErrorf(command, "IF ABSENT needs a chunk write without IF VERSION")
+	}
+	if options.versionParameter != nil && (options.ifVersion != nil || options.condition != nil) {
+		return blockClause{}, requestErrorf(command, "a write takes one IF condition")
 	}
 	if options.condition != nil {
 		if options.ifVersion != nil {
@@ -317,14 +341,14 @@ func blockWriteClause(command string, opts []WriteOption) (blockClause, error) {
 		return blockClause{text: " IF " + *options.condition, args: options.args, publish: options.publish, tag: options.tag}, nil
 	}
 	clause, err := writeConditionClause(command, options, false)
-	return blockClause{text: clause, args: options.args, publish: options.publish, tag: options.tag}, err
+	return blockClause{text: clause, args: options.args, publish: options.publish, tag: options.tag, versionParameter: options.versionParameter}, err
 }
 
 // txBlockClause is blockWriteClause for a transaction, which takes no IF
 // VERSION or IF ABSENT.
 func txBlockClause(command string, opts []WriteOption) (blockClause, error) {
 	options := resolveWriteOptions(opts)
-	if options.ifVersion != nil || options.ifAbsent {
+	if options.ifVersion != nil || options.versionParameter != nil || options.ifAbsent {
 		return blockClause{}, requestErrorf(command, "a transaction takes no IfVersion or IfAbsent: COMMIT checks every chunk it read or wrote")
 	}
 	return blockWriteClause(command, opts)

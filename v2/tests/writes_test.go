@@ -710,3 +710,41 @@ func TestTransactionTagAndExplicitEmpty(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestBlockVersionParameterWire(t *testing.T) {
+	const set = "SET BLOCK 0 1 IN space n = $1 IF VERSION $2 RETURNING n TAG $3"
+	const del = "DELETE BLOCK 0 1 FROM space IF VERSION $1"
+	maxVersion := []byte{255, 255, 255, 255, 255, 255, 255, 255}
+	s := fakeserver.New(t, fakeserver.WithHello(func(s *fakeserver.Server, c net.Conn, line string) {
+		switch line {
+		case "DESCRIBE space":
+			fakeserver.WriteRaw(c, testfixture.ModelDescription(2, false))
+		case set:
+			if params := s.ParamsOf(c); !reflect.DeepEqual(params, [][]byte{{5, 0, 0, 0, 0, 0, 0, 0}, maxVersion, {'t'}}) {
+				t.Error(params)
+			}
+			fakeserver.WriteRaw(c, testfixture.RespMap("applied", "#t\r\n", "version", ":15\r\n",
+				"rows", "*1\r\n*3\r\n:0\r\n:1\r\n:5\r\n"))
+		case del:
+			if params := s.ParamsOf(c); !reflect.DeepEqual(params, [][]byte{maxVersion}) {
+				t.Error(params)
+			}
+			fakeserver.WriteRaw(c, "-ERR VERSION_MISMATCH current=15 reason=version_mismatch\r\n")
+		default:
+			t.Errorf("unexpected request %q", line)
+			fakeserver.WriteSimple(c, "unexpected")
+		}
+	}))
+	c := newTestClient(t, s, nil)
+	guard := IfVersionParameter(^uint64(0))
+	got, err := c.SetBlockReturning(t.Context(), "space", 0, 1, Record{"n": 5}, Returning{Columns: []string{"n"}}, guard, WithTag([]byte("t")))
+	if err != nil || !got.Applied || got.Version == nil || *got.Version != 15 {
+		t.Fatal(got, err)
+	}
+	if _, err := c.DeleteBlock(t.Context(), "space", 0, 1, guard); !errors.Is(err, ErrVersionMismatch) {
+		t.Fatal(err)
+	}
+	if _, err := c.DeleteBlock(t.Context(), "space", 0, 1, guard, IfVersion(14)); !errors.Is(err, ErrProtocol) {
+		t.Fatal(err)
+	}
+}

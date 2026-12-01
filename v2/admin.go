@@ -94,7 +94,9 @@ type ServerStatus struct {
 	ActivationPending bool
 	// Archive is present while continuous WAL archiving is enabled.
 	Archive *ArchiveStatus
-	Fields  map[string]Reply
+	// AppliedCatalog is the receiver's saved catalog position, when available.
+	AppliedCatalog *Position
+	Fields         map[string]Reply
 }
 
 // ArchiveStatus reports the last continuous WAL archiving pass.
@@ -110,6 +112,9 @@ type ArchiveStatus struct {
 type ArchiveTableStatus struct {
 	Name     string
 	Revision uint64
+	// A positive TimeBoundMS certifies commit times strictly below it.
+	// Zero means the seal certifies only the revision.
+	TimeBoundMS uint64
 }
 
 func parseFeatureStatus(r Reply) (FeatureStatus, error) {
@@ -243,6 +248,13 @@ func parseStatus(r Reply) (ServerStatus, error) {
 			return status, err
 		}
 	}
+	if applied, exists := r.Lookup("applied_catalog"); exists && applied.Kind != ReplyNull {
+		position, err := parsePositionMapFor("SHOW STATUS", applied)
+		if err != nil {
+			return status, err
+		}
+		status.AppliedCatalog = &position
+	}
 	return status, nil
 }
 
@@ -271,7 +283,15 @@ func parseArchiveStatus(r Reply) (*ArchiveStatus, error) {
 		if table.Kind != ReplyMap || name.Kind != ReplyBulk || !isName(string(name.Bulk)) || !ok {
 			return nil, protocolErrorf(command, "invalid archive table")
 		}
-		status.Tables = append(status.Tables, ArchiveTableStatus{Name: string(name.Bulk), Revision: revision})
+		entry := ArchiveTableStatus{Name: string(name.Bulk), Revision: revision}
+		if bound, exists := table.Lookup("time_bound_ms"); exists {
+			var valid bool
+			entry.TimeBoundMS, valid = bound.Uint64()
+			if !valid {
+				return nil, protocolErrorf(command, "invalid archive table time_bound_ms")
+			}
+		}
+		status.Tables = append(status.Tables, entry)
 	}
 	return status, nil
 }
@@ -1097,12 +1117,13 @@ func (c *Client) ApplyProgress(ctx context.Context, position Position) (ApplyRes
 	if !wire.ValidEpoch(position.Epoch) {
 		return "", requestErrorf("APPLY", "epoch must be 32 hex digits")
 	}
-	numberType := ":"
-	if position.Revision > math.MaxInt64 {
-		numberType = "("
-	}
-	push := ">3\r\n$8\r\nprogress\r\n$32\r\n" + position.Epoch + "\r\n" + numberType + strconv.FormatUint(position.Revision, 10) + "\r\n"
-	return c.Apply(ctx, []byte(push))
+	return c.Apply(ctx, encodeProgressPush(position))
+}
+
+func encodeProgressPush(position Position) []byte {
+	push := append([]byte(">3\r\n$8\r\nprogress\r\n$32\r\n"), position.Epoch...)
+	push = append(push, '\r', '\n')
+	return appendReplicationNumber(push, ':', position.Revision)
 }
 
 // Apply runs [Client.Apply] on a leased client.
@@ -1116,6 +1137,65 @@ func (p *Pool) Apply(ctx context.Context, push []byte) (ApplyResult, error) {
 func (p *Pool) ApplyProgress(ctx context.Context, position Position) (ApplyResult, error) {
 	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (ApplyResult, error) {
 		return c.ApplyProgress(ctx, position)
+	})
+}
+
+// ApplyCatalog sends a RESP3 catalog or progress push to a catalog receiver.
+// Use [CatalogEvent.ApplyBytes] to forward a catalog push. The result is the
+// saved position, which can already be ahead of the supplied revision.
+func (c *Client) ApplyCatalog(ctx context.Context, push []byte) (Position, error) {
+	const command = "APPLY CATALOG"
+	if len(push) == 0 {
+		return Position{}, requestErrorf(command, "a catalog or progress push is required")
+	}
+	reply, err := c.call(ctx, command+" $1", [][]byte{push})
+	if err != nil {
+		return Position{}, err
+	}
+	return parsePositionMapFor(command, reply)
+}
+
+// ApplyCatalogProgress sends a progress position from WATCH CATALOG.
+func (c *Client) ApplyCatalogProgress(ctx context.Context, position Position) (Position, error) {
+	if !wire.ValidEpoch(position.Epoch) {
+		return Position{}, requestErrorf("APPLY CATALOG", "epoch must be 32 hex digits")
+	}
+	return c.ApplyCatalog(ctx, encodeProgressPush(position))
+}
+
+// AppliedCatalog reads the receiver's saved position. A nil result means the
+// server has no saved position to report.
+func (c *Client) AppliedCatalog(ctx context.Context) (*Position, error) {
+	const command = "SHOW APPLIED CATALOG"
+	reply, err := c.call(ctx, command, nil)
+	if err != nil || reply.Kind == ReplyNull {
+		return nil, err
+	}
+	position, err := parsePositionMapFor(command, reply)
+	if err != nil {
+		return nil, err
+	}
+	return &position, nil
+}
+
+// ApplyCatalog runs [Client.ApplyCatalog] on a leased client.
+func (p *Pool) ApplyCatalog(ctx context.Context, push []byte) (Position, error) {
+	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (Position, error) {
+		return c.ApplyCatalog(ctx, push)
+	})
+}
+
+// ApplyCatalogProgress runs [Client.ApplyCatalogProgress] on a leased client.
+func (p *Pool) ApplyCatalogProgress(ctx context.Context, position Position) (Position, error) {
+	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (Position, error) {
+		return c.ApplyCatalogProgress(ctx, position)
+	})
+}
+
+// AppliedCatalog runs [Client.AppliedCatalog] on a leased client.
+func (p *Pool) AppliedCatalog(ctx context.Context) (*Position, error) {
+	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (*Position, error) {
+		return c.AppliedCatalog(ctx)
 	})
 }
 
@@ -1813,6 +1893,9 @@ func (e *ReplicationEvent) ApplyBytes() []byte {
 }
 
 func appendReplicationNumber(out []byte, prefix byte, n uint64) []byte {
+	if prefix == ':' && n > math.MaxInt64 {
+		prefix = '('
+	}
 	out = strconv.AppendUint(append(out, prefix), n, 10)
 	return append(out, '\r', '\n')
 }

@@ -655,6 +655,159 @@ func setChunkMetadata(ctx context.Context, s session, table string, x, y int64, 
 	return reply, annotate(command, err)
 }
 
+// ChunkBlockEdit assigns named values to a block or deletes it. Point is an
+// absolute block coordinate inside the destination chunk. A delete takes no
+// Values, and a set takes at least one value.
+type ChunkBlockEdit struct {
+	Point  BlockPoint
+	Values Record
+	Delete bool
+}
+
+// ChunkBlockEdit3D edits a block at an absolute three-dimensional point.
+type ChunkBlockEdit3D struct {
+	Point  BlockPoint3D
+	Values Record
+	Delete bool
+}
+
+func (e ChunkBlockEdit) parts() (string, Record, bool) {
+	return e.Point.cql(), e.Values, e.Delete
+}
+
+func (e ChunkBlockEdit3D) parts() (string, Record, bool) {
+	return e.Point.cql(), e.Values, e.Delete
+}
+
+// SetChunkBlocks atomically applies 1 to 1024 edits to distinct blocks in a
+// chunk and returns the producing version. Assignments use [EncodeValue].
+func (c *Client) SetChunkBlocks(ctx context.Context, table string, cx, cy int64, edits []ChunkBlockEdit, opts ...WriteOption) (uint64, error) {
+	return writeChunkBlocks(ctx, c, table, BlockPoint{cx, cy}.cql(), edits, opts)
+}
+
+// SetChunkBlocks3D atomically edits blocks in a three-dimensional chunk.
+func (c *Client) SetChunkBlocks3D(ctx context.Context, table string, cx, cy, cz int64, edits []ChunkBlockEdit3D, opts ...WriteOption) (uint64, error) {
+	return writeChunkBlocks(ctx, c, table, BlockPoint3D{cx, cy, cz}.cql(), edits, opts)
+}
+
+// SetChunkBlocks stages an atomic batch of edits in the transaction.
+func (tx *Tx) SetChunkBlocks(ctx context.Context, table string, cx, cy int64, edits []ChunkBlockEdit, opts ...WriteOption) error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return stageChunkBlocks(ctx, tx, table, BlockPoint{cx, cy}.cql(), edits, opts)
+}
+
+// SetChunkBlocks3D stages an atomic batch in a three-dimensional chunk.
+func (tx *Tx) SetChunkBlocks3D(ctx context.Context, table string, cx, cy, cz int64, edits []ChunkBlockEdit3D, opts ...WriteOption) error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	return stageChunkBlocks(ctx, tx, table, BlockPoint3D{cx, cy, cz}.cql(), edits, opts)
+}
+
+// SetChunkBlocks runs [Client.SetChunkBlocks] on a leased client.
+func (p *Pool) SetChunkBlocks(ctx context.Context, table string, cx, cy int64, edits []ChunkBlockEdit, opts ...WriteOption) (uint64, error) {
+	return withPooledTableClient(ctx, p, table, func(ctx context.Context, c *Client) (uint64, error) {
+		return c.SetChunkBlocks(ctx, table, cx, cy, edits, opts...)
+	})
+}
+
+// SetChunkBlocks3D runs [Client.SetChunkBlocks3D] on a leased client.
+func (p *Pool) SetChunkBlocks3D(ctx context.Context, table string, cx, cy, cz int64, edits []ChunkBlockEdit3D, opts ...WriteOption) (uint64, error) {
+	return withPooledTableClient(ctx, p, table, func(ctx context.Context, c *Client) (uint64, error) {
+		return c.SetChunkBlocks3D(ctx, table, cx, cy, cz, edits, opts...)
+	})
+}
+
+type chunkBlockEdit interface {
+	ChunkBlockEdit | ChunkBlockEdit3D
+	parts() (point string, values Record, remove bool)
+}
+
+func writeChunkBlocks[E chunkBlockEdit](ctx context.Context, c *Client, table, point string, edits []E, opts []WriteOption) (uint64, error) {
+	const command = "SET CHUNK"
+	clause, err := writeClause(command, opts, true)
+	if err != nil {
+		return 0, err
+	}
+	reply, err := setChunkBlocks(ctx, c, table, point, edits, clause)
+	if err != nil {
+		return 0, err
+	}
+	return versionOf(reply, command)
+}
+
+func stageChunkBlocks[E chunkBlockEdit](ctx context.Context, tx *Tx, table, point string, edits []E, opts []WriteOption) error {
+	clause, err := txChunkClause(opts)
+	if err != nil {
+		return err
+	}
+	reply, err := setChunkBlocks(ctx, tx, table, point, edits, clause)
+	return expectNoVersion(reply, err, "SET CHUNK")
+}
+
+func setChunkBlocks[E chunkBlockEdit](ctx context.Context, s session, table, point string, edits []E, clause blockClause) (Reply, error) {
+	const command = "SET CHUNK"
+	const maxEdits = 1024
+	if len(edits) == 0 || len(edits) > maxEdits {
+		return Reply{}, requestErrorf(command, "expected 1 to %d edits", maxEdits)
+	}
+	name, err := s.tableName(command, table)
+	if err != nil {
+		return Reply{}, err
+	}
+	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
+		var statement strings.Builder
+		statement.WriteString(command + " " + point + " IN " + name + " BLOCKS ")
+		var params [][]byte
+		for i, edit := range edits {
+			if i != 0 {
+				statement.WriteString(", ")
+			}
+			point, values, remove := edit.parts()
+			if remove {
+				if len(values) != 0 {
+					return Reply{}, requestErrorf(command, "a delete edit takes no values")
+				}
+				statement.WriteString("(DELETE " + point + ")")
+				continue
+			}
+			if len(values) == 0 {
+				return Reply{}, requestErrorf(command, "a set edit needs at least one column")
+			}
+			statement.WriteString("(SET " + point + " ")
+			for j, field := range slices.Sorted(maps.Keys(values)) {
+				if err := checkNames(command, "column", field); err != nil {
+					return Reply{}, err
+				}
+				column, found := schema.Column(field)
+				if !found {
+					return Reply{}, &staleSchemaError{err: requestErrorf(command, "no block column %s", field), local: true}
+				}
+				if values[field] == nil && !column.Null {
+					return Reply{}, requestErrorf(command, "block column %s cannot be NULL", field)
+				}
+				value, err := EncodeValue(column.Type, values[field])
+				if err != nil {
+					return Reply{}, annotate(command, err)
+				}
+				params = append(params, value)
+				if j != 0 {
+					statement.WriteString(", ")
+				}
+				statement.WriteString(field + " = $" + strconv.Itoa(len(params)))
+			}
+			statement.WriteByte(')')
+		}
+		statement.WriteString(clause.text)
+		reply, err := callWrite(ctx, s, statement.String(), params, clause)
+		if isStaleInvalidArgument(err) {
+			return Reply{}, &staleSchemaError{err: err}
+		}
+		return reply, err
+	})
+	return reply, annotate(command, err)
+}
+
 // SetChunkColumns stages selected block columns while preserving metadata.
 func (tx *Tx) SetChunkColumns(ctx context.Context, table string, x, y int64, columns []string, chunk *Chunk) error {
 	return tx.SetChunkColumnsWithOptions(ctx, table, x, y, columns, chunk)

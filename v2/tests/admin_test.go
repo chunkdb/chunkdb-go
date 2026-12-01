@@ -648,7 +648,8 @@ func TestShowStatusWire(t *testing.T) {
 			testfixture.RespMap("name", testfixture.RespBulk("space"), "state", testfixture.RespBulk("fenced"), "reason", testfixture.RespBulk("recovery_failed"),
 				"enabled", testfixture.RespArray(), "compat", testfixture.RespInt(0), "ro_compat", testfixture.RespInt(0), "incompat", testfixture.RespInt(0))),
 		"fenced", testfixture.RespArray(testfixture.RespMap("name", testfixture.RespBulk("map"), "reason", testfixture.RespBulk("recovery_failed"))),
-		"activation_pending", testfixture.RespBool(true))
+		"activation_pending", testfixture.RespBool(true),
+		"applied_catalog", testfixture.RespMap("epoch", testfixture.RespBulk(testfixture.WatchEpoch), "revision", ":17\r\n"))
 	c := newTestClient(t, fakeserver.New(t, fakeserver.RespondWith(wire)), nil)
 	status, err := c.Status(t.Context())
 	if err != nil || status.Version != "2.0.0" || status.UptimeMS != math.MaxUint64 || !status.ReadOnly ||
@@ -659,6 +660,9 @@ func TestShowStatusWire(t *testing.T) {
 	if status.Tables[0].State != "ok" || status.Tables[0].Reason != nil || status.Tables[1].State != "fenced" ||
 		status.Tables[1].Reason == nil || *status.Tables[1].Reason != "recovery_failed" {
 		t.Fatal(status.Tables)
+	}
+	if status.AppliedCatalog == nil || *status.AppliedCatalog != (Position{Epoch: testfixture.WatchEpoch, Revision: 17}) {
+		t.Fatal(status.AppliedCatalog)
 	}
 }
 
@@ -673,7 +677,7 @@ func TestShowStatusArchiveWire(t *testing.T) {
 			archive := testfixture.RespMap("mode", testfixture.RespBulk(tc.mode),
 				"last_seal_ms", testfixture.RespInt(123), "error", tc.errorWire,
 				"staged_bytes", "(18446744073709551615\r\n",
-				"tables", testfixture.RespArray(testfixture.RespMap("name", testfixture.RespBulk("world"), "revision", testfixture.RespInt(9))))
+				"tables", testfixture.RespArray(testfixture.RespMap("name", testfixture.RespBulk("world"), "revision", testfixture.RespInt(9), "time_bound_ms", ":120\r\n")))
 			status := testfixture.RespMap("version", testfixture.RespBulk("2.0.0"), "uptime_ms", testfixture.RespInt(200),
 				"read_only", testfixture.RespBool(false),
 				"directory", testfixture.RespMap("enabled", testfixture.RespArray(testfixture.RespBulk("wal_archive")),
@@ -687,7 +691,7 @@ func TestShowStatusArchiveWire(t *testing.T) {
 				passError = &tc.passError
 			}
 			want := &ArchiveStatus{Mode: tc.mode, LastSealMS: 123, Error: passError, StagedBytes: math.MaxUint64,
-				Tables: []ArchiveTableStatus{{Name: "world", Revision: 9}}}
+				Tables: []ArchiveTableStatus{{Name: "world", Revision: 9, TimeBoundMS: 120}}}
 			if err != nil || !reflect.DeepEqual(got.Archive, want) {
 				t.Fatal(got.Archive, err)
 			}
@@ -1339,5 +1343,41 @@ func TestBackupStreamCancellationBeforeTerminator(t *testing.T) {
 	cancel()
 	if err := <-finished; !errors.Is(err, ErrTimeout) || dst.Len() != 0 {
 		t.Fatal(err, dst.Len())
+	}
+}
+
+func TestApplyCatalogPositionsWire(t *testing.T) {
+	position := Position{Epoch: testfixture.WatchEpoch, Revision: math.MaxUint64}
+	push := ">3\r\n$8\r\nprogress\r\n$32\r\n" + position.Epoch + "\r\n(18446744073709551615\r\n"
+	reply := testfixture.RespMap("epoch", testfixture.RespBulk(position.Epoch), "revision", "(18446744073709551615\r\n", "future", "#t\r\n")
+	var applied atomic.Bool
+	s := fakeserver.New(t, fakeserver.WithHello(func(s *fakeserver.Server, c net.Conn, line string) {
+		switch line {
+		case "SHOW APPLIED CATALOG":
+			if applied.Load() {
+				fakeserver.WriteRaw(c, reply)
+			} else {
+				fakeserver.WriteRaw(c, "_\r\n")
+			}
+		case "APPLY CATALOG $1":
+			if params := s.ParamsOf(c); len(params) != 1 || string(params[0]) != push {
+				t.Error(params)
+			}
+			applied.Store(true)
+			fakeserver.WriteRaw(c, reply)
+		default:
+			t.Errorf("unexpected request %q", line)
+			fakeserver.WriteSimple(c, "unexpected")
+		}
+	}))
+	c := newTestClient(t, s, nil)
+	if got, err := c.AppliedCatalog(t.Context()); got != nil || err != nil {
+		t.Fatal(got, err)
+	}
+	if got, err := c.ApplyCatalogProgress(t.Context(), position); got != position || err != nil {
+		t.Fatal(got, err)
+	}
+	if got, err := c.AppliedCatalog(t.Context()); got == nil || *got != position || err != nil {
+		t.Fatal(got, err)
 	}
 }

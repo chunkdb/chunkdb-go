@@ -110,6 +110,10 @@ Unknown loss reasons remain diagnostic strings.
 A nil Filters value identifies a legacy response without the added metadata; nil projection lists within Filters mean all columns.
 Fields preserves raw map fields for additional diagnostics.
 
+## Guard slot changes by table epoch
+
+Pass the epoch you read from `Describe` in `SlotOptions.IfEpoch` when creating a slot. Use `DropSlotWithOptions` with `DropSlotOptions{IfEpoch: epoch, IfExists: true}` when removing it. `IF EPOCH` prevents changes to a replacement table with the same name. An epoch mismatch returns `INVALID_ARGUMENT`.
+
 ## Share a slot between watches
 
 Set `SlotOptions.Partitions` to a count from 1 to 256 when creating the slot. Omit it for a single partition. Set `WatchOptions.Partitions` to the zero-based partition numbers this watch holds, or leave the list empty to hold every partition. For example, a four-partition slot can serve one watch with `[]int{0, 1}` and another with `[]int{2, 3}`.
