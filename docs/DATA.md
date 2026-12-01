@@ -57,6 +57,8 @@ fmt.Println(batch.Blocks[0].Record, batch.SchemaVersion)
 Each edit takes absolute block coordinates. It either sets named values or deletes the block with `Delete: true`. Points must be distinct and belong to the destination chunk.
 The batch returns one producing version. In a transaction it stages one chunk write. Use `IfVersion` or `IfAbsent` for a standalone conditional batch.
 
+Batch assignments and typed lookup arguments use the client's cached schema for parameter encoding. The server interprets those frames under its current schema. Keep the table identity and column types stable while using these helpers. A schema change or name swap can otherwise reinterpret same-width binary values.
+
 ## Conditions and computed values
 
 <!-- go-example: ExampleClient_SetBlock_condition -->

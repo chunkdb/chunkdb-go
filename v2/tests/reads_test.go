@@ -1,6 +1,7 @@
 package chunkdb_test
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -627,10 +628,6 @@ func TestPointBatchWire(t *testing.T) {
 			fakeserver.WriteRaw(conn, fakeserver.HelloReplyWithLimits(testfixture.RespNull, 1, 1024, "block_batches", "future"))
 		case "DESCRIBE space":
 			fakeserver.WriteRaw(conn, testfixture.ModelDescription(3, false))
-		case command:
-			fakeserver.WriteRaw(conn, plain)
-		case command + " WITH VERSION":
-			fakeserver.WriteRaw(conn, versioned)
 		case command + " WITH SCHEMA":
 			fakeserver.WriteRaw(conn, testfixture.RespArray(testfixture.RespInt(7), plain))
 		case command + " WITH VERSION WITH SCHEMA":
@@ -668,8 +665,8 @@ func TestPointBatchRejectsWrongReplyCount(t *testing.T) {
 		switch line {
 		case "DESCRIBE space":
 			fakeserver.WriteRaw(c, testfixture.ModelDescription(2, false))
-		case "GET BLOCKS (0 0), (1 2) FROM space COLUMNS n":
-			fakeserver.WriteRaw(c, "*1\r\n_\r\n")
+		case "GET BLOCKS (0 0), (1 2) FROM space COLUMNS n WITH SCHEMA":
+			fakeserver.WriteRaw(c, "*2\r\n:7\r\n*1\r\n_\r\n")
 		default:
 			t.Errorf("unexpected request %q", line)
 			fakeserver.WriteSimple(c, "unexpected")
@@ -681,30 +678,103 @@ func TestPointBatchRejectsWrongReplyCount(t *testing.T) {
 	}
 }
 
+func TestDefaultPointBatchRefreshesItsProjection(t *testing.T) {
+	const first = "GET BLOCKS (0 0) FROM space COLUMNS n WITH SCHEMA"
+	const second = "GET BLOCKS (0 0) FROM space COLUMNS n, label WITH SCHEMA"
+	old := testfixture.ModelDescription(2, false)
+	n := testfixture.FakeColumn(1, "n", "u8", false, false, ":0\r\n")
+	label := testfixture.FakeColumn(2, "label", "text(8)", true, false, "_\r\n")
+	current := strings.Replace(old, testfixture.RespBulk("version")+":7\r\n", testfixture.RespBulk("version")+":8\r\n", 1)
+	current = strings.Replace(current, testfixture.RespArray(n), testfixture.RespArray(n, label), 1)
+	changed := false
+	server := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, conn net.Conn, line string) {
+		switch line {
+		case "DESCRIBE space":
+			if changed {
+				fakeserver.WriteRaw(conn, current)
+			} else {
+				fakeserver.WriteRaw(conn, old)
+			}
+		case first:
+			if changed {
+				fakeserver.WriteRaw(conn, "*2\r\n:8\r\n*1\r\n*1\r\n:4\r\n")
+			} else {
+				fakeserver.WriteRaw(conn, "*2\r\n:7\r\n*1\r\n*1\r\n:4\r\n")
+				changed = true
+			}
+		case "GET BLOCKS (0 0) FROM space COLUMNS n":
+			// A request without the version wrapper succeeds with a stale projection.
+			fakeserver.WriteRaw(conn, "*1\r\n*1\r\n:4\r\n")
+			changed = true
+		case second:
+			fakeserver.WriteRaw(conn, "*2\r\n:8\r\n*1\r\n*2\r\n:4\r\n$3\r\nnew\r\n")
+		default:
+			t.Errorf("unexpected request %q", line)
+			fakeserver.WriteSimple(conn, "unexpected")
+		}
+	}))
+	c := newTestClient(t, server, nil)
+	points := []BlockPoint{{}}
+	if _, err := c.GetBlockPoints(t.Context(), "space", points, ReadOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := c.GetBlockPoints(t.Context(), "space", points, ReadOptions{})
+	if err != nil || len(got.Blocks) != 1 || got.Blocks[0].Record["label"] != "new" ||
+		got.SchemaVersion != 0 || got.Blocks[0].SchemaVersion != 0 {
+		t.Fatal(got, err)
+	}
+}
+
 func TestTypedValueLookupWire(t *testing.T) {
+	const first = "GET BLOCKS FROM space WHERE n = $1 COLUMNS n LIMIT 1"
+	// engine_cql.cpp EncodeLookupCursor emits epoch, schema version, index
+	// and column IDs, chunk coordinates and the last local block index.
+	cursorBytes := append(bytes.Repeat([]byte{0xaa}, 16), make([]byte, 44)...)
+	binary.LittleEndian.PutUint64(cursorBytes[16:], 7)
+	cursor := base64.StdEncoding.EncodeToString(cursorBytes)
+	checkParams := func(s *fakeserver.Server, c net.Conn) {
+		t.Helper()
+		if params := s.ParamsOf(c); !reflect.DeepEqual(params, [][]byte{{42, 0, 0, 0, 0, 0, 0, 0}}) {
+			t.Error(params)
+		}
+	}
 	s := fakeserver.New(t, func(s *fakeserver.Server, c net.Conn, line string) {
 		switch line {
 		case "HELLO 3":
 			fakeserver.WriteRaw(c, fakeserver.HelloReplyWith(testfixture.RespNull, "block_value_lookup"))
 		case "DESCRIBE space":
 			fakeserver.WriteRaw(c, testfixture.ModelDescription(2, false))
-		case "GET BLOCKS FROM space WHERE n = $1 COLUMNS n LIMIT 2 AFTER 'resume' ALLOW SCAN":
-			if params := s.ParamsOf(c); !reflect.DeepEqual(params, [][]byte{{42, 0, 0, 0, 0, 0, 0, 0}}) {
-				t.Error(params)
-			}
-			fakeserver.WriteRaw(c, testfixture.RespMap("rows", "*1\r\n*3\r\n:-1\r\n:2\r\n:42\r\n", "more", "#f\r\n", "after", "_\r\n"))
+		case first + " ALLOW SCAN":
+			checkParams(s, c)
+			fakeserver.WriteRaw(c, testfixture.RespMap("rows", "*1\r\n*3\r\n:0\r\n:0\r\n:42\r\n", "more", "#t\r\n", "after", testfixture.RespBulk(cursor)))
+		case first + " AFTER '" + cursor + "' ALLOW SCAN":
+			checkParams(s, c)
+			fakeserver.WriteRaw(c, testfixture.RespMap("rows", "*1\r\n*3\r\n:2\r\n:0\r\n:42\r\n", "more", "#f\r\n", "after", "_\r\n"))
+		case first + " AFTER 'resume' ALLOW SCAN":
+			checkParams(s, c)
+			fakeserver.WriteRaw(c, "-ERR INVALID_ARGUMENT reason=invalid_argument invalid GET BLOCKS lookup cursor\r\n")
 		default:
 			t.Errorf("unexpected request %q", line)
 			fakeserver.WriteSimple(c, "unexpected")
 		}
 	})
 	c := newTestClient(t, s, nil)
-	page, err := c.GetBlocksWhere(t.Context(), "space", Where("n = $1", Arg{Column: "n", Value: 42}),
-		BlockLookupOptions{Limit: 2, After: "resume", AllowScan: true}, "n")
+	where := Where("n = $1", Arg{Column: "n", Value: 42})
+	opts := BlockLookupOptions{Limit: 1, AllowScan: true}
+	page, err := c.GetBlocksWhere(t.Context(), "space", where, opts, "n")
+	if err != nil || !page.More || page.After != cursor || len(page.Rows) != 1 {
+		t.Fatal(page, err)
+	}
+	opts.After = page.After
+	page, err = c.GetBlocksWhere(t.Context(), "space", where, opts, "n")
 	if err != nil || page.More || page.After != "" || len(page.Rows) != 1 || len(page.Rows[0]) != 3 {
 		t.Fatal(page, err)
 	}
 	if got, ok := page.Rows[0][2].Int64(); !ok || got != 42 {
 		t.Fatal(page)
+	}
+	opts.After = "resume"
+	if _, err := c.GetBlocksWhere(t.Context(), "space", where, opts, "n"); !IsCode(err, CodeInvalidArgument) {
+		t.Fatal(err)
 	}
 }

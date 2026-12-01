@@ -833,7 +833,8 @@ func (e *CatalogEvent) GetPosition() Position { return e.Position }
 
 // ApplyBytes encodes the received catalog event for [Client.ApplyCatalog].
 // It returns nil for an incomplete snapshot or a frame without a supported
-// replay marker.
+// replay marker. Stop forwarding at that event and resume with a complete
+// snapshot before sending any later progress.
 func (e *CatalogEvent) ApplyBytes() []byte {
 	if len(e.applyFrame) == 0 {
 		return nil
@@ -1507,12 +1508,16 @@ func validatePublish(command string, message *Message) error {
 }
 
 func callWrite(ctx context.Context, s session, statement string, params [][]byte, clause blockClause) (Reply, error) {
+	statement, params = appendWriteMetadata(statement, params, clause)
+	return s.call(ctx, statement, params)
+}
+
+func appendWriteMetadata(statement string, params [][]byte, clause blockClause) (string, [][]byte) {
 	if message := clause.publish; message != nil {
 		statement += " PUBLISH '" + message.Channel + "' $" + strconv.Itoa(len(params)+1)
 		params = append(params, message.Payload)
 	}
-	statement, params = appendTag(statement, params, clause.tag)
-	return s.call(ctx, statement, params)
+	return appendTag(statement, params, clause.tag)
 }
 
 func parseMessages(r Reply) ([]Message, error) {

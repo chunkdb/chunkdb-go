@@ -188,6 +188,18 @@ func (c *Client) forgetAllSchemas() {
 	c.clearSchemasLocked()
 }
 
+func (c *Client) invalidateCatalogSchemas() {
+	if c.pool == nil {
+		c.forgetAllSchemas()
+		return
+	}
+	c.pool.mu.Lock()
+	defer c.pool.mu.Unlock()
+	for client := range c.pool.clients {
+		client.forgetAllSchemas()
+	}
+}
+
 func (c *Client) clearSchemasLocked() {
 	clear(c.schemas)
 	for table, state := range c.schemaFetches {

@@ -605,11 +605,16 @@ func decodeAreaChunk(schema *Schema, data []byte, names []string, scale int, red
 	if form.Header.Schema != schema.Version {
 		return nil, &staleSchemaError{err: protocolErrorf("GET AREA", "chunk form schema version changed during read")}
 	}
-	chunk, err := decodeChunkForm(schema, data, scale != 0, names)
-	if err == nil && (chunk.Scale != scale || chunk.Reduction != reduction) {
-		return nil, protocolErrorf("GET AREA", "chunk form has scale %d USING %s, not the requested %d USING %s", chunk.Scale, chunk.Reduction, scale, reduction)
+	if scale != 0 {
+		actual, actualReduction, err := formScale(form, schema, schema.ChunkDepth)
+		if err != nil {
+			return nil, err
+		}
+		if actual != scale || actualReduction != reduction {
+			return nil, protocolErrorf("GET AREA", "chunk form has scale %d USING %s, not the requested %d USING %s", actual, actualReduction, scale, reduction)
+		}
 	}
-	return chunk, err
+	return decodeChunkForm(schema, data, scale != 0, names)
 }
 
 func copyAreaPageOptions(options AreaPageOptions) AreaPageOptions {
@@ -1023,7 +1028,7 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 			if err != nil {
 				return AreaPage3D{}, err
 			}
-			if err := checkAreaDecodedCells(schema, indexes, len(rows)); err != nil {
+			if err := checkScaledAreaDecodedCells(schema, indexes, len(rows), request.scale); err != nil {
 				return AreaPage3D{}, err
 			}
 			page := AreaPage3D{More: more, SchemaVersion: version, Chunks: make([]AreaChunk3D, 0, len(rows))}
@@ -1378,10 +1383,15 @@ func formScale(form chunkform.Form, schema *Schema, depth int) (int, Reduction, 
 		return bad(err.Error())
 	}
 	reduction, ok := reductionCodes[code]
-	if !ok || scale == 0 || scale > uint32(schema.ChunkWidth) || schema.ChunkWidth%int(scale) != 0 || schema.ChunkHeight%int(scale) != 0 || (schema.Dims == 3 && depth%int(scale) != 0) {
+	if !ok || uint64(scale) > uint64(schema.ChunkWidth) || !scaleDividesChunk(schema, depth, int(scale)) {
 		return bad("scale does not divide the chunk")
 	}
 	return int(scale), reduction, nil
+}
+
+func scaleDividesChunk(schema *Schema, depth, scale int) bool {
+	return scale > 0 && schema.ChunkWidth%scale == 0 && schema.ChunkHeight%scale == 0 &&
+		(schema.Dims != 3 || depth%scale == 0)
 }
 
 // ReadOptions selects metadata captured with a block's row.
@@ -1500,9 +1510,10 @@ func getBlockPoints[P blockPoint](ctx context.Context, s session, table string, 
 			return BlockBatchRead{}, &staleSchemaError{err: err, local: true}
 		}
 		var control *areaResponseControl
-		line := statement.String() + columnsClause(columnNames(schema, indexes)) + opts.clauses()
+		wireOpts := ReadOptions{WithVersion: opts.WithVersion, WithSchema: true}
+		line := statement.String() + columnsClause(columnNames(schema, indexes)) + wireOpts.clauses()
 		reply, err := s.call(ctx, line, nil, areaReplyOptions{response: &control, AreaReplyOptions: wire.AreaReplyOptions{
-			KnownShape: true, WithSchema: opts.WithSchema, PointRows: uint64(len(points)),
+			KnownShape: true, WithSchema: true, PointRows: uint64(len(points)),
 		}})
 		if err != nil {
 			if isStaleInvalidArgument(err) {
@@ -1519,19 +1530,20 @@ func getBlockPoints[P blockPoint](ctx context.Context, s session, table string, 
 func decodeBlockBatch(reply Reply, schema *Schema, indexes []int, count int, opts ReadOptions, checkpoint func() error) (BlockBatchRead, error) {
 	const command = "GET BLOCKS"
 	var result BlockBatchRead
-	if opts.WithSchema {
-		if reply.Kind != ReplyArray || len(reply.Array) < 2 {
-			return result, protocolErrorf(command, "invalid batch schema envelope")
-		}
-		version, ok := reply.Array[0].Uint64()
-		if !ok {
-			return result, protocolErrorf(command, "invalid batch schema version")
-		}
-		if version != schema.Version {
-			return result, &staleSchemaError{err: protocolErrorf(command, "schema version changed during read")}
-		}
-		result.SchemaVersion, reply = version, reply.Array[1]
+	if reply.Kind != ReplyArray || len(reply.Array) < 2 {
+		return result, protocolErrorf(command, "invalid batch schema envelope")
 	}
+	version, ok := reply.Array[0].Uint64()
+	if !ok {
+		return result, protocolErrorf(command, "invalid batch schema version")
+	}
+	if version != schema.Version {
+		return result, &staleSchemaError{err: protocolErrorf(command, "schema version changed during read")}
+	}
+	if opts.WithSchema {
+		result.SchemaVersion = version
+	}
+	reply = reply.Array[1]
 	if reply.Kind != ReplyArray || len(reply.Array) != count {
 		return BlockBatchRead{}, protocolErrorf(command, "expected %d point entries", count)
 	}

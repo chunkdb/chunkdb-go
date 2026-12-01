@@ -1414,3 +1414,62 @@ func TestUnpagedScaledAreaWire(t *testing.T) {
 		t.Fatal(chunk)
 	}
 }
+
+func TestUnpagedScaleBudgetsDecodedSamples(t *testing.T) {
+	const count = 32
+	columns := make([]Column, 0, count)
+	wireColumns := make([]string, 0, count)
+	names := make([]string, 0, count)
+	values := make(Record, count)
+	for i := range count {
+		name := fmt.Sprintf("n%d", i)
+		columns = append(columns, Column{ID: uint32(i + 1), Name: name, Type: TypeUint(8)})
+		wireColumns = append(wireColumns, testfixture.FakeColumn(int64(i+1), name, "u8", false, false, "_\r\n"))
+		names = append(names, name)
+		values[name] = uint64(i)
+	}
+	schema := &Schema{Version: 7, Dims: 3, ChunkWidth: 1, ChunkHeight: 1, ChunkDepth: 1, Columns: columns}
+	sample := NewChunk(schema)
+	sample.Version, sample.CommitTimeMS = 11, 100
+	sample.SetBlock3D(0, 0, 0, values)
+	form, err := encodeSectionedChunk(schema, sample, names...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	form = withScaleSection(t, form, 64, 4)
+	areaReply := testfixture.RespArray(":7\r\n", testfixture.RespArray(testfixture.RespArray(
+		":0\r\n", ":0\r\n", ":0\r\n", testfixture.RespBulk(string(form)))))
+	schemaReply := testfixture.RespMap(
+		"table", testfixture.RespBulk("space"), "version", ":7\r\n", "dims", ":3\r\n",
+		"columns", testfixture.RespArray(wireColumns...),
+		"chunk_columns", testfixture.RespArray(), "chunk", "*3\r\n:64\r\n:64\r\n:64\r\n",
+		"large", "*3\r\n:8\r\n:8\r\n:8\r\n", "options", testfixture.RespMap(),
+	)
+	want := "GET AREA 0 0 0 TO 0 0 0 FROM space COLUMNS " + strings.Join(names, ", ") + " WITH SCHEMA SCALE 64 USING FIRST"
+	server := fakeserver.New(t, func(_ *fakeserver.Server, c net.Conn, line string) {
+		switch line {
+		case "HELLO 3":
+			fakeserver.WriteRaw(c, fakeserver.HelloReplyWith(testfixture.RespNull, "area_scale"))
+		case "DESCRIBE space":
+			fakeserver.WriteRaw(c, schemaReply)
+		case want:
+			fakeserver.WriteRaw(c, areaReply)
+		default:
+			t.Errorf("unexpected request %q", line)
+			fakeserver.WriteSimple(c, "unexpected")
+		}
+	})
+	c, err := Connect(t.Context(), Options{URI: server.URI("")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	page, err := c.GetAreaPage3D(t.Context(), "space", 0, 0, 0, 0, 0, 0, AreaPageOptions3D{Unpaged: true, Scale: 64, Reduction: ReduceFirst})
+	if err != nil || len(page.Chunks) != 1 {
+		t.Fatal(page, err)
+	}
+	got := page.Chunks[0].Chunk
+	if got.Width != 1 || got.Height != 1 || got.Depth != 1 || !reflect.DeepEqual(got.Block3D(0, 0, 0), values) {
+		t.Fatal(got)
+	}
+}

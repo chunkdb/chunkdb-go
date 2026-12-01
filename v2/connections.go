@@ -476,6 +476,7 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 // A client keeps the schemas of the tables it uses, to encode and decode
 // values; see [Client.Schema].
 type Client struct {
+	pool  *Pool // set once before a pooled client can be leased
 	opts  resolvedOptions
 	slots chan struct{}
 	// dialGate serializes connection attempts so concurrent callers share one
@@ -1898,10 +1899,11 @@ type Pool struct {
 	idle     chan *Client
 	capacity chan struct{}
 
-	mu     sync.Mutex
-	cond   *sync.Cond
-	closed bool
-	leased int
+	mu      sync.Mutex
+	cond    *sync.Cond
+	closed  bool
+	leased  int
+	clients map[*Client]struct{} // includes idle and leased clients
 }
 
 // NewPool builds a pool without opening any connection.
@@ -1936,6 +1938,7 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 		acquireTimeout: resolveTimeout(acquireTimeout),
 		idle:           make(chan *Client, opts.MaxConnections),
 		capacity:       make(chan struct{}, opts.MaxConnections),
+		clients:        make(map[*Client]struct{}),
 	}
 	pool.cond = sync.NewCond(&pool.mu)
 	for range opts.MaxConnections {
@@ -1962,15 +1965,14 @@ func ConnectPool(ctx context.Context, opts PoolOptions) (*Pool, error) {
 func (p *Pool) warm(ctx context.Context, count int) error {
 	warmed := make([]*Client, 0, count)
 	for range count {
-		client, err := NewClient(p.clientOpts)
+		client, err := p.newClient()
 		if err != nil {
 			p.releaseWarm(warmed)
 			return err
 		}
 		<-p.capacity
 		if err := client.Connect(ctx); err != nil {
-			_ = client.Close()
-			p.capacity <- struct{}{}
+			_ = p.closeClient(client)
 			p.releaseWarm(warmed)
 			return err
 		}
@@ -2008,10 +2010,9 @@ func (p *Pool) Close() error {
 	for {
 		select {
 		case client := <-p.idle:
-			if err := client.Close(); err != nil {
+			if err := p.closeClient(client); err != nil {
 				errs = append(errs, err)
 			}
-			p.capacity <- struct{}{}
 		default:
 			return errors.Join(errs...)
 		}
@@ -2086,7 +2087,7 @@ func (p *Pool) take(ctx context.Context) (*Client, error) {
 	case client := <-p.idle:
 		return client, nil
 	case <-p.capacity:
-		client, err := NewClient(p.clientOpts)
+		client, err := p.newClient()
 		if err != nil {
 			p.capacity <- struct{}{}
 			return nil, err
@@ -2126,9 +2127,25 @@ func (p *Pool) finishLease() {
 	p.mu.Unlock()
 }
 
-func (p *Pool) closeClient(client *Client) {
-	_ = client.Close()
+func (p *Pool) newClient() (*Client, error) {
+	client, err := NewClient(p.clientOpts)
+	if err != nil {
+		return nil, err
+	}
+	client.pool = p
+	p.mu.Lock()
+	p.clients[client] = struct{}{}
+	p.mu.Unlock()
+	return client, nil
+}
+
+func (p *Pool) closeClient(client *Client) error {
+	err := client.Close()
+	p.mu.Lock()
+	delete(p.clients, client)
+	p.mu.Unlock()
 	p.capacity <- struct{}{}
+	return err
 }
 
 func isTransportFailure(err error) bool {

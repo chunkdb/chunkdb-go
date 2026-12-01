@@ -755,57 +755,152 @@ func setChunkBlocks[E chunkBlockEdit](ctx context.Context, s session, table, poi
 	if err != nil {
 		return Reply{}, err
 	}
+	ctx, err = pinSession(ctx, s)
+	if err != nil {
+		return Reply{}, err
+	}
+	info, err := s.areaInfo(ctx)
+	if err != nil {
+		return Reply{}, err
+	}
 	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
-		var statement strings.Builder
-		statement.WriteString(command + " " + point + " IN " + name + " BLOCKS ")
-		var params [][]byte
-		for i, edit := range edits {
-			if i != 0 {
-				statement.WriteString(", ")
-			}
-			point, values, remove := edit.parts()
-			if remove {
-				if len(values) != 0 {
-					return Reply{}, requestErrorf(command, "a delete edit takes no values")
-				}
-				statement.WriteString("(DELETE " + point + ")")
-				continue
-			}
-			if len(values) == 0 {
-				return Reply{}, requestErrorf(command, "a set edit needs at least one column")
-			}
-			statement.WriteString("(SET " + point + " ")
-			for j, field := range slices.Sorted(maps.Keys(values)) {
-				if err := checkNames(command, "column", field); err != nil {
-					return Reply{}, err
-				}
-				column, found := schema.Column(field)
-				if !found {
-					return Reply{}, &staleSchemaError{err: requestErrorf(command, "no block column %s", field), local: true}
-				}
-				if values[field] == nil && !column.Null {
-					return Reply{}, requestErrorf(command, "block column %s cannot be NULL", field)
-				}
-				value, err := EncodeValue(column.Type, values[field])
-				if err != nil {
-					return Reply{}, annotate(command, err)
-				}
-				params = append(params, value)
-				if j != 0 {
-					statement.WriteString(", ")
-				}
-				statement.WriteString(field + " = $" + strconv.Itoa(len(params)))
-			}
-			statement.WriteByte(')')
+		statement, params, err := chunkBlockRequest(info, schema, name, point, edits, clause)
+		if err != nil {
+			return Reply{}, err
 		}
-		statement.WriteString(clause.text)
-		reply, err := callWrite(ctx, s, statement.String(), params, clause)
+		reply, err := s.call(ctx, statement, params)
 		if isStaleInvalidArgument(err) {
 			return Reply{}, &staleSchemaError{err: err}
 		}
 		return reply, err
 	})
 	return reply, annotate(command, err)
+}
+
+// The server adds separate allowances for PUBLISH and TAG to this assignment limit.
+const maxChunkBatchParameterBytes = maxSectionedVariableBytes + 1024*8
+
+func chunkBlockRequest[E chunkBlockEdit](info *ServerInfo, schema *Schema, table, point string, edits []E, clause blockClause) (string, [][]byte, error) {
+	const command = "SET CHUNK"
+	var statement strings.Builder
+	writeLine := func(text string) error {
+		if len(text) > info.MaxLineBytes-2-statement.Len() {
+			return requestErrorf(command, "the batch exceeds the server's %d-byte line limit", info.MaxLineBytes)
+		}
+		statement.WriteString(text)
+		return nil
+	}
+	if err := writeLine(command + " " + point + " IN " + table + " BLOCKS "); err != nil {
+		return "", nil, err
+	}
+
+	maxAssignments := info.MaxParameters
+	if clause.publish != nil {
+		maxAssignments--
+	}
+	if clause.tag != nil {
+		maxAssignments--
+	}
+	var assignments []any
+	remaining := maxChunkBatchParameterBytes
+	for i, edit := range edits {
+		if i != 0 {
+			if err := writeLine(", "); err != nil {
+				return "", nil, err
+			}
+		}
+		point, values, remove := edit.parts()
+		if remove {
+			if len(values) != 0 {
+				return "", nil, requestErrorf(command, "a delete edit takes no values")
+			}
+			if err := writeLine("(DELETE " + point + ")"); err != nil {
+				return "", nil, err
+			}
+			continue
+		}
+		if len(values) == 0 {
+			return "", nil, requestErrorf(command, "a set edit needs at least one column")
+		}
+		if len(values) > maxAssignments-len(assignments) {
+			return "", nil, requestErrorf(command, "the batch exceeds the server's %d-parameter limit", info.MaxParameters)
+		}
+		if err := writeLine("(SET " + point + " "); err != nil {
+			return "", nil, err
+		}
+		for j, field := range slices.Sorted(maps.Keys(values)) {
+			if err := checkNames(command, "column", field); err != nil {
+				return "", nil, err
+			}
+			column, found := schema.Column(field)
+			if !found {
+				return "", nil, &staleSchemaError{err: requestErrorf(command, "no block column %s", field), local: true}
+			}
+			if j != 0 {
+				if err := writeLine(", "); err != nil {
+					return "", nil, err
+				}
+			}
+			if err := writeLine(field + " = $" + strconv.Itoa(len(assignments)+1)); err != nil {
+				return "", nil, err
+			}
+			if values[field] == nil && !column.Null {
+				return "", nil, requestErrorf(command, "block column %s cannot be NULL", field)
+			}
+			if err := column.Type.validate(); err != nil {
+				return "", nil, err
+			}
+			value, err := normalizeValue(field, column.Type, values[field], false)
+			if err != nil {
+				return "", nil, err
+			}
+			remaining -= batchParameterSize(value)
+			if remaining < 0 {
+				return "", nil, requestErrorf(command, "the batch exceeds the %d-byte assignment limit", maxChunkBatchParameterBytes)
+			}
+			assignments = append(assignments, value)
+		}
+		if err := writeLine(")"); err != nil {
+			return "", nil, err
+		}
+	}
+
+	params := make([][]byte, len(assignments), len(assignments)+2)
+	line, params := appendWriteMetadata(statement.String()+clause.text, params, clause)
+	if err := checkLimits(info, command, line, params); err != nil {
+		return "", nil, err
+	}
+	for i, value := range assignments {
+		switch v := value.(type) {
+		case nil:
+		case []byte:
+			params[i] = v
+		case Bits:
+			params[i] = v.Bytes
+		default:
+			params[i] = encodeNormalized(value)
+		}
+	}
+	return line, params, nil
+}
+
+func batchParameterSize(value any) int {
+	switch v := value.(type) {
+	case nil:
+		return 0
+	case bool:
+		return 1
+	case float32:
+		return 4
+	case Bits:
+		return len(v.Bytes)
+	case string:
+		return len(v)
+	case []byte:
+		return len(v)
+	default:
+		return 8 // iN, uN and f64
+	}
 }
 
 // SetChunkColumns stages selected block columns while preserving metadata.
@@ -965,9 +1060,22 @@ func (e *areaDecodeLimitError) Error() string { return e.err.Error() }
 func (e *areaDecodeLimitError) Unwrap() error { return e.err }
 
 func checkAreaDecodedCells(schema *Schema, indexes []int, chunks int) error {
-	blocks, _, err := sectionedGeometry(schema)
+	return checkScaledAreaDecodedCells(schema, indexes, chunks, 0)
+}
+
+func checkScaledAreaDecodedCells(schema *Schema, indexes []int, chunks, scale int) error {
+	blocks, depth, err := sectionedGeometry(schema)
 	if err != nil {
 		return err
+	}
+	if scale != 0 {
+		if !scaleDividesChunk(schema, depth, scale) {
+			return protocolErrorf("GET AREA", "scale does not divide the chunk")
+		}
+		blocks = (schema.ChunkWidth / scale) * (schema.ChunkHeight / scale)
+		if schema.Dims == 3 {
+			blocks *= depth / scale
+		}
 	}
 	cells := uint64(blocks)*uint64(len(indexes)) + uint64(len(schema.ChunkColumns))
 	if chunks < 0 || (cells != 0 && uint64(chunks) > maxDecodedChunkCells/cells) {

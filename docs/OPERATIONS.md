@@ -103,6 +103,8 @@ Create an empty follower with the primary’s schema and `TableSpec.FollowerEpoc
 
 `Apply(ctx, push)` sends the RESP3 bytes of one replication or progress push and returns `ApplyApplied` or `ApplySkipped`. Use `ReplicationEvent.ApplyBytes()` to encode a commit received from a [replication watch](CHANGE_FEED.md#replication-watch). An applied replication commit preserves the primary’s revision, versions and commit time and is durable when APPLY replies. Use `ApplyProgress` with a `Position` to advance the in-memory frontier. After restart, it resumes at the last durable commit. See [APPLY](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/apply.md) for the wire payload and required rights.
 
+Stop table replay at a stream gap or a `schema`, `collect` or `compact` push. Table APPLY rejects those pushes. Forwarding a later commit or progress can advance the receiver past a change it never applied. Re-establish a consistent table state before continuing. Catalog replay only maintains topology and cannot repair missing table changes.
+
 Fence the former primary and stop incoming replication before calling `PromoteTable(ctx, table)` on a direct connection to the follower. The result gives the writable table's new `Epoch` and the previously applied `Parent` position. Refresh any saved version tokens before issuing a conditional write. If promotion reports `OUTCOME_UNKNOWN`, recover the table and inspect its role and epoch before attempting promotion again. See [Manual promotion](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/tables/manual-promotion.md).
 
 ## Durability and metrics

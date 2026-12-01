@@ -1977,11 +1977,23 @@ func TestWatchWaitMalformedProgress(t *testing.T) {
 	}
 }
 
+func catalogSnapshotFields() []string {
+	// A version-one committed DESCRIBE descriptor needs no schema histories.
+	// The catalog feed omits the table's revision.
+	descriptor := fakeserver.DescribeReply("world", 1, []string{
+		testfixture.FakeColumn(1, "v", "u8", false, false, "_\r\n"),
+		testfixture.FakeColumn(2, "n", "bytes(8)", false, false, testfixture.RespBulk("\x00\r\n\xff")),
+	})
+	descriptor = strings.Replace(descriptor, "%6\r\n", "%9\r\n", 1) +
+		testfixture.RespBulk("epoch") + testfixture.RespBulk(strings.Repeat("b", 32)) +
+		testfixture.RespBulk("dims") + ":2\r\n" +
+		testfixture.RespBulk("chunk_columns") + "*0\r\n"
+	return []string{testfixture.RespBulk("catalog"), testfixture.RespBulk(testfixture.WatchEpoch), ":6\r\n",
+		":1000\r\n", "_\r\n", testfixture.RespArray(testfixture.CatalogEntry("table", "create", "world", "_\r\n", descriptor)), "_\r\n"}
+}
+
 func TestCatalogReplayMarkerAndFrames(t *testing.T) {
-	fields := []string{testfixture.RespBulk("catalog"), testfixture.RespBulk(testfixture.WatchEpoch), ":6\r\n",
-		":1000\r\n", "_\r\n", testfixture.RespArray(testfixture.CatalogEntry("table", "create", "world", "_\r\n",
-			testfixture.RespMap("block_schema", testfixture.RespBulk("\x00\r\n\xff"), "chunk_schema", testfixture.RespBulk(""),
-				"version", "(18446744073709551615\r\n", "default", ",inf\r\n"))), "_\r\n"}
+	fields := catalogSnapshotFields()
 	snapshot := testfixture.Push(append(slices.Clone(fields), "#t\r\n", testfixture.RespBulk("snapshot"))...)
 	withExtra := testfixture.Push(append(slices.Clone(fields), "#t\r\n", testfixture.RespBulk("snapshot"), ":0\r\n")...)
 	delta := testfixture.Push(append(slices.Clone(fields), "#f\r\n", testfixture.RespBulk("delta"))...)

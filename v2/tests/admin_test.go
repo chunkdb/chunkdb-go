@@ -1347,24 +1347,53 @@ func TestBackupStreamCancellationBeforeTerminator(t *testing.T) {
 }
 
 func TestApplyCatalogPositionsWire(t *testing.T) {
+	snapshot := testfixture.Push(append(catalogSnapshotFields(), "#t\r\n", testfixture.RespBulk("snapshot"))...)
+	source := fakeCatalogServer(t, catalogHello, snapshot)
+	watch, err := newTestClient(t, source, nil).WatchCatalog(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watch.Close()
+	event := nextWatch(t, watch).(*CatalogEvent)
+
 	position := Position{Epoch: testfixture.WatchEpoch, Revision: math.MaxUint64}
 	push := ">3\r\n$8\r\nprogress\r\n$32\r\n" + position.Epoch + "\r\n(18446744073709551615\r\n"
 	reply := testfixture.RespMap("epoch", testfixture.RespBulk(position.Epoch), "revision", "(18446744073709551615\r\n", "future", "#t\r\n")
-	var applied atomic.Bool
+	start := testfixture.RespMap("epoch", testfixture.RespBulk(position.Epoch), "revision", ":6\r\n")
+	var applied atomic.Uint32
 	s := fakeserver.New(t, fakeserver.WithHello(func(s *fakeserver.Server, c net.Conn, line string) {
 		switch line {
 		case "SHOW APPLIED CATALOG":
-			if applied.Load() {
+			switch applied.Load() {
+			case 2:
 				fakeserver.WriteRaw(c, reply)
-			} else {
+			case 1:
+				fakeserver.WriteRaw(c, start)
+			default:
 				fakeserver.WriteRaw(c, "_\r\n")
 			}
 		case "APPLY CATALOG $1":
-			if params := s.ParamsOf(c); len(params) != 1 || string(params[0]) != push {
+			params := s.ParamsOf(c)
+			if len(params) != 1 {
 				t.Error(params)
+				fakeserver.WriteSimple(c, "unexpected")
+				return
 			}
-			applied.Store(true)
-			fakeserver.WriteRaw(c, reply)
+			switch string(params[0]) {
+			case snapshot:
+				applied.Store(1)
+				fakeserver.WriteRaw(c, start)
+			case push:
+				if applied.Load() == 0 {
+					fakeserver.WriteRaw(c, "-ERR INVALID_ARGUMENT reason=catalog_snapshot_required APPLY CATALOG needs a whole catalog for this epoch\r\n")
+					return
+				}
+				applied.Store(2)
+				fakeserver.WriteRaw(c, reply)
+			default:
+				t.Errorf("unexpected catalog frame: %q", params[0])
+				fakeserver.WriteSimple(c, "unexpected")
+			}
 		default:
 			t.Errorf("unexpected request %q", line)
 			fakeserver.WriteSimple(c, "unexpected")
@@ -1374,10 +1403,126 @@ func TestApplyCatalogPositionsWire(t *testing.T) {
 	if got, err := c.AppliedCatalog(t.Context()); got != nil || err != nil {
 		t.Fatal(got, err)
 	}
+	if _, err := c.ApplyCatalogProgress(t.Context(), position); !IsCode(err, CodeInvalidArgument) {
+		t.Fatal(err)
+	} else {
+		var rejection *Error
+		if !errors.As(err, &rejection) || rejection.Metadata.Reason != "catalog_snapshot_required" {
+			t.Fatal(err)
+		}
+	}
+	if got, err := c.AppliedCatalog(t.Context()); got != nil || err != nil {
+		t.Fatal(got, err)
+	}
+	if got, err := c.ApplyCatalog(t.Context(), event.ApplyBytes()); got != event.Position || err != nil {
+		t.Fatal(got, err)
+	}
 	if got, err := c.ApplyCatalogProgress(t.Context(), position); got != position || err != nil {
 		t.Fatal(got, err)
 	}
 	if got, err := c.AppliedCatalog(t.Context()); got == nil || *got != position || err != nil {
 		t.Fatal(got, err)
+	}
+}
+
+func TestPoolCatalogReplayInvalidatesOtherLeases(t *testing.T) {
+	const partialFailure = "-ERR INTERNAL reason=internal internal error\r\n"
+	for _, tc := range []struct {
+		name         string
+		partialError bool
+	}{
+		{name: "typed success"},
+		{name: "raw partial failure", partialError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			description := func(typ, epoch string) string {
+				reply := fakeserver.DescribeReply("world", 1, []string{
+					testfixture.FakeColumn(1, "v", "u8", false, false, "_\r\n"),
+					testfixture.FakeColumn(2, "n", typ, false, false, "_\r\n"),
+				})
+				return strings.Replace(reply, "%6\r\n", "%7\r\n", 1) + testfixture.RespBulk("epoch") + testfixture.RespBulk(epoch)
+			}
+			oldEpoch, newEpoch := strings.Repeat("c", 32), strings.Repeat("b", 32)
+			oldSchema, newSchema := description("text(8)", oldEpoch), description("bytes(8)", newEpoch)
+			snapshot := testfixture.Push(append(catalogSnapshotFields(), "#t\r\n", testfixture.RespBulk("snapshot"))...)
+			fetchStarted, releaseFetch := make(chan struct{}), make(chan struct{})
+			var applied atomic.Bool
+			var descriptions atomic.Int32
+			server := fakeserver.New(t, fakeserver.WithHello(func(s *fakeserver.Server, conn net.Conn, line string) {
+				switch line {
+				case "DESCRIBE world":
+					if descriptions.Add(1) == 2 {
+						close(fetchStarted)
+						select {
+						case <-releaseFetch:
+						case <-ctx.Done():
+							return
+						}
+						fakeserver.WriteRaw(conn, oldSchema)
+						return
+					}
+					if applied.Load() {
+						fakeserver.WriteRaw(conn, newSchema)
+					} else {
+						fakeserver.WriteRaw(conn, oldSchema)
+					}
+				case "APPLY CATALOG $1":
+					if params := s.ParamsOf(conn); len(params) != 1 || string(params[0]) != snapshot {
+						t.Error(params)
+					}
+					applied.Store(true)
+					if tc.partialError {
+						fakeserver.WriteRaw(conn, partialFailure)
+					} else {
+						fakeserver.WriteRaw(conn, testfixture.RespMap("epoch", testfixture.RespBulk(testfixture.WatchEpoch), "revision", ":6\r\n"))
+					}
+				case "GET BLOCK 0 0 FROM world COLUMNS n WITH SCHEMA":
+					fakeserver.WriteRaw(conn, "*2\r\n:1\r\n*1\r\n$3\r\nnew\r\n")
+				default:
+					t.Errorf("unexpected request %q", line)
+					fakeserver.WriteSimple(conn, "unexpected")
+				}
+			}))
+			pool := newTestPool(t, server, func(opts *PoolOptions) { opts.MinConnections = 2 })
+			if err := pool.WithClient(ctx, func(ctx context.Context, reading *Client) error {
+				warmed, err := reading.Schema(ctx, "world")
+				if err != nil || warmed.Epoch != oldEpoch {
+					t.Fatalf("warm schema = %+v, %v", warmed, err)
+				}
+				fetchDone := make(chan error, 1)
+				go func() {
+					_, err := reading.Describe(ctx, "world")
+					fetchDone <- err
+				}()
+				select {
+				case <-fetchStarted:
+				case <-ctx.Done():
+					t.Fatal("overlapping DESCRIBE did not start")
+				}
+				if tc.partialError {
+					if _, err := pool.Do(ctx, "APPLY CATALOG $1", []byte(snapshot)); !IsCode(err, CodeInternal) {
+						t.Fatal(err)
+					}
+				} else if _, err := pool.ApplyCatalog(ctx, []byte(snapshot)); err != nil {
+					t.Fatal(err)
+				}
+				close(releaseFetch)
+				if err := <-fetchDone; err != nil {
+					t.Fatal(err)
+				}
+				got, err := reading.GetBlockWithOptions(ctx, "world", 0, 0, ReadOptions{WithSchema: true}, "n")
+				if err != nil || got.SchemaVersion != 1 || !reflect.DeepEqual(got.Record["n"], []byte("new")) {
+					t.Fatalf("after replay: %+v, %v", got, err)
+				}
+				if descriptions.Load() != 3 || server.AcceptedConns() != 2 {
+					t.Fatalf("DESCRIBEs = %d, connections = %d", descriptions.Load(), server.AcceptedConns())
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

@@ -347,3 +347,58 @@ func TestChunkBlockEditsWire(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestChunkBlockEditsCheckRequestBudgets(t *testing.T) {
+	payload := make([]byte, 16<<20)
+	description := fakeserver.DescribeReply("world", 1, []string{
+		testfixture.FakeColumn(1, "payload", "bytes(16777216)", false, false, "_\r\n"),
+		testfixture.FakeColumn(2, "n", "u8", false, false, "_\r\n"),
+	})
+	description = strings.Replace(description, testfixture.RespBulk("chunk")+"*2\r\n:2\r\n:2\r\n",
+		testfixture.RespBulk("chunk")+"*2\r\n:4\r\n:4\r\n", 1)
+	for _, tc := range []struct {
+		name, limitKey, limit, message string
+		edits                          []ChunkBlockEdit
+		opts                           []WriteOption
+	}{
+		{name: "payload bytes", message: "assignment limit", edits: []ChunkBlockEdit{
+			{Point: BlockPoint{X: 0, Y: 0}, Values: Record{"payload": payload}},
+			{Point: BlockPoint{X: 1, Y: 0}, Values: Record{"payload": payload}},
+			{Point: BlockPoint{X: 0, Y: 1}, Values: Record{"payload": payload}},
+			{Point: BlockPoint{X: 1, Y: 1}, Values: Record{"payload": payload}},
+			{Point: BlockPoint{X: 0, Y: 2}, Values: Record{"payload": payload}},
+		}},
+		{name: "parameter count including metadata", limitKey: "max_parameters", limit: ":2\r\n", message: "2-parameter limit",
+			edits: []ChunkBlockEdit{{Values: Record{"n": 1}}}, opts: []WriteOption{WithPublish("edits", []byte{}), WithTag([]byte{})}},
+		{name: "line bytes", limitKey: "max_line_bytes", limit: ":40\r\n", message: "40-byte line limit",
+			edits: []ChunkBlockEdit{{Values: Record{"n": 1, "payload": []byte{}}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hello := fakeserver.HelloReply
+			if tc.limitKey != "" {
+				old := testfixture.RespBulk(tc.limitKey) + ":65536\r\n"
+				if tc.limitKey == "max_parameters" {
+					old = testfixture.RespBulk(tc.limitKey) + ":65535\r\n"
+				}
+				hello = strings.Replace(hello, old, testfixture.RespBulk(tc.limitKey)+tc.limit, 1)
+			}
+			server := fakeserver.New(t, func(_ *fakeserver.Server, conn net.Conn, line string) {
+				switch line {
+				case "HELLO 3":
+					fakeserver.WriteRaw(conn, hello)
+				case "DESCRIBE world":
+					fakeserver.WriteRaw(conn, description)
+				default:
+					t.Errorf("oversized batch sent: %q", line)
+					fakeserver.WriteRaw(conn, ":1\r\n")
+				}
+			})
+			c := newTestClient(t, server, nil)
+			_, err := c.SetChunkBlocks(t.Context(), "world", 0, 0, tc.edits, tc.opts...)
+			var rejected *Error
+			if !errors.As(err, &rejected) || rejected.Phase != PhaseRequest || !strings.Contains(err.Error(), tc.message) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
