@@ -1277,9 +1277,10 @@ func slotReply(acked, retained string) string {
 }
 
 func TestSlotsStatementsAndTypes(t *testing.T) {
+	const maxUnsigned = "(18446744073709551615\r\n"
 	s := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, cn net.Conn, command string) {
 		if strings.HasPrefix(command, "SHOW SLOTS") {
-			fakeserver.WriteRaw(cn, testfixture.RespArray(slotReply(":18446744073709551615\r\n", ":18446744073709551615\r\n")))
+			fakeserver.WriteRaw(cn, testfixture.RespArray(slotReply(maxUnsigned, maxUnsigned)))
 		} else {
 			fakeserver.WriteSimple(cn, "OK")
 		}

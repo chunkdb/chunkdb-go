@@ -232,26 +232,45 @@ func TestPromoteTableWireAndEpochCache(t *testing.T) {
 }
 
 func TestReplicationDeleteRowWire(t *testing.T) {
-	revision := ":18446744073709551615\r\n"
-	wire := testfixture.Push(testfixture.RespBulk("replication"), testfixture.RespBulk(testfixture.WatchEpoch),
-		revision, testfixture.RespInt(124), testfixture.RespNull, testfixture.RespInt(1),
-		testfixture.RespArray(testfixture.RespArray(testfixture.RespInt(-2), testfixture.RespInt(-1), revision,
-			testfixture.RespBulk("rows"), testfixture.RespArray(
-				testfixture.RespArray(testfixture.RespArray(testfixture.RespInt(-4), testfixture.RespInt(-2), testfixture.RespNull)),
-				testfixture.RespNull,
-			))),
-		testfixture.RespNull, testfixture.RespNull, testfixture.RespNull)
-	w := &Watch{replication: true}
-	event, err := w.decode(t.Context(), fakeserver.ReadOne(t, wire))
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := event.(*ReplicationEvent)
-	change := e.Chunks[0]
-	block := change.Blocks[0]
-	if change.CZ != nil || change.ChunkRow != nil || block.Z != nil || block.After != nil ||
-		block.X != -4 || block.Y != -2 || string(e.ApplyBytes()) != wire {
-		t.Fatalf("delete: %+v", e)
+	for _, tc := range []struct {
+		name, revisionFrame string
+		revision            uint64
+	}{
+		{"signed maximum", ":9223372036854775807\r\n", math.MaxInt64},
+		{"first big number", "(9223372036854775808\r\n", 1 << 63},
+		{"unsigned maximum", "(18446744073709551615\r\n", math.MaxUint64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := testfixture.Push(testfixture.RespBulk("replication"), testfixture.RespBulk(testfixture.WatchEpoch),
+				tc.revisionFrame, testfixture.RespInt(124), testfixture.RespNull, testfixture.RespInt(1),
+				testfixture.RespArray(testfixture.RespArray(testfixture.RespInt(-2), testfixture.RespInt(-1), tc.revisionFrame,
+					testfixture.RespBulk("rows"), testfixture.RespArray(
+						testfixture.RespArray(testfixture.RespArray(testfixture.RespInt(-4), testfixture.RespInt(-2), testfixture.RespNull)),
+						testfixture.RespNull,
+					))),
+				testfixture.RespNull, testfixture.RespNull, testfixture.RespNull)
+			w := &Watch{replication: true}
+			event, err := w.decode(t.Context(), fakeserver.ReadOne(t, frame))
+			if err != nil {
+				t.Fatal(err)
+			}
+			e, ok := event.(*ReplicationEvent)
+			if !ok || e.Position.Revision != tc.revision || len(e.Chunks) != 1 {
+				t.Fatalf("commit: %+v", event)
+			}
+			change := e.Chunks[0]
+			if change.CX != -2 || change.CY != -1 || change.CZ != nil || change.Version != tc.revision ||
+				change.Kind != "rows" || change.ChunkRow != nil || len(change.Blocks) != 1 {
+				t.Fatalf("chunk: %+v", change)
+			}
+			block := change.Blocks[0]
+			if block.X != -4 || block.Y != -2 || block.Z != nil || block.After != nil {
+				t.Fatalf("delete: %+v", block)
+			}
+			if got := string(e.ApplyBytes()); got != frame {
+				t.Fatalf("APPLY frame = %q, want %q", got, frame)
+			}
+		})
 	}
 }
 
