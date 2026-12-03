@@ -35,6 +35,7 @@ import (
 var documentationExampleNames = map[string]bool{
 	"ExampleClient_SetBlock":           true,
 	"ExampleClient_SetBlock_condition": true,
+	"ExampleClient_GetBlocksWhere":     true,
 	"ExampleClient_GetChunk":           true,
 	"ExampleClient_Transaction":        true,
 	"ExampleClient_Watch":              true,
@@ -138,6 +139,12 @@ func TestIntegrationDocumentationExamples(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				if name == "ExampleClient_GetBlocksWhere" {
+					enableLookupTestIndexes(t, client)
+					if err := client.CreateIndex(ctx, "world_go", "by_label", "tile"); err != nil {
+						t.Fatal(err)
+					}
+				}
 				// Release the setup connection before the example opens its own
 				// connections; each ordinary connection occupies one worker.
 				if err := client.Close(); err != nil {
@@ -153,6 +160,13 @@ func TestIntegrationDocumentationExamples(t *testing.T) {
 				actual := strings.TrimSuffix(string(output), "PASS\n")
 				if actual != expected {
 					t.Fatalf("%s output = %q, want %q", page, actual, expected)
+				}
+				if name == "ExampleClient_GetBlocksWhere" {
+					client := testclient.Connect(t, server, nil)
+					block, err := client.GetBlock(ctx, "world_go", 0, 0)
+					if err != nil || block["tile"] != uint64(1) || block["label"] != "grass" {
+						t.Fatalf("lookup example modified world_go: %v, %v", block, err)
+					}
 				}
 				t.Logf("%s:\n%s", page, actual)
 			})

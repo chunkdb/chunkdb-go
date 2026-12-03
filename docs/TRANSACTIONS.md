@@ -88,7 +88,7 @@ Use only `tx` methods inside the callback; the originating client's other reques
 Stop using `Tx` when its callback returns.
 
 `Tx` supports block, chunk and area reads. The `Tx.Aggregate` and `Tx.AggregateByChunk` families summarize the snapshot and staged writes.
-`Tx.GetBlocksWhereRaw` reads the snapshot and staged writes with `BlockLookupOptions{AllowScan: true}`. Supply encoded parameters and read the values as RESP replies.
+`Tx.GetBlocksWhere` and `Tx.GetBlocksWhereRaw` read the snapshot and staged writes and can use a secondary index. Set `BlockLookupOptions.AllowScan` when the page requires a scan. Supply encoded parameters to `Tx.GetBlocksWhereRaw`. See [Find blocks by value](DATA.md#find-blocks-by-value).
 `Tx` supports 2D and 3D block writes with `RETURNING`. A staged chunk's `WriteResult.Version` is nil. Read the committed version from the return value of `Transaction`.
 `Pool` also provides the 2D and 3D `RETURNING` methods.
 `Tx.ScanChunksWithOptions` and `Tx.ScanChunks3DWithOptions` page through a `TxReadOnly()` snapshot. Leave `Since` unset. For a filtered scan, pass the returned `After` while `More` is true, including when the page is empty.

@@ -45,6 +45,53 @@ func ExampleClient_SetBlock() {
 	// docs:end ExampleClient_SetBlock
 }
 
+// ExampleClient_GetBlocksWhere is checked against docs/DATA.md by the integration runner.
+func ExampleClient_GetBlocksWhere() {
+	ctx, client, close := documentationClient()
+	defer close()
+	// docs:begin ExampleClient_GetBlocksWhere
+	if err := client.EnableFeature(ctx, "feature_activation"); err != nil {
+		log.Fatal(err)
+	}
+	if err := client.EnableFeature(ctx, "secondary_indexes"); err != nil {
+		log.Fatal(err)
+	}
+	const table = "lookup_demo"
+	spec := chunkdb.TableSpec{
+		Columns:    []chunkdb.ColumnDef{{Name: "tile", Type: chunkdb.TypeUint(8)}, {Name: "label", Type: chunkdb.TypeText(16)}},
+		ChunkWidth: 2, ChunkHeight: 2,
+	}
+	if err := client.CreateTable(ctx, table, spec); err != nil {
+		log.Fatal(err)
+	}
+	for x, label := range []string{"road", "roof", "road"} {
+		if _, err := client.SetBlock(ctx, table, int64(x), 0, chunkdb.Record{"tile": 3, "label": label}); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if err := client.CreateIndexWithOptions(ctx, table, "by_label", "label", chunkdb.IndexOptions{Prefix: 2}); err != nil {
+		log.Fatal(err)
+	}
+	where := chunkdb.Where("label = $1", chunkdb.Arg{Column: "label", Value: "road"})
+	opts := chunkdb.BlockLookupOptions{Limit: 1, Dims: 2}
+	for {
+		page, err := client.GetBlocksWhere(ctx, table, where, opts, "label")
+		if err != nil {
+			log.Fatal(err)
+		}
+		for _, row := range page.Rows {
+			x, _ := row[0].Int64()
+			y, _ := row[1].Int64()
+			fmt.Println(x, y, string(row[2].Bulk))
+		}
+		if !page.More {
+			break
+		}
+		opts.After = page.After
+	}
+	// docs:end ExampleClient_GetBlocksWhere
+}
+
 // ExampleClient_GetChunk is checked against docs/DATA.md by the integration runner.
 func ExampleClient_GetChunk() {
 	ctx, client, close := documentationClient()
@@ -349,6 +396,7 @@ func ExampleClient_FlushWAL() {
 var documentationExamples = map[string]func(){
 	"ExampleClient_SetBlock":           ExampleClient_SetBlock,
 	"ExampleClient_SetBlock_condition": ExampleClient_SetBlock_condition,
+	"ExampleClient_GetBlocksWhere":     ExampleClient_GetBlocksWhere,
 	"ExampleClient_GetChunk":           ExampleClient_GetChunk,
 	"ExampleClient_Transaction":        ExampleClient_Transaction,
 	"ExampleClient_Watch":              ExampleClient_Watch,

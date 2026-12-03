@@ -79,6 +79,145 @@ func TestIntegrationAreasAndScans(t *testing.T) {
 	}
 }
 
+func enableLookupTestIndexes(t *testing.T, client *chunkdb.Client) {
+	t.Helper()
+	for _, feature := range []string{"feature_activation", "secondary_indexes"} {
+		if err := client.EnableFeature(t.Context(), feature); err != nil {
+			t.Fatalf("EnableFeature(%s): %v", feature, err)
+		}
+	}
+}
+
+func requireLookupPlanError(t *testing.T, err error, reason string) {
+	t.Helper()
+	var serverErr *chunkdb.Error
+	if !errors.As(err, &serverErr) || serverErr.ServerCode != chunkdb.CodeInvalidArgument || serverErr.Metadata.Reason != reason {
+		t.Fatalf("lookup error = %v, want INVALID_ARGUMENT reason=%s", err, reason)
+	}
+}
+
+func TestIntegrationReadOnlyBlockLookupIndexes(t *testing.T) {
+	dir := t.TempDir()
+	writer := testclient.Connect(t, integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{DataDir: dir}), nil)
+	ctx := t.Context()
+	enableLookupTestIndexes(t, writer)
+	const table = "lookup_reader"
+	createTable(t, writer, table, chunkdb.TableSpec{
+		Columns:    []chunkdb.ColumnDef{{Name: "tile", Type: chunkdb.TypeUint(8)}, {Name: "label", Type: chunkdb.TypeText(16)}},
+		ChunkWidth: 2, ChunkHeight: 2,
+	})
+	if _, err := writer.SetBlock(ctx, table, 0, 0, chunkdb.Record{"tile": 3, "label": "road"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.FlushWAL(ctx); err != nil {
+		t.Fatal(err)
+	}
+	readerConfig := integration.ServerConfig{DataDir: dir, Args: []string{"--read-only"}}
+	beforeIndexes := testclient.Connect(t, integration.StartServer(t, integration.RepositoryRoot, readerConfig), nil)
+	if err := writer.CreateIndex(ctx, table, "by_tile", "tile"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.CreateIndexWithOptions(ctx, table, "by_label", "label", chunkdb.IndexOptions{Prefix: 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	const tileFirst = "tile = 3 AND label = 'road'"
+	const labelFirst = "label = 'road' AND tile = 3"
+	assertRoad := func(client *chunkdb.Client, where string, allowScan bool) {
+		t.Helper()
+		page, err := client.GetBlocksWhere(ctx, table, chunkdb.Where(where), chunkdb.BlockLookupOptions{Dims: 2, AllowScan: allowScan}, "label")
+		if err != nil || page.More || len(page.Rows) != 1 || string(page.Rows[0][2].Bulk) != "road" {
+			t.Fatalf("lookup %q with AllowScan=%v: %+v, %v", where, allowScan, page, err)
+		}
+	}
+	_, err := beforeIndexes.GetBlocksWhere(ctx, table, chunkdb.Where(tileFirst), chunkdb.BlockLookupOptions{}, "label")
+	requireLookupPlanError(t, err, "no_index")
+	assertRoad(beforeIndexes, tileFirst, true)
+
+	reader := testclient.Connect(t, integration.StartServer(t, integration.RepositoryRoot, readerConfig), nil)
+	assertRoad(reader, tileFirst, false)
+	if err := writer.DropIndex(ctx, table, "by_tile"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = reader.GetBlocksWhere(ctx, table, chunkdb.Where(tileFirst), chunkdb.BlockLookupOptions{}, "label")
+	requireLookupPlanError(t, err, "index_unavailable")
+	assertRoad(reader, tileFirst, true)
+	assertRoad(reader, labelFirst, false)
+}
+
+func TestIntegrationBlockLookupBoundsAndCursorIdentity(t *testing.T) {
+	client := testclient.Connect(t, integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{}), nil)
+	ctx := t.Context()
+	enableLookupTestIndexes(t, client)
+	const table = "lookup_bounds"
+	const otherTable = "lookup_other"
+	spec := chunkdb.TableSpec{
+		Columns:    []chunkdb.ColumnDef{{Name: "tile", Type: chunkdb.TypeUint(8)}, {Name: "min_tile", Type: chunkdb.TypeUint(8)}},
+		ChunkWidth: 2, ChunkHeight: 2,
+	}
+	createTable(t, client, table, spec)
+	createTable(t, client, otherTable, spec)
+	for i, values := range [][2]int{{3, 1}, {8, 9}, {5, 3}} {
+		if _, err := client.SetBlock(ctx, table, int64(i*2), 0, chunkdb.Record{"tile": values[0], "min_tile": values[1]}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := client.CreateIndex(ctx, table, "by_tile", "tile"); err != nil {
+		t.Fatal(err)
+	}
+	indexed := chunkdb.Where("tile BETWEEN $1 AND $2", chunkdb.Arg{Column: "tile", Value: 1}, chunkdb.Arg{Column: "tile", Value: 10})
+	scanned := chunkdb.Where("tile BETWEEN min_tile AND 10")
+	_, err := client.GetBlocksWhere(ctx, table, scanned, chunkdb.BlockLookupOptions{Dims: 2}, "tile")
+	requireLookupPlanError(t, err, "no_index")
+
+	assertInvalidCursor := func(target string, where *chunkdb.Condition, opts chunkdb.BlockLookupOptions) {
+		t.Helper()
+		_, err := client.GetBlocksWhere(ctx, target, where, opts, "tile")
+		var serverErr *chunkdb.Error
+		if !errors.As(err, &serverErr) || serverErr.ServerCode != chunkdb.CodeInvalidArgument || serverErr.ServerMessage != "invalid GET BLOCKS lookup cursor" {
+			t.Fatalf("lookup on %s using cursor from %q: got %v, want invalid lookup cursor", target, where.Text, err)
+		}
+	}
+	cases := []struct {
+		where *chunkdb.Condition
+		opts  chunkdb.BlockLookupOptions
+		want  []int64
+	}{
+		{indexed, chunkdb.BlockLookupOptions{Dims: 2}, []int64{3, 5, 8}},
+		{scanned, chunkdb.BlockLookupOptions{Dims: 2, AllowScan: true}, []int64{3, 5}},
+	}
+	for i := range cases {
+		tc := &cases[i]
+		page, err := client.GetBlocksWhere(ctx, table, tc.where, tc.opts, "tile")
+		if err != nil || page.More || len(page.Rows) != len(tc.want) {
+			t.Fatalf("lookup %q: %+v, %v", tc.where.Text, page, err)
+		}
+		for j, row := range page.Rows {
+			if value, ok := row[2].Int64(); !ok || value != tc.want[j] {
+				t.Fatalf("lookup %q row %d: got %v, want tile %d", tc.where.Text, j, row, tc.want[j])
+			}
+		}
+		tc.opts.Limit = 1
+		page, err = client.GetBlocksWhere(ctx, table, tc.where, tc.opts, "tile")
+		if err != nil || !page.More || page.After == "" || len(page.Rows) != 1 {
+			t.Fatalf("first lookup page %q: %+v, %v", tc.where.Text, page, err)
+		}
+		tc.opts.After = page.After
+		assertInvalidCursor(otherTable, tc.where, tc.opts)
+	}
+	if err := client.AddColumn(ctx, table, chunkdb.ColumnDef{Name: "extra", Type: chunkdb.TypeUint(8)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range cases {
+		assertInvalidCursor(table, tc.where, tc.opts)
+		tc.opts.After = ""
+		page, err := client.GetBlocksWhere(ctx, table, tc.where, tc.opts, "tile")
+		if err != nil || !page.More || len(page.Rows) != 1 {
+			t.Fatalf("restarted lookup %q: %+v, %v", tc.where.Text, page, err)
+		}
+	}
+}
+
 func TestIntegrationFoundationMetadata(t *testing.T) {
 	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{Workers: 4})
 	c := testclient.Connect(t, server, func(o *chunkdb.Options) {

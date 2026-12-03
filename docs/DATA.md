@@ -106,15 +106,40 @@ Use [TxTag](TRANSACTIONS.md#write-tags) to tag a transaction.
 
 ## Find blocks by value
 
-To create an index, an administrator first enables `secondary_indexes` with `EnableFeature`. Use `CreateIndex(ctx, "world_go", "by_tile", "tile", chunkdb.IfNotExists)` to index one fixed-width block column. `Schema.Indexes` lists definitions. Use `DropIndex(ctx, "world_go", "by_tile", chunkdb.IfExists)` to remove the index. See [Secondary indexes](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/tables/secondary-indexes.md).
+Before creating the first index, enable `secondary_indexes` with `EnableFeature` as a server administrator. Enable `feature_activation` first if needed. Creating or dropping an index requires ADMIN on the table. Use `CreateIndex(ctx, "world_go", "by_tile", "tile", chunkdb.IfNotExists)` to index one fixed-width block column. For text or bytes, use `CreateIndexWithOptions` with `IndexOptions{Prefix: n}`, where `n` is 1 to 256 bytes. A prefix index can serve equality and bytewise range lookups. The server checks the full values against the condition, including when several values share the same prefix.
 
-For text or bytes, use `CreateIndexWithOptions` with `IndexOptions{Prefix: n}`, where `n` is 1 to 256 bytes. Use `Describe` to read current build progress through `IndexDef.ChunksDone` and `ChunksTotal`.
+`Schema.Indexes` lists definitions. Use `Describe` to read current build progress through `IndexDef.ChunksDone` and `ChunksTotal`. Use `DropIndex(ctx, "world_go", "by_tile", chunkdb.IfExists)` to remove the index. See [Secondary indexes](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/tables/secondary-indexes.md).
 
+Run this example as an administrator with `lookup_demo` unused. It creates a table with a text prefix index and leaves `AllowScan` at its zero value. The lookup pages through the `road` blocks and skips `roof`, which shares the same prefix.
+
+<!-- go-example: ExampleClient_GetBlocksWhere -->
 ```go
-where := chunkdb.Where("tile = $1", chunkdb.Arg{Column: "tile", Value: 3})
-opts := chunkdb.BlockLookupOptions{Limit: 100, Dims: 2}
+if err := client.EnableFeature(ctx, "feature_activation"); err != nil {
+	log.Fatal(err)
+}
+if err := client.EnableFeature(ctx, "secondary_indexes"); err != nil {
+	log.Fatal(err)
+}
+const table = "lookup_demo"
+spec := chunkdb.TableSpec{
+	Columns:    []chunkdb.ColumnDef{{Name: "tile", Type: chunkdb.TypeUint(8)}, {Name: "label", Type: chunkdb.TypeText(16)}},
+	ChunkWidth: 2, ChunkHeight: 2,
+}
+if err := client.CreateTable(ctx, table, spec); err != nil {
+	log.Fatal(err)
+}
+for x, label := range []string{"road", "roof", "road"} {
+	if _, err := client.SetBlock(ctx, table, int64(x), 0, chunkdb.Record{"tile": 3, "label": label}); err != nil {
+		log.Fatal(err)
+	}
+}
+if err := client.CreateIndexWithOptions(ctx, table, "by_label", "label", chunkdb.IndexOptions{Prefix: 2}); err != nil {
+	log.Fatal(err)
+}
+where := chunkdb.Where("label = $1", chunkdb.Arg{Column: "label", Value: "road"})
+opts := chunkdb.BlockLookupOptions{Limit: 1, Dims: 2}
 for {
-	page, err := client.GetBlocksWhere(ctx, "world_go", where, opts, "label")
+	page, err := client.GetBlocksWhere(ctx, table, where, opts, "label")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -130,9 +155,26 @@ for {
 }
 ```
 
-These lookups need the `block_value_lookup` capability. Each row contains absolute coordinates followed by the projected values as RESP replies. The server's page carries no schema identity, so interpret the values according to your application's schema. Set `Dims: 3` to validate all three coordinate fields. Use `GetBlocksWhereRaw` when you already have encoded parameter frames.
+```output
+0 0 road
+2 0 road
+```
 
-Continue while `More` is true, even on an empty page. Keep the filter, arguments and projection the same. When the query needs a scan, set `BlockLookupOptions.AllowScan` on each page. Transactions and read-only servers need that permission. If an indexed continuation returns `INVALID_ARGUMENT reason=index_unavailable` after an index is dropped or becomes unusable, clear `After` and restart from the first page with `AllowScan: true`. See [Find blocks by value](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/blocks/block-value-lookups.md).
+`GetBlocksWhere` and `GetBlocksWhereRaw` send `GET BLOCKS FROM table WHERE ...` without a spatial selector and require the `block_value_lookup` capability. Each row contains absolute coordinates followed by the projected values as RESP replies. The server's page carries no schema identity, so interpret the values according to your application's schema. Set `Dims: 3` to validate all three coordinate fields. Use `GetBlocksWhereRaw` when you already have encoded parameter frames.
+
+The first eligible top-level `AND` term selects an index. A bare indexed block column can qualify with `=`, `<`, `<=`, `>` or `>=` against a literal or parameter on either side, or with `BETWEEN`, `IN` or `IS NOT NULL`. Both `BETWEEN` bounds and every `IN` item must be literals or parameters. A row-dependent bound such as `tile BETWEEN min_tile AND 10` needs another eligible term or a scan. `bool` and `bits` support equality, `IN` and `IS NOT NULL`. `IS NOT NULL` on a float column needs another eligible term or a scan. A top-level `OR` or `NOT`, `IS NULL`, `<>` and computed indexed operands do not select an index. Potentially failing integer arithmetic anywhere in the condition requires a scan so evaluation errors can be reported. The server checks the entire condition on candidates.
+
+On the first page, set `BlockLookupOptions.AllowScan` to send `ALLOW SCAN` when the condition selects no index (`INVALID_ARGUMENT reason=no_index`) or the selected index is unavailable (`reason=index_unavailable`). The server tries only the selected index and uses it when possible, even with `AllowScan` set. If another `AND` term can use an available index, move that term before the one that selects the unavailable index and start a new lookup.
+
+Both read-write and read-only transactions can use an index. A lookup sees its transaction's snapshot and any staged changes. A read-only server can use an index when it loaded the definition at table open and the persisted runs cover the visible chunk state. Restart the read-only server to load an index added after it opened the table. A writer checkpoint can refresh coverage for a definition the reader already loaded.
+
+Continue while `More` is true, even on an empty page. Pass `After` from the previous page and keep the filter, arguments and projection the same. Keep transactional cursors within their transaction. Both scan and indexed cursors are tied to the table identity and schema version. After either changes, clear `After` and start a new lookup.
+
+- A scan cursor requires `AllowScan: true` on every continuation, even if an index becomes usable.
+- An indexed cursor needs a usable plan on the same index slot and column with the same prefix length. If the server returns `reason=index_unavailable`, clear `After` and restart with `AllowScan: true` to permit a scan.
+- If a transactional page returns `reason=index_candidate_limit`, set `AllowScan: true` and retry that page with the same `After`. The fallback continues in coordinate order and returns a scan cursor when `More` is true. Outside a transaction, an indexed page can return an indexed cursor when it reaches its candidate limit.
+
+An index publication race or exhausted index resources can return `BUSY` even with scan permission. See [Find blocks by value](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/blocks/block-value-lookups.md).
 
 ## Chunks and areas
 

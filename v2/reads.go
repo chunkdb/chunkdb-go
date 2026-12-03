@@ -509,7 +509,7 @@ type AreaPageOptions struct {
 	Reduction Reduction
 	// Where keeps only blocks that satisfy a server condition.
 	Where *Condition
-	// AllowScan permits a coordinate scan for GetBlocksPage with Where.
+	// AllowScan permits a coordinate scan for rectangular [Client.GetBlocksPage] with Where.
 	AllowScan bool
 }
 
@@ -523,7 +523,7 @@ type AreaPageOptions3D struct {
 	Reduction Reduction
 	// Where keeps only blocks that satisfy a server condition.
 	Where *Condition
-	// AllowScan permits a coordinate scan for GetBlocksPage3D with Where.
+	// AllowScan permits a coordinate scan for rectangular [Client.GetBlocksPage3D] with Where.
 	AllowScan bool
 }
 
@@ -2503,14 +2503,23 @@ func (p *Pool) AggregateByChunk(ctx context.Context, table string, selector Chun
 
 const maxBlockLookupRows = 1024
 
-// BlockLookupOptions selects a table-wide GET BLOCKS page.
+// BlockLookupOptions selects a GET BLOCKS WHERE page without a spatial selector.
 type BlockLookupOptions struct {
 	// Limit counts rows. Zero uses the server default of 1024.
 	Limit int
 	// After is the opaque cursor from the previous page. Empty starts a lookup.
+	// Both scan and indexed cursors are tied to the table identity and schema
+	// version. Clear After and start again if either changes.
 	After string
-	// AllowScan permits a scan when an index cannot serve the lookup.
-	// Keep it enabled when continuing a scanned page.
+	// AllowScan sends ALLOW SCAN. It is required on the first page if no index
+	// is selected or the selected index is unavailable. The server tries only
+	// the selected index. A scan cursor always requires AllowScan to continue.
+	//
+	// In a transaction, AllowScan also permits a scan with the same After
+	// when the index candidate limit is exceeded. An indexed continuation
+	// requires the same usable index slot, column and prefix length. If the
+	// server returns reason=index_unavailable, clear After and restart with
+	// AllowScan to permit a scan.
 	AllowScan bool
 	// Dims is the expected number of coordinate fields, 2 or 3. Zero checks
 	// the minimum prefix common to both dimensions.
@@ -2526,14 +2535,15 @@ type BlockLookupPage struct {
 	After string
 }
 
-// GetBlocksWhere runs a value lookup with typed WHERE parameters. Rows
-// retain their RESP values because the reply has no schema identity.
+// GetBlocksWhere runs a value lookup with typed WHERE parameters and no
+// spatial selector. See [BlockLookupOptions.AllowScan] for scan permission.
+// Rows retain their RESP values because the reply has no schema identity.
 func (c *Client) GetBlocksWhere(ctx context.Context, table string, where *Condition, opts BlockLookupOptions, columns ...string) (BlockLookupPage, error) {
 	return getBlocksWhere(ctx, c, table, where, opts, columns)
 }
 
 // GetBlocksWhere searches the transaction's snapshot and staged writes.
-// Set [BlockLookupOptions.AllowScan] to permit this scan.
+// It can use an index. See [BlockLookupOptions.AllowScan] for scan permission.
 func (tx *Tx) GetBlocksWhere(ctx context.Context, table string, where *Condition, opts BlockLookupOptions, columns ...string) (BlockLookupPage, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
@@ -2573,7 +2583,9 @@ func getBlocksWhere(ctx context.Context, s session, table string, where *Conditi
 }
 
 // GetBlocksWhereRaw finds present blocks by value, without a spatial selector.
-// The server chooses an index or requires explicit [BlockLookupOptions.AllowScan].
+// A read-only server can use an index if it loaded the definition when it
+// opened the table and the persisted runs cover the visible chunk state.
+// See [BlockLookupOptions.AllowScan] for scan permission.
 // Use trusted CQL for where and supply already encoded parameter frames. With
 // no projection the server returns all block columns in schema order. The
 // server supplies no schema identity for these rows, so values stay as RESP
@@ -2583,7 +2595,7 @@ func (c *Client) GetBlocksWhereRaw(ctx context.Context, table, where string, par
 }
 
 // GetBlocksWhereRaw finds blocks in the transaction's snapshot and staged
-// writes. Set [BlockLookupOptions.AllowScan] to permit this scan.
+// writes. It can use an index. See [BlockLookupOptions.AllowScan] for scan permission.
 func (tx *Tx) GetBlocksWhereRaw(ctx context.Context, table, where string, params [][]byte, opts BlockLookupOptions, columns ...string) (BlockLookupPage, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
