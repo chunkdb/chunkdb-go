@@ -69,6 +69,7 @@ uses protocol 3 (CQL); see the engine's
 - An out-of-range integer or `f32` value error names the range of the column type.
 
 ### Documentation
+- Explain index selection and when table-wide block lookups require `AllowScan`, including read-only index coverage and cursor invalidation. Show a paged prefix-index lookup on a new demo table (chunkdb/chunkdb#147, chunkdb/chunkdb#151).
 - Inventory server statements and reply shapes in [Statement and reply coverage](docs/statement-coverage.md) (chunkdb/chunkdb#151).
 - Show transactions reading tables at a common snapshot and writing to one table, explain block rebasing, and document immediate slot takeover and server I/O deadlines (chunkdb/chunkdb#151).
 - `Status` needs MONITOR or ADMIN on `*`. Backups take BACKUP or MANAGES USERS. SHOW MIGRATIONS lists the records within your rights. MONITOR lists every connection. When authentication is enabled, APPLY and follower table creation require REPLICATION. `RATE_LIMITED` also names `auth_ban`. `RESYNC_REQUIRED` after COMPACT TOMBSTONES answers scans with `Since` (chunkdb/chunkdb#151).

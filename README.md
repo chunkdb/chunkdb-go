@@ -51,6 +51,10 @@ A chunk groups a fixed rectangle or box of blocks; an area selects chunk coordin
 A version identifies chunk state for conditional writes; compare it for equality.
 A revision orders committed changes within a table's change feed.
 
+`GetBlocksWhere` and `GetBlocksWhereRaw` look up blocks by value without a spatial selector. They can use a secondary index in a transaction. A read-only server needs the index definition it loaded at table open and persisted index runs that cover the visible chunk state.
+
+Set `BlockLookupOptions.AllowScan` to send `ALLOW SCAN` when starting with no eligible index or an unavailable selected index, falling back after a transactional page exceeds the index candidate limit, or continuing a scan. If an indexed continuation returns `index_unavailable`, start again with an empty cursor and `AllowScan: true`. Clear the cursor after a table identity or schema version change. See [Find blocks by value](docs/DATA.md#find-blocks-by-value).
+
 ## Guides
 
 - [Data](docs/DATA.md): blocks, chunks, areas, aggregates, scans, and schemas.
