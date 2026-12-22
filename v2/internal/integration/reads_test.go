@@ -928,7 +928,7 @@ func TestIntegrationChunkModelIdentityHistory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{TLS: tlsEnabled, Args: []string{"--backup-dir", backups, "--checkpoint-updates", "1", "--no-shared-durability-log"}})
+		server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{TLS: tlsEnabled, Args: []string{"--backup-dir", backups, "--checkpoint-updates", "1", "--foreground-relaxed-checkpoints"}})
 		c := testclient.Connect(t, server, func(o *chunkdb.Options) { o.TLSInsecure = tlsEnabled })
 		spec := chunkdb.TableSpec{Columns: []chunkdb.ColumnDef{{Name: "n", Type: chunkdb.TypeUint(8)}}, ChunkWidth: 2, ChunkHeight: 2}
 		if dims == 3 {
