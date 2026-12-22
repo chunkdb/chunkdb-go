@@ -59,6 +59,13 @@ type writeOptions struct {
 	args             []Arg
 	publish          *Message
 	tag              []byte
+	id               []byte
+	idRetries        int
+}
+
+// clause carries the parts that every write form sends after its condition.
+func (o writeOptions) clause(command, text string) blockClause {
+	return blockClause{command: command, text: text, publish: o.publish, tag: o.tag, id: o.id, idRetries: o.idRetries}
 }
 
 // IfVersion makes a write conditional: it applies only while the chunk is
@@ -97,7 +104,7 @@ func writeClause(command string, opts []WriteOption, chunk bool) (blockClause, e
 		return blockClause{}, err
 	}
 	text, err := writeConditionClause(command, options, chunk)
-	return blockClause{text: text, publish: options.publish, tag: options.tag}, err
+	return options.clause(command, text), err
 }
 
 func writeConditionClause(command string, options writeOptions, chunk bool) (string, error) {
@@ -166,34 +173,9 @@ func setBlock(ctx context.Context, s session, table string, x, y int64, values R
 		if err != nil {
 			return Reply{}, err
 		}
-		for i, columnName := range names {
-			column, ok := schema.Column(columnName)
-			if !ok {
-				return Reply{}, &staleSchemaError{err: requestErrorf(command, "table %s has no column %s; Describe lists its columns", name, columnName), local: true}
-			}
-			if i > 0 {
-				statement.WriteString(", ")
-			}
-			if expr, ok := values[columnName].(Expr); ok {
-				if strings.TrimSpace(string(expr)) == "" {
-					return Reply{}, requestErrorf(command, "the computed value of column %s is empty", columnName)
-				}
-				statement.WriteString(columnName + " = " + string(expr))
-				continue
-			}
-			value, err := normalize(columnName, column.Type, values[columnName])
-			if err != nil {
-				return Reply{}, err
-			}
-			if value == nil && !column.Null {
-				return Reply{}, requestErrorf(command, "column %s cannot be NULL", columnName)
-			}
-			var param []byte
-			if value != nil {
-				param = encodeNormalized(value)
-			}
-			params = append(params, param)
-			statement.WriteString(columnName + " = $" + strconv.Itoa(len(params)))
+		params, err = appendAssignments(&statement, command, name, schema, names, values, params)
+		if err != nil {
+			return Reply{}, err
 		}
 		line, params := clause.appendBlockCondition(statement.String(), params)
 		reply, err := callWrite(ctx, s, line, params, clause)
@@ -209,6 +191,41 @@ func setBlock(ctx context.Context, s session, table string, x, y int64, values R
 		return reply, nil
 	})
 	return reply, annotate(command, err)
+}
+
+// appendAssignments writes "column = value" for each name and adds the plain
+// values to params.
+func appendAssignments(statement *strings.Builder, command, table string, schema *Schema, names []string, values Record, params [][]byte) ([][]byte, error) {
+	for i, columnName := range names {
+		column, ok := schema.Column(columnName)
+		if !ok {
+			return nil, &staleSchemaError{err: requestErrorf(command, "table %s has no column %s; Describe lists its columns", table, columnName), local: true}
+		}
+		if i > 0 {
+			statement.WriteString(", ")
+		}
+		if expr, ok := values[columnName].(Expr); ok {
+			if strings.TrimSpace(string(expr)) == "" {
+				return nil, requestErrorf(command, "the computed value of column %s is empty", columnName)
+			}
+			statement.WriteString(columnName + " = " + string(expr))
+			continue
+		}
+		value, err := normalize(columnName, column.Type, values[columnName])
+		if err != nil {
+			return nil, err
+		}
+		if value == nil && !column.Null {
+			return nil, requestErrorf(command, "column %s cannot be NULL", columnName)
+		}
+		var param []byte
+		if value != nil {
+			param = encodeNormalized(value)
+		}
+		params = append(params, param)
+		statement.WriteString(columnName + " = $" + strconv.Itoa(len(params)))
+	}
+	return params, nil
 }
 
 // DeleteBlock deletes block (x, y) of table ("" is the default table) and
@@ -304,10 +321,13 @@ func WithArgs(args ...Arg) WriteOption {
 
 // blockClause holds the suffix and parameters of a block or chunk write.
 type blockClause struct {
+	command          string
 	text             string
 	args             []Arg
 	publish          *Message
 	tag              []byte
+	id               []byte
+	idRetries        int
 	versionParameter *uint64
 	returnedSchema   **Schema // receives the schema of the successful attempt
 }
@@ -338,10 +358,14 @@ func blockWriteClause(command string, opts []WriteOption) (blockClause, error) {
 		if strings.TrimSpace(*options.condition) == "" {
 			return blockClause{}, requestErrorf(command, "the IF condition is empty")
 		}
-		return blockClause{text: " IF " + *options.condition, args: options.args, publish: options.publish, tag: options.tag}, nil
+		clause := options.clause(command, " IF "+*options.condition)
+		clause.args = options.args
+		return clause, nil
 	}
-	clause, err := writeConditionClause(command, options, false)
-	return blockClause{text: clause, args: options.args, publish: options.publish, tag: options.tag, versionParameter: options.versionParameter}, err
+	text, err := writeConditionClause(command, options, false)
+	clause := options.clause(command, text)
+	clause.args, clause.versionParameter = options.args, options.versionParameter
+	return clause, err
 }
 
 // txBlockClause is blockWriteClause for a transaction, which takes no IF
@@ -351,7 +375,17 @@ func txBlockClause(command string, opts []WriteOption) (blockClause, error) {
 	if options.ifVersion != nil || options.versionParameter != nil || options.ifAbsent {
 		return blockClause{}, requestErrorf(command, "a transaction takes no IfVersion or IfAbsent: COMMIT checks every chunk it read or wrote")
 	}
+	if err := refuseTxID(command, options); err != nil {
+		return blockClause{}, err
+	}
 	return blockWriteClause(command, opts)
+}
+
+func refuseTxID(command string, options writeOptions) error {
+	if options.id != nil || options.idRetries > 0 {
+		return requestErrorf(command, "a write inside a transaction takes no ID; pass TxID to Transaction")
+	}
+	return nil
 }
 
 // Returning asks a block write for the block (RETURNING): Old returns the
@@ -377,10 +411,14 @@ type ReturnedRow struct {
 // chunk with staged changes inside a transaction.
 // If the reply acknowledges the write but its rows cannot be decoded, the
 // method returns the acknowledged Applied and Version together with an error.
+//
+// Repeated is true for the answer to a repeat of a request with an ID that
+// had already applied. The server does not keep the rows, so Rows is nil.
 type WriteResult struct {
-	Applied bool
-	Version *uint64
-	Rows    []ReturnedRow
+	Applied  bool
+	Version  *uint64
+	Rows     []ReturnedRow
+	Repeated bool
 }
 
 func (r Returning) clause(command string, isDelete bool) (string, error) {
@@ -388,7 +426,7 @@ func (r Returning) clause(command string, isDelete bool) (string, error) {
 	if r.Old {
 		text += "OLD "
 	} else if isDelete {
-		return "", requestErrorf(command, "DELETE BLOCK returns the old block; set Returning.Old")
+		return "", requestErrorf(command, "%s returns the old block; set Returning.Old", command)
 	}
 	if len(r.Columns) == 0 {
 		return text + "*", nil
@@ -505,11 +543,27 @@ func parseWriteResult(command string, schema *Schema, names []string, reply Repl
 		result.Version = &n
 	}
 	rows, okRows := reply.Lookup("rows")
+	if okRows && rows.Kind == ReplyNull && result.Applied && result.Version != nil {
+		result.Repeated = true
+		return result, nil
+	}
 	if !okRows || rows.Kind != ReplyArray {
 		return bad("expected rows")
 	}
 	if !result.Applied && len(rows.Array) != 0 {
 		return bad("a refused write returned rows")
+	}
+	decoded, err := decodeReturnedRows(command, schema, names, rows)
+	if err != nil {
+		return result, err
+	}
+	result.Rows = decoded
+	return result, nil
+}
+
+func decodeReturnedRows(command string, schema *Schema, names []string, rows Reply) ([]ReturnedRow, error) {
+	bad := func(what string) ([]ReturnedRow, error) {
+		return nil, protocolErrorf(command, "RETURNING reply: %s", what)
 	}
 	columns := schema.Columns
 	if len(names) != 0 {
@@ -543,14 +597,13 @@ func parseWriteResult(command string, schema *Schema, names []string, reply Repl
 		for i, column := range columns {
 			value, err := decodeValue(column.Type, item.Array[dims+i])
 			if err != nil {
-				return result, annotate(command, err)
+				return nil, annotate(command, err)
 			}
 			row.Values[column.Name] = value
 		}
 		decoded = append(decoded, row)
 	}
-	result.Rows = decoded
-	return result, nil
+	return decoded, nil
 }
 
 // SetBlockReturning runs [Client.SetBlockReturning] on a leased client.
@@ -596,9 +649,11 @@ const (
 type TxOption func(*txOptions)
 
 type txOptions struct {
-	retries  int
-	readOnly bool
-	tag      []byte
+	retries   int
+	readOnly  bool
+	tag       []byte
+	id        []byte
+	idRetries int
 }
 
 // TxReadOnly runs the transaction as BEGIN READ ONLY. It reads a common
@@ -615,48 +670,25 @@ func TxRetries(n int) TxOption {
 	return func(o *txOptions) { o.retries = max(0, n) }
 }
 
-// Transaction runs fn atomically and returns the shared version of written chunks, or zero when nothing changes.
-// Reads can span tables at one snapshot cut and include the transaction's own writes to one table.
+// Transaction runs fn atomically and returns [CommitResult.Version]: the
+// shared version of written chunks, the highest version when several tables
+// changed, or zero when nothing changes. Use [Client.TransactionWithResult]
+// for the version of each table.
+// Reads can span tables at one snapshot cut and include the transaction's own writes.
 // All writes apply together when fn returns nil and commit succeeds.
 //
 // A conflict applies no writes and retries fn up to [DefaultTxRetries] times after the first attempt.
 // [TxRetries] changes this limit; exhausted attempts return [ConflictError].
 // Keep external effects outside fn because it can run again, and return statement errors.
 // Other callback errors roll back without retrying; transport failures can leave the outcome unknown.
+// [TxID] with [TxIDRetries] settles an unknown outcome.
 //
 // Transaction holds the connection until it ends; other requests on that Client wait.
 // Use only [Tx] methods inside fn; calling the originating Client can wait until its context expires.
 // Use [Pool] to keep other work running.
 func (c *Client) Transaction(ctx context.Context, fn func(tx *Tx) error, opts ...TxOption) (uint64, error) {
-	options := txOptions{retries: DefaultTxRetries}
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&options)
-		}
-	}
-	if options.readOnly && options.tag != nil {
-		return 0, requestErrorf("BEGIN", "READ ONLY cannot be combined with TAG")
-	}
-	if err := validateTag("BEGIN", options.tag); err != nil {
-		return 0, err
-	}
-
-	release, err := c.holdConnection(ctx, "BEGIN")
-	if err != nil {
-		return 0, err
-	}
-	defer release()
-
-	for attempt := 0; ; attempt++ {
-		version, err := c.runTransaction(ctx, fn, options)
-		var conflict *ConflictError
-		if !errors.As(err, &conflict) || attempt >= options.retries {
-			return version, err
-		}
-		if err := txBackoff(ctx, attempt); err != nil {
-			return 0, err
-		}
-	}
+	result, err := c.TransactionWithResult(ctx, fn, opts...)
+	return result.Version, err
 }
 
 // txBackoff pauses before attempt+1 runs.
@@ -675,21 +707,27 @@ func txBackoff(ctx context.Context, attempt int) error {
 
 // runTransaction runs fn once, from BEGIN to COMMIT or ROLLBACK. A returned
 // [*ConflictError] means the transaction ended with CONFLICT and may run again.
-func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, options txOptions) (uint64, error) {
+// The boolean reports that the error is the answer to COMMIT.
+func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, options txOptions) (CommitResult, bool, error) {
+	none := CommitResult{}
 	established, err := c.connectionFor(ctx, options.readOnly)
 	if err != nil {
-		return 0, err
+		return none, false, err
+	}
+	if options.id != nil {
+		if err := requireFeature(established.info, "BEGIN", featureRequestIDs); err != nil {
+			return none, false, err
+		}
 	}
 	begin := "BEGIN"
 	if options.readOnly {
 		begin = "BEGIN READ ONLY"
 	}
 	var params [][]byte
-	if options.tag != nil {
-		begin, params = appendTag(begin, nil, options.tag)
-		if err := checkLimits(established.info, "BEGIN", begin, params); err != nil {
-			return 0, err
-		}
+	begin, params = appendTag(begin, params, options.tag)
+	begin, params = appendID(begin, params, options.id)
+	if err := checkLimits(established.info, "BEGIN", begin, params); err != nil {
+		return none, false, err
 	}
 	reply, err := c.execOn(ctx, established, "BEGIN", begin, params)
 	if err == nil {
@@ -699,7 +737,7 @@ func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, opti
 		// The server may or may not have a transaction open now; dropping the
 		// connection makes sure no later request of the client runs in one.
 		_ = established.shutdown(connectionErrorf("BEGIN", err, "BEGIN failed: %s", err))
-		return 0, err
+		return none, false, err
 	}
 
 	// Until COMMIT a lost reply leaves nothing applied: the server rolls the
@@ -707,6 +745,9 @@ func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, opti
 	established.inTransaction.Store(true)
 	defer established.inTransaction.Store(false)
 	tx := &Tx{client: c, conn: established, tables: make(map[string]bool)}
+	if options.id != nil {
+		tx.schemas = make(map[string]*Schema)
+	}
 	err = tx.run(fn)
 	var conflict *ConflictError
 	switch {
@@ -714,12 +755,13 @@ func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, opti
 		// A statement's CONFLICT ended the transaction, which stays on the
 		// connection until ROLLBACK.
 		tx.rollback(ctx)
-		return 0, tx.conflict
+		return none, false, tx.conflict
 	case err != nil:
 		tx.rollback(ctx)
-		return 0, err
+		return none, false, err
 	}
-	return tx.commit(ctx)
+	result, err := tx.commit(ctx)
+	return result, true, err
 }
 
 // Tx is a transaction passed to [Client.Transaction] or [Pool.Transaction].
@@ -727,8 +769,9 @@ func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, opti
 // An empty table argument selects the client's default table.
 // The first executable statement captures a common cut for tables the session
 // can read. Their reads see that snapshot plus any staged writes.
-// The first staged write selects the only writable table in this transaction.
-// A write to a second table is refused and the earlier writes stay staged.
+// Writes can change several tables when the server's data directory has the
+// commit_groups feature. Otherwise the server refuses them, a server without
+// that feature at the first write to a second table and others at COMMIT.
 // [Chunk.Version] identifies the chunk state in that snapshot.
 // Writes return no version until commit; [Client.Transaction] returns their shared version.
 // Commit validates block observations and whole-chunk dependencies.
@@ -755,6 +798,10 @@ type Tx struct {
 	// ROLLBACK is sent after it: the server answers each with the same
 	// CONFLICT until ROLLBACK or COMMIT closes the transaction.
 	conflict error
+	// schemas is set in a transaction with an ID. COMMIT compares every
+	// statement of a repeat, including DESCRIBE, so the statements must not
+	// depend on what the client has cached: each table is described once.
+	schemas map[string]*Schema
 }
 
 // run closes the Tx to further statements. A panic or Goexit in fn unwinds
@@ -799,14 +846,24 @@ func (tx *Tx) tableName(command, table string) (string, error) {
 // schemaOf returns the cached schema of table, or fetches it with DESCRIBE on
 // the transaction's connection.
 func (tx *Tx) schemaOf(ctx context.Context, table string) (*Schema, bool, error) {
-	if schema := tx.client.cachedSchema(table, tx.conn); schema != nil {
+	if tx.schemas != nil {
+		if schema := tx.schemas[table]; schema != nil {
+			return schema, false, nil
+		}
+	} else if schema := tx.client.cachedSchema(table, tx.conn); schema != nil {
 		return schema, false, nil
 	}
 	schema, err := tx.fetchSchema(ctx, table)
+	if err == nil && tx.schemas != nil {
+		tx.schemas[table] = schema
+	}
 	return schema, true, err
 }
 
 func (tx *Tx) refetchSchema(ctx context.Context, table string, _ error) (*Schema, error) {
+	if schema := tx.schemas[table]; schema != nil {
+		return schema, nil
+	}
 	return tx.fetchSchema(ctx, table)
 }
 
@@ -821,7 +878,7 @@ func (tx *Tx) forgetSchema(tables ...string) { tx.client.forgetSchema(tables...)
 // COMMIT can be refused before execution, leaving the transaction open.
 // Preserve the original refusal and confirm cleanup before releasing the
 // connection. A lost reply must never cause another COMMIT.
-func (tx *Tx) commit(ctx context.Context) (uint64, error) {
+func (tx *Tx) commit(ctx context.Context) (CommitResult, error) {
 	reply, err := tx.client.execOn(ctx, tx.conn, "COMMIT", "COMMIT", nil)
 	if err != nil {
 		tx.ended(err)
@@ -830,12 +887,9 @@ func (tx *Tx) commit(ctx context.Context) (uint64, error) {
 		} else if tx.conflict == nil {
 			tx.rollback(ctx)
 		}
-		return 0, err
+		return CommitResult{}, err
 	}
-	if reply.Kind == ReplyNull {
-		return 0, nil
-	}
-	return versionOf(reply, "COMMIT")
+	return parseCommit("COMMIT", reply)
 }
 
 // rollback closes a transaction that is still on the connection, open or
@@ -1122,7 +1176,10 @@ func validateWriteMetadata(command string, options writeOptions) error {
 	if err := validatePublish(command, options.publish); err != nil {
 		return err
 	}
-	return validateTag(command, options.tag)
+	if err := validateTag(command, options.tag); err != nil {
+		return err
+	}
+	return validateID(command, options.id, options.idRetries)
 }
 
 func appendTag(statement string, params [][]byte, tag []byte) (string, [][]byte) {

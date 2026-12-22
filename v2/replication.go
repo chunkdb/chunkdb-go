@@ -34,6 +34,24 @@ type ReplicationGroup struct {
 	// AppliedIndex the last applied entry. SHOW reports both with elections.
 	Last         *ReplicationPosition
 	AppliedIndex uint64
+	// Mode is "synchronous" when the leader also takes writes to tables and
+	// "membership" when it takes only membership changes. It is empty on a
+	// server that does not report it.
+	Mode string
+	// DurableIndex is the end of the synced local log and AppliedDurableIndex
+	// the end of the entries that the tables hold durably. Only SHOW in the
+	// synchronous mode reports them and Progress.
+	DurableIndex, AppliedDurableIndex uint64
+	// Progress lists the other members on the leader and is empty elsewhere.
+	Progress []ReplicationProgress
+}
+
+// ReplicationProgress is the leader's view of another member. NeedsSnapshot
+// reports that the member needs the leader's directory to continue.
+type ReplicationProgress struct {
+	MemberID      string
+	MatchedIndex  uint64
+	NeedsSnapshot bool
 }
 
 // ReplicationVoter is a member of the group's roster.
@@ -63,6 +81,55 @@ func (p *Pool) ShowReplicationGroup(ctx context.Context) (ReplicationGroup, erro
 	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (ReplicationGroup, error) {
 		return c.ShowReplicationGroup(ctx)
 	})
+}
+
+// AddReplicationGroupMember makes a member of the bootstrap roster a voter
+// (ALTER REPLICATION GROUP ADD MEMBER). It returns once the change is
+// committed. It requires ADMIN on * and the serving leader, which a managed
+// group connection selects.
+//
+// OUTCOME_UNKNOWN with stage replication_membership can still take effect:
+// check [Client.ShowReplicationGroup] on the serving leader before another
+// change.
+func (c *Client) AddReplicationGroupMember(ctx context.Context, memberID string) error {
+	return c.alterGroup(ctx, "ADD", memberID)
+}
+
+// RemoveReplicationGroupMember removes a voter for good (ALTER REPLICATION
+// GROUP REMOVE MEMBER). See [Client.AddReplicationGroupMember].
+func (c *Client) RemoveReplicationGroupMember(ctx context.Context, memberID string) error {
+	return c.alterGroup(ctx, "REMOVE", memberID)
+}
+
+func (c *Client) alterGroup(ctx context.Context, action, memberID string) error {
+	const command = "ALTER REPLICATION GROUP"
+	if err := checkNames(command, "member", memberID); err != nil {
+		return err
+	}
+	if err := c.requireFeature(ctx, command, "quorum_failover"); err != nil {
+		return err
+	}
+	reply, err := c.call(ctx, command+" "+action+" MEMBER "+literal(memberID), nil)
+	if err != nil {
+		return err
+	}
+	return expectSimple(reply, command, "OK")
+}
+
+// AddReplicationGroupMember runs [Client.AddReplicationGroupMember] on a leased client.
+func (p *Pool) AddReplicationGroupMember(ctx context.Context, memberID string) error {
+	_, err := withPooledClient(ctx, p, func(ctx context.Context, c *Client) (struct{}, error) {
+		return struct{}{}, c.AddReplicationGroupMember(ctx, memberID)
+	})
+	return err
+}
+
+// RemoveReplicationGroupMember runs [Client.RemoveReplicationGroupMember] on a leased client.
+func (p *Pool) RemoveReplicationGroupMember(ctx context.Context, memberID string) error {
+	_, err := withPooledClient(ctx, p, func(ctx context.Context, c *Client) (struct{}, error) {
+		return struct{}{}, c.RemoveReplicationGroupMember(ctx, memberID)
+	})
+	return err
 }
 
 func parseReplicationGroup(command string, reply Reply) (ReplicationGroup, error) {
@@ -133,6 +200,12 @@ func parseElection(command string, fields map[string]Reply, g *ReplicationGroup)
 			return err
 		}
 	}
+	if _, ok := fields["mode"]; ok {
+		var err error
+		if g.Mode, err = fieldText(command, fields, "mode"); err != nil {
+			return err
+		}
+	}
 	switch g.Role {
 	case "leader", "follower", "learner", "candidate", "removed", "fenced":
 	default:
@@ -190,10 +263,38 @@ func parseGroupLog(command string, fields map[string]Reply, g *ReplicationGroup)
 			return err
 		}
 	}
-	if _, ok := fields["applied_index"]; ok {
-		if g.AppliedIndex, err = fieldUint64(command, fields, "applied_index"); err != nil {
+	for key, dst := range map[string]*uint64{"applied_index": &g.AppliedIndex, "durable_index": &g.DurableIndex, "applied_durable_index": &g.AppliedDurableIndex} {
+		if _, ok := fields[key]; !ok {
+			continue
+		}
+		if *dst, err = fieldUint64(command, fields, key); err != nil {
 			return err
 		}
+	}
+	progress, ok := fields["progress"]
+	if !ok {
+		return nil
+	}
+	if progress.Kind != ReplyArray {
+		return protocolErrorf(command, "invalid progress")
+	}
+	for _, entry := range progress.Array {
+		member, err := replyFields(command, entry)
+		if err != nil {
+			return err
+		}
+		var p ReplicationProgress
+		if p.MemberID, err = fieldText(command, member, "member_id"); err != nil {
+			return err
+		}
+		if p.MatchedIndex, err = fieldUint64(command, member, "matched_index"); err != nil {
+			return err
+		}
+		if member["needs_snapshot"].Kind != ReplyBoolean {
+			return protocolErrorf(command, "invalid needs_snapshot")
+		}
+		p.NeedsSnapshot = member["needs_snapshot"].Bool
+		g.Progress = append(g.Progress, p)
 	}
 	return nil
 }

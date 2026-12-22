@@ -39,7 +39,7 @@ func (g *testGroup) start(t *testing.T) {
 		login := &fakeserver.Login{User: "app", Password: "password", Certificate: cert.Certificate[0],
 			Hello: func(signature string) string {
 				<-ready
-				return fakeserver.AppendMapFields(fakeserver.HelloReplyWith(signature, "failover", "quorum_failover", "watch_catalog", "replication_watch"),
+				return fakeserver.AppendMapFields(fakeserver.HelloReplyWith(signature, "failover", "quorum_failover", "watch_catalog", "replication_watch", "request_ids"),
 					testfixture.RespMap("replication", testfixture.RespMap("role", testfixture.RespBulk("unknown"),
 						"read_only", testfixture.RespBool(true), "group", g.info(id, false))))
 			},

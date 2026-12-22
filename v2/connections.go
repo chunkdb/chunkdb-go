@@ -1704,6 +1704,10 @@ type ServerLimits struct {
 	TxnMaxWrittenChunks, TxnMaxReadChunks            uint64
 	MaxWatches, MaxReturningRows, MaxExpressionNodes uint64
 	MaxMessageBytes                                  uint64
+	// RequestIDWindowMS and RequestIDMaxBytes bound how long the server knows
+	// the result of a request with an ID. The oldest results leave first. Both
+	// are zero on a server without request_ids.
+	RequestIDWindowMS, RequestIDMaxBytes uint64
 }
 
 // Supports reports a protocol capability advertised by the server.
@@ -1919,12 +1923,16 @@ func parseHelloExtensions(reply Reply, info *ServerInfo) error {
 			}
 			*target = n
 		}
-		if value, exists := limits.Lookup("max_message_bytes"); exists {
+		for key, target := range map[string]*uint64{"max_message_bytes": &info.Limits.MaxMessageBytes, "request_id_window_ms": &info.Limits.RequestIDWindowMS, "request_id_max_bytes": &info.Limits.RequestIDMaxBytes} {
+			value, exists := limits.Lookup(key)
+			if !exists {
+				continue
+			}
 			n, ok := value.Uint64()
 			if !ok || n == 0 {
-				return bad("limits max_message_bytes")
+				return bad("limits " + key)
 			}
-			info.Limits.MaxMessageBytes = n
+			*target = n
 		}
 	} else if required {
 		return bad("limits")

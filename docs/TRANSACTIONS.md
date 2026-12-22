@@ -1,6 +1,6 @@
 # Write blocks together
 
-A transaction reads several tables at one snapshot cut and publishes its writes to one table together.
+A transaction reads several tables at one snapshot cut and publishes its writes together.
 
 Use `ctx` and a connected `client` from [Connections](CONNECTIONS.md).
 Run the [world example](../v2/examples/world/main.go) first to create `world_go`.
@@ -57,14 +57,34 @@ committed: true
 ```
 
 - The first executable statement captures the cut. Each readable table has its own revision in that snapshot. Reads include your transaction's staged writes.
-- The first staged write selects the writable table. A write to a second table returns `CodeInvalidArgument` and leaves the earlier writes staged.
-- `Transaction` returns the shared version of written chunks, or zero when nothing changes.
+- `Transaction` returns the shared version of written chunks, or zero when nothing changes. See [several tables](#write-several-tables).
 - A conflict applies no writes and retries the callback up to five times after the first attempt.
 - `TxRetries(n)` changes that retry limit.
 - `TxReadOnly()` sends BEGIN READ ONLY. It keeps no chunk read set, so `--txn-max-read-chunks` does not apply. The server refuses writes and still checks the tables used.
 - Keep external effects outside the callback because it can run again.
 - Return statement errors; other callback errors roll back without retrying.
-- A refused COMMIT such as `RATE_LIMITED` returns the original error. The client confirms ROLLBACK on the same connection or drops the connection. It never resends COMMIT. If the reply was lost, check the outcome before trying the transaction again.
+- A refused COMMIT such as `RATE_LIMITED` returns the original error. The client confirms ROLLBACK on the same connection or drops the connection. It never resends COMMIT. If the reply was lost, check the outcome before trying the transaction again, or use [an ID](REQUEST_IDS.md#transactions).
+
+## Write several tables
+
+A transaction can write several tables when the server's data directory has the `commit_groups` feature. All of them change together or none does. Otherwise the server returns `CodeInvalidArgument` and writes nothing. An older server refuses the first write to a second table and leaves the earlier writes staged.
+
+`TransactionWithResult` returns the whole result: `Versions` has the revision of each written table, nil for a table whose writes changed nothing, and `Txn` identifies the commit. `Transaction` returns only the highest revision.
+
+```go
+result, err := client.TransactionWithResult(ctx, func(tx *chunkdb.Tx) error {
+	if err := tx.SetBlock(ctx, "world_go", 0, 0, chunkdb.Record{"tile": 5}); err != nil {
+		return err
+	}
+	return tx.SetBlock(ctx, "tile_settings", 0, 0, chunkdb.Record{"increment": 2})
+})
+if err != nil {
+	log.Fatal(err)
+}
+for table, revision := range result.Versions {
+	fmt.Println(table, revision != nil)
+}
+```
 
 ## Write tags
 
@@ -75,7 +95,7 @@ Pass `chunkdb.TxTag([]byte("import-42"))` to `Transaction` to tag the commit. Th
 | Error | What you do |
 |---|---|
 | `ErrConflict` | Inspect `ConflictError.Reason`; retry later if automatic attempts run out. |
-| `ErrConnection`, `ErrTimeout` | Check application state before retrying; a completed commit can have lost its reply. |
+| `ErrConnection`, `ErrTimeout` | Check application state before retrying; a completed commit can have lost its reply. [An ID](REQUEST_IDS.md#transactions) makes the retry safe. |
 | Another callback error | Correct the cause; the callback's writes roll back. |
 
 Conflict reasons include `snapshot_busy` if a table could not join the common cut, `table_changed` if a table was absent at capture or changed, and `duration` and `history_limit` when server bounds are reached.
@@ -93,6 +113,7 @@ Stop using `Tx` when its callback returns.
 `Tx` supports 2D and 3D block writes with `RETURNING`. A staged chunk's `WriteResult.Version` is nil. Read the committed version from the return value of `Transaction`.
 `Pool` also provides the 2D and 3D `RETURNING` methods.
 `Tx.ScanChunksWithOptions` and `Tx.ScanChunks3DWithOptions` page through a `TxReadOnly()` snapshot. Leave `Since` unset. For a filtered scan, pass the returned `After` while `More` is true, including when the page is empty.
+`Tx.SetArea`, `Tx.DeleteArea` and `Tx.SetChunks` stage [writes over many chunks](DATA.md#write-an-area). Their counts and rows describe the staged change.
 `Tx` omits `IfVersion`. COMMIT performs the dependency checks.
 Server limits bound duration, write size, and retained history.
 See [Transactions](https://github.com/chunkdb/chunkdb/blob/main/docs/TRANSACTIONS.md) for those limits and guarantees.

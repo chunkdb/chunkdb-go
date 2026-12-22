@@ -73,4 +73,4 @@ Read its last saved position with `AppliedCatalog`. If the position is nil or so
 
 Forward pushes in stream order. If apply fails, stop sending later pushes and resume from the receiver's saved position. Table data uses a separate `WatchReplication` and `Apply` stream. See [APPLY CATALOG](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/apply.md#apply-catalog).
 
-`APPLY GROUP` is reserved for commit-group replication. The current server rejects it even when sent as raw CQL with `Do(ctx, "APPLY GROUP $1", push)`.
+Send a transaction over several tables with [ApplyGroup](OPERATIONS.md#followers).

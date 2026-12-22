@@ -68,7 +68,7 @@ After a disconnect the next operation rediscovers the route. Reconnect waits 50 
 |---|---|
 | `INVALID_ARGUMENT` with `not_leader`, `stale_term` or `no_quorum` | The write was not applied. The client finds the leader again and repeats a standalone statement once. A second refusal is returned. |
 | Other `INVALID_ARGUMENT` reasons, including `replication_fenced` and `membership_pending` | Returned without another attempt. |
-| `OUTCOME_UNKNOWN`, or a lost connection or deadline after sending | Returned with `RetryClass` `unknown_outcome` and never repeated. The write may have applied or may still apply. |
+| `OUTCOME_UNKNOWN`, or a lost connection or deadline after sending | Returned with `RetryClass` `unknown_outcome` and never repeated, unless the write has [an ID and allows repeats](REQUEST_IDS.md). The write may have applied or may still apply. |
 
 For `not_leader`, `Error.Metadata.LeaderID` and `LeaderEndpoint` hold the leader named by the server, or are empty. After an unknown outcome, check the data on the leader with a read-write `Transaction` or a client using `ReadLeader`. A follower can lag. `Metadata.Stage` and `Metadata.Reason` tell which step was not confirmed. While the outcome is pending, an absent write can still appear later, so repeat only a write that is safe to apply twice.
 
@@ -78,7 +78,9 @@ A managed watch can reconnect to the same member using the resume rules below. I
 
 ### Inspect membership and open peer sessions
 
-With MONITOR or ADMIN on `*`, call `client.ShowReplicationGroup(ctx)` or its pool equivalent. It works on any server and reports that server's state: `standalone`, `bootstrap_required` or `bootstrapped`. In a managed group the read preference selects the server. The result has both fences, the term, role and leader hint, and the `Voters`, `IncomingVoters` and `Learners` rosters. `Role` is empty before the member takes part in elections. `Committed` and `Last` are nil when the server omits them. A term and index of zero denote genesis.
+With MONITOR or ADMIN on `*`, call `client.ShowReplicationGroup(ctx)` or its pool equivalent. It works on any server and reports that server's state: `standalone`, `bootstrap_required` or `bootstrapped`. In a managed group the read preference selects the server. The result has both fences, the term, role and leader hint, and the `Voters`, `IncomingVoters` and `Learners` rosters. `Role` is empty before the member takes part in elections. `Committed` and `Last` are nil when the server omits them. A term and index of zero denote genesis. `Mode` is `synchronous` when the leader also takes writes to tables. SHOW then reports `DurableIndex`, `AppliedDurableIndex` and, on the leader, the `Progress` of each other member.
+
+With ADMIN on `*`, `AddReplicationGroupMember(ctx, id)` and `RemoveReplicationGroupMember(ctx, id)` change the voters on the leader. After `OUTCOME_UNKNOWN`, check the committed roster on the serving leader before another change. A removed member cannot return.
 
 For peer access, configure a direct client with verified TLS, a peer user and channel binding. Pass the group ID, sending member ID, expected receiver ID, genesis and roster digest in `ReplicationPeerOptions` to `client.OpenReplicationPeer`. The client verifies the receiver and opens a separate session that you must close. Check `peer.CanFetch()` before calling `peer.Fetch(ctx, preceding, offset)`. It returns the raw [fetch reply](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#fetch-committed-log-entries). Read all fragments on that session. After a disconnect, open a new peer and resume from a verified position.
 
@@ -123,7 +125,7 @@ Use `Watch.Rejoin` on the original socket after a rebalance. After a disconnect,
 - Both default to five seconds; negative values leave deadlines to the context.
 - The server applies its own `--client-io-timeout-ms` limits. An incomplete parameter frame can receive `CodeProtocol` with reason `parameter_timeout` before closure. A stalled reply can close the connection partway through a response, including during a backup stream.
 - A Client supports concurrent use; PipelineDepth defaults to one request at a time.
-- After a transport failure the next ordinary request reconnects. The failed request is never replayed.
+- After a transport failure the next ordinary request reconnects. The failed request is never replayed, except a write with [an ID](REQUEST_IDS.md) that allows it.
 - Cancelling an in-flight request with no committed reply closes the connection. A reply the reader has committed takes precedence over a write failure or deadline.
 - A request whose connection is lost, or whose deadline or context ends, after it was sent fails with `ErrConnection`, `ErrTLS` or `ErrTimeout` and `Error.RetryClass` `unknown_outcome`: it may have applied, so check before repeating it.
 - Inside a transaction only COMMIT fails that way; the server rolls back the statements before it when the connection closes.
@@ -217,11 +219,11 @@ Control an in-flight request from a separate client connection; pooled controls 
 `RATE_LIMITED` names `max_connections`, `statements_per_sec` or `auth_ban` (repeated failed logins from the address) in its reason and includes `retry_after_ms`.
 
 `Error.ServerKeys` preserves structured keys, including unknown keys and opaque malformed escapes.
-`Error.Metadata.LoginReason` gives the underlying diagnosis for `auth_failure_limit`. `SlotReason` gives the known loss cause for `slot_watch_failed`.
+`Error.Metadata.LoginReason` gives the underlying diagnosis for `auth_failure_limit`. `SlotReason` gives the known loss cause for `slot_watch_failed`, such as `ReasonSlotDropped` for a slot dropped during its watch. `IsReason(err, reason)` checks both fields.
 `Error.Metadata` exposes checked numeric fields; `Error.RetryClass` depends only on ServerCode, except `unknown_outcome` on a lost reply.
 The classes are `reread`, `rerun`, `backoff`, `unknown_outcome`, and `fatal`.
 `CodeDiskFull` has class `backoff`. For `min_free_disk`, metadata reports `Available` and `Limit`. For `max_disk_bytes`, it reports `Table`, `Used` and `Limit`. Both limits refuse the request before changes. A filesystem refusal has reason `disk_full`. For a catalog change, this can follow publication, so check the catalog before retrying. A failed durability barrier can return `CodeOutcomeUnknown` with `Metadata.Stage` set to `barrier_sync` and the affected `Metadata.Table` when supplied.
-Unknown codes are fatal; never replay a write blindly after `OUTCOME_UNKNOWN`.
+Unknown codes are fatal; never replay a write without [an ID](REQUEST_IDS.md) blindly after `OUTCOME_UNKNOWN`.
 
 `Client.Do` and `Pool.Do` reject transaction controls, WATCH, ACK, UNWATCH and replication peer commands, including inside `WithClient`. Use `Transaction`, the watch methods or `OpenReplicationPeer` for these sessions.
 `Do` requires one parameter frame per lexical `$digits` occurrence outside quoted text.

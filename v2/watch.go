@@ -91,10 +91,20 @@ type ChangeEvent struct {
 	SchemaVersion uint64
 	Blocks        []BlockChange
 	// Tag is nil for an untagged commit and non-nil for an explicit empty tag.
-	Tag          []byte
+	Tag []byte
+	// Txn identifies a transaction that wrote several tables, and is nil for
+	// any other commit. TxnTables then lists every table it changed. The push
+	// of each table arrives on that table's own watch with the same Txn.
 	Txn          *uint64
 	ChunkChanges []ChunkChange
 	Messages     []Message
+	TxnTables    []TxnTable
+}
+
+// TxnTable is a table changed by a transaction over several tables, with its
+// name at the commit and its epoch.
+type TxnTable struct {
+	Table, Epoch string
 }
 
 func (e *ChangeEvent) GetPosition() Position { return e.Position }
@@ -812,6 +822,10 @@ type ProgressEvent struct{ Position Position }
 
 func (e *ProgressEvent) GetPosition() Position { return e.Position }
 
+// ApplyBytes encodes the position for [Client.Apply] on a replication watch,
+// as [Client.ApplyProgress] does.
+func (e *ProgressEvent) ApplyBytes() []byte { return encodeProgressPush(e.Position) }
+
 // ChunkChange contains chunk-column rows before and after a commit.
 type ChunkChange struct {
 	CX, CY        int64
@@ -838,7 +852,9 @@ type ChunksEvent struct {
 	Messages      []Message
 	// Tag is nil for an untagged commit and non-nil for an explicit empty tag.
 	Tag []byte
-	Txn *uint64
+	// Txn and TxnTables are those of [ChangeEvent].
+	Txn       *uint64
+	TxnTables []TxnTable
 }
 
 func (e *ChunksEvent) GetPosition() Position { return e.Position }
@@ -1095,6 +1111,13 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 				return nil, err
 			}
 		}
+		var txnTables []TxnTable
+		if len(a) > minimum+1 && w.conn != nil && w.conn.info.Supports("feed_transactions") {
+			var ok bool
+			if txnTables, ok = parseTxnTables(a[minimum+1]); !ok {
+				return bad()
+			}
+		}
 		ms, ok := a[3].Uint64()
 		if !ok {
 			return bad()
@@ -1152,7 +1175,7 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 				}
 				frames = append(frames, frame)
 			}
-			return &ChunksEvent{Position: pos, CommitTimeMs: ms, User: user, SchemaVersion: version, Chunks: frames, Messages: messages, Tag: tag, Txn: txn}, nil
+			return &ChunksEvent{Position: pos, CommitTimeMs: ms, User: user, SchemaVersion: version, Chunks: frames, Messages: messages, Tag: tag, Txn: txn, TxnTables: txnTables}, nil
 		}
 		blocks := make([]BlockChange, 0, len(a[6].Array))
 		for _, entry := range a[6].Array {
@@ -1217,7 +1240,7 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 			}
 			changes = append(changes, change)
 		}
-		return &ChangeEvent{Position: pos, CommitTimeMs: ms, User: user, SchemaVersion: version, Blocks: blocks, Tag: tag, Txn: txn, ChunkChanges: changes, Messages: messages}, nil
+		return &ChangeEvent{Position: pos, CommitTimeMs: ms, User: user, SchemaVersion: version, Blocks: blocks, Tag: tag, Txn: txn, ChunkChanges: changes, Messages: messages, TxnTables: txnTables}, nil
 	case "catalog":
 		if len(a) < 7 || a[5].Kind != ReplyArray {
 			return bad()
@@ -1282,6 +1305,21 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 		return event, nil
 	}
 	return bad()
+}
+
+func parseTxnTables(r Reply) ([]TxnTable, bool) {
+	if r.Kind != ReplyArray || len(r.Array) == 0 {
+		return nil, false
+	}
+	tables := make([]TxnTable, 0, len(r.Array))
+	for _, item := range r.Array {
+		if item.Kind != ReplyArray || len(item.Array) != 2 || item.Array[0].Kind != ReplyBulk ||
+			item.Array[1].Kind != ReplyBulk || !wire.ValidEpoch(string(item.Array[1].Bulk)) {
+			return nil, false
+		}
+		tables = append(tables, TxnTable{Table: string(item.Array[0].Bulk), Epoch: string(item.Array[1].Bulk)})
+	}
+	return tables, true
 }
 
 func nullableUint64(r Reply) (*uint64, error) {
@@ -1564,7 +1602,7 @@ func validatePublish(command string, message *Message) error {
 
 func callWrite(ctx context.Context, s session, statement string, params [][]byte, clause blockClause) (Reply, error) {
 	statement, params = appendWriteMetadata(statement, params, clause)
-	return s.call(ctx, statement, params)
+	return sendWrite(ctx, s, statement, params, clause)
 }
 
 func appendWriteMetadata(statement string, params [][]byte, clause blockClause) (string, [][]byte) {
@@ -1572,7 +1610,8 @@ func appendWriteMetadata(statement string, params [][]byte, clause blockClause) 
 		statement += " PUBLISH '" + message.Channel + "' $" + strconv.Itoa(len(params)+1)
 		params = append(params, message.Payload)
 	}
-	return appendTag(statement, params, clause.tag)
+	statement, params = appendTag(statement, params, clause.tag)
+	return appendID(statement, params, clause.id)
 }
 
 func parseMessages(r Reply) ([]Message, error) {
@@ -1595,7 +1634,10 @@ func txChunkClause(opts []WriteOption) (blockClause, error) {
 	if resolved.ifAbsent || resolved.ifVersion != nil || resolved.versionParameter != nil || resolved.condition != nil || len(resolved.args) != 0 {
 		return blockClause{}, requestErrorf("SET CHUNK", "only PUBLISH and TAG are supported on transaction chunk writes")
 	}
-	return blockClause{publish: resolved.publish, tag: resolved.tag}, validateWriteMetadata("SET CHUNK", resolved)
+	if err := refuseTxID("SET CHUNK", resolved); err != nil {
+		return blockClause{}, err
+	}
+	return resolved.clause("SET CHUNK", ""), validateWriteMetadata("SET CHUNK", resolved)
 }
 
 // Each connection owns its push and retirement channels. Retiring an old

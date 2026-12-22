@@ -764,7 +764,7 @@ func setChunkBlocks[E chunkBlockEdit](ctx context.Context, s session, table, poi
 		if err != nil {
 			return Reply{}, err
 		}
-		reply, err := s.call(ctx, statement, params)
+		reply, err := sendWrite(ctx, s, statement, params, clause)
 		if isStaleInvalidArgument(err) {
 			return Reply{}, &staleSchemaError{err: err}
 		}
@@ -861,7 +861,7 @@ func chunkBlockRequest[E chunkBlockEdit](info *ServerInfo, schema *Schema, table
 		}
 	}
 
-	params := make([][]byte, len(assignments), len(assignments)+2)
+	params := make([][]byte, len(assignments), len(assignments)+3)
 	line, params := appendWriteMetadata(statement.String()+clause.text, params, clause)
 	if err := checkLimits(info, command, line, params); err != nil {
 		return "", nil, err

@@ -46,6 +46,34 @@ func ExampleClient_SetBlock() {
 	// docs:end ExampleClient_SetBlock
 }
 
+// ExampleClient_SetBlock_requestID is checked against docs/REQUEST_IDS.md by the integration runner.
+func ExampleClient_SetBlock_requestID() {
+	ctx, client, close := documentationClient()
+	defer close()
+	// docs:begin ExampleClient_SetBlock_requestID
+	id := chunkdb.NewRequestID()
+	write := func() (uint64, error) {
+		return client.SetBlock(ctx, "world_go", 0, 0, chunkdb.Record{"tile": 3},
+			chunkdb.WithID(id), chunkdb.WithIDRetries(5))
+	}
+	first, err := write()
+	if err != nil {
+		log.Fatal(err)
+	}
+	// The same request with the same ID writes nothing more.
+	again, err := write()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("same version:", again == first)
+	status, err := client.ShowCommit(ctx, id)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("durability:", status.Durability)
+	// docs:end ExampleClient_SetBlock_requestID
+}
+
 // ExampleClient_GetBlocksWhere is checked against docs/DATA.md by the integration runner.
 func ExampleClient_GetBlocksWhere() {
 	ctx, client, close := documentationClient()
@@ -438,6 +466,7 @@ func ExampleClient_FlushWAL() {
 var documentationExamples = map[string]func(){
 	"ExampleClient_SetBlock":           ExampleClient_SetBlock,
 	"ExampleClient_SetBlock_condition": ExampleClient_SetBlock_condition,
+	"ExampleClient_SetBlock_requestID": ExampleClient_SetBlock_requestID,
 	"ExampleClient_GetBlocksWhere":     ExampleClient_GetBlocksWhere,
 	"ExampleClient_GetChunk":           ExampleClient_GetChunk,
 	"ExampleClient_Transaction":        ExampleClient_Transaction,

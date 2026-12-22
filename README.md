@@ -64,7 +64,7 @@ defer client.Close()
 
 Writes go to the serving leader. Reads default to the leader. `ReadPreferFollower` allows potentially stale reads from a follower or learner and falls back to the leader. Servers with elections disabled can serve `ReadAny` reads. A server can still fence application writes.
 
-The client repeats a write once if the server refused it because the leader changed. It never repeats a write with an unknown outcome, so check the data before retrying. See [ExampleConnect_managedGroup](v2/example_test.go) and [discovery and reconnect rules](docs/CONNECTIONS.md#managed-replication-groups).
+The client repeats a write once if the server refused it because the leader changed. It repeats a write with an unknown outcome only if the write has [an ID](docs/REQUEST_IDS.md) and you allow it. Otherwise check the data before retrying. See [ExampleConnect_managedGroup](v2/example_test.go) and [discovery and reconnect rules](docs/CONNECTIONS.md#managed-replication-groups).
 
 ## Data layout
 
@@ -79,9 +79,10 @@ Set `BlockLookupOptions.AllowScan` to send `ALLOW SCAN` when starting with no el
 
 ## Guides
 
-- [Data](docs/DATA.md): blocks, chunks, areas, aggregates, scans, and schemas.
+- [Data](docs/DATA.md): blocks, chunks, areas, area writes, aggregates, scans, and schemas.
 - [Values](docs/VALUES.md): column types, NULL, and parameters.
-- [Transactions](docs/TRANSACTIONS.md): publish several writes together.
+- [Transactions](docs/TRANSACTIONS.md): publish several writes together, in one table or several.
+- [Request IDs](docs/REQUEST_IDS.md): repeat a write safely after a lost reply.
 - [Users](docs/USERS.md): grant table access.
 - [Change feed](docs/CHANGE_FEED.md) and [Slots](docs/SLOTS.md): live changes and durable consumers.
 - [Catalog](docs/CATALOG.md): follow table, user and slot changes.
