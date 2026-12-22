@@ -159,7 +159,7 @@ func setBlock(ctx context.Context, s session, table string, x, y int64, values R
 	if err := checkNames(command, "column", names...); err != nil {
 		return Reply{}, err
 	}
-	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
+	reply, err := withWriteSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		var statement strings.Builder
 		statement.WriteString("SET BLOCK " + coordinatePoint(x, y, z...) + " IN " + name + " ")
 		params, err := encodeArgs(command, schema, clause.args)
@@ -236,7 +236,7 @@ func deleteBlock(ctx context.Context, s session, table string, x, y int64, claus
 		line, params := clause.appendBlockCondition(statement, nil)
 		return callWrite(ctx, s, line, params, clause)
 	}
-	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
+	reply, err := withWriteSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		params, err := encodeArgs(command, schema, clause.args)
 		if err != nil {
 			return Reply{}, err
@@ -676,7 +676,7 @@ func txBackoff(ctx context.Context, attempt int) error {
 // runTransaction runs fn once, from BEGIN to COMMIT or ROLLBACK. A returned
 // [*ConflictError] means the transaction ended with CONFLICT and may run again.
 func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, options txOptions) (uint64, error) {
-	established, err := c.connection(ctx)
+	established, err := c.connectionFor(ctx, options.readOnly)
 	if err != nil {
 		return 0, err
 	}
@@ -814,7 +814,7 @@ func (tx *Tx) refetchSchema(ctx context.Context, table string, _ error) (*Schema
 func (tx *Tx) fetchSchema(ctx context.Context, table string) (*Schema, error) {
 	generation := tx.client.beginSchemaFetch(table)
 	reply, err := tx.call(ctx, "DESCRIBE "+table, nil)
-	return tx.client.keepSchema(table, generation, reply, err)
+	return tx.client.keepSchema(table, generation, reply, err, tx.conn)
 }
 
 func (tx *Tx) forgetSchema(tables ...string) { tx.client.forgetSchema(tables...) }

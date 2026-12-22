@@ -9,6 +9,7 @@ uses protocol 3 (CQL); see the engine's
 ## Unreleased
 
 ### Added
+- Discover managed replication groups with `Options.Group`, route reads by preference and writes to the leader, and reconnect after leadership changes while preserving unknown write outcomes (chunkdb/chunkdb#155).
 - Read point lists with `GetBlockPoints` and edit one chunk atomically with `SetChunkBlocks`, including 3D and transaction forms. Add typed lookup parameters, unpaged filtered or scaled selections, and binary block version guards (chunkdb/chunkdb#151).
 - Replay catalog events and progress with `ApplyCatalog` and `ApplyCatalogProgress`, and read the receiver's saved position with `AppliedCatalog` or `Status` (chunkdb/chunkdb#151).
 - Support slot epoch guards, CREATE TABLE checks and default geometry, and prefix indexes. Decode DESCRIBE index progress, archive time bounds and additional structured error keys (chunkdb/chunkdb#151).

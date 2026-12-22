@@ -105,7 +105,7 @@ Schema, resync and unknown events never raise that ceiling.
 
 ## Replication watch
 
-`client.WatchReplication(ctx, table, after)` opens a dedicated stream for one table. Pass a saved `*Position` to resume or `nil` to start at the server's current capture position. The server must advertise `replication_watch`. Authenticated callers need REPLICATION on `*`. Multi-address discovery also requires READ on the table, MONITOR on `*`, or ADMIN on `*`.
+`client.WatchReplication(ctx, table, after)` opens a dedicated stream for one table. Pass a saved `*Position` to resume or `nil` to start at the server's current capture position. The server must advertise `replication_watch`. Authenticated callers need REPLICATION on `*`. Table-primary discovery also requires READ on the table, MONITOR on `*`, or ADMIN on `*`. In a [managed group](CONNECTIONS.md#managed-replication-groups), watches open on the leader and can resume automatically only on that member.
 
 - `ReplicationEvent` carries one commit. Each chunk has either a whole form or block and chunk-column rows. Values are CQL parameter bytes in schema order. A nil row is absent and a nil value within a row is NULL. Empty bytes remain distinct from NULL.
 - `ReplicationSchemaEvent` includes the columns, checks and ordered steps that produced the schema version. `ReplicationCollectEvent` reports collected chunk versions. `ReplicationCompactEvent.Before` is the exclusive bound for compacted tombstones.

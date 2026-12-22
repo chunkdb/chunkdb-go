@@ -45,9 +45,32 @@ Use TLS over an untrusted network because authentication does not encrypt subseq
 
 Use `Options.SessionOptions` to request HELLO options. Set `"default_tag": []byte("import-42")` to give writes a default tag, or `"block_value_lookup": true` to require explicit scan permission for large filtered GET BLOCKS rectangles. Inspect `ServerInfo().Options` for applied values and `ServerInfo().NotApplied` for declined options. See [Write tags](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/write-tags.md) and [Secondary indexes](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/secondary-indexes.md).
 
+## Managed replication groups
+
+Set `Options.Group` to `&chunkdb.GroupOptions{}` to discover a managed group from one or more `Addresses` or a comma-separated `chunks://` URI. A default table is optional. The same client can access multiple tables. Use verified TLS and a SCRAM login valid on all members. Set `GroupOptions.ID` to the expected group ID to check the first seed as well.
+
+The client checks `quorum_failover` and the nested `replication.group` in each authenticated HELLO. It pins the group ID, genesis and bootstrap roster digest across reconnects, pool leases and watches. With MONITOR or ADMIN on `*`, it learns endpoints from the voters, incoming voters and learners in `SHOW REPLICATION GROUP`. Without that grant it can use the seeds and the leader hint. Each discovered endpoint must authenticate as the expected member. `ServerInfo().ReplicationGroup` shows the selected member, election role, term and fences at login. The outer `ReplicationRole` and `ReadOnly` describe local table access.
+
+`Connect` opens the read route. Set `GroupOptions.ReadPreference` for reads, including `GetBlock`, `Describe`, `SHOW` and `TxReadOnly()`. Replica reads can lag acknowledged writes.
+
+| Preference | Read route |
+|---|---|
+| `ReadLeader` (default) | Serving leader |
+| `ReadFollower` | Follower or learner only |
+| `ReadPreferFollower` | Follower or learner, then the serving leader |
+| `ReadAny` | First eligible member, including a bootstrapped read-only server without election fields |
+
+Writes, read-write transactions and watches require a leader in the highest observed term with both fences clear. Group membership changes can be available while the server still refuses application writes with `replication_fenced`. See the [group protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md).
+
+After a disconnect the next operation rediscovers the route. Reconnect waits 50 ms after a dropped connection or leadership refusal. Discovery makes up to three passes, waiting 50 ms and then 100 ms between unsuccessful passes. Use a context deadline to bound the entire operation. After `INVALID_ARGUMENT` with `not_leader`, `stale_term` or `no_quorum`, the client can repeat a refused standalone statement once on a fresh session. It never repeats a write after a lost reply or `OUTCOME_UNKNOWN`. Check the result before issuing another write.
+
+`Pool.WithClient` pins reads and writes to one leader session for the callback. Transactions stay on their original socket. A leadership refusal ends the session and returns the error to the caller. Use the transaction and watch methods for connection-bound operations. Numeric version guards, connection controls and manual promotion require a direct client.
+
+A managed watch can reconnect to the same member using the resume rules below. If discovery selects another member, `Next` returns `ErrConnection` before subscribing there. Close the old watch and reopen from the last processed position. Handle a resync by rebuilding the baseline.
+
 ## Connect to several addresses
 
-Use a comma-separated authority and select the table whose primary the client should find.
+For manual promotion, leave `Options.Group` nil. Use a comma-separated authority and select the table whose primary the client should find.
 
 ```text
 chunks://app:password@db-a.example:4242,db-b.example,[2001:db8::1]:5151/terrain
@@ -86,7 +109,7 @@ Use `Watch.Rejoin` on the original socket after a rebalance. After a disconnect,
 - Both default to five seconds; negative values leave deadlines to the context.
 - The server applies its own `--client-io-timeout-ms` limits. An incomplete parameter frame can receive `CodeProtocol` with reason `parameter_timeout` before closure. A stalled reply can close the connection partway through a response, including during a backup stream.
 - A Client supports concurrent use; PipelineDepth defaults to one request at a time.
-- Failed requests are never replayed; the next ordinary request reconnects after transport failure.
+- After a transport failure the next ordinary request reconnects. The failed request is never replayed.
 - Cancelling an in-flight request with no committed reply closes the connection. A reply the reader has committed takes precedence over a write failure or deadline.
 - A request whose connection is lost, or whose deadline or context ends, after it was sent fails with `ErrConnection`, `ErrTLS` or `ErrTimeout` and `Error.RetryClass` `unknown_outcome`: it may have applied, so check before repeating it.
 - Inside a transaction only COMMIT fails that way; the server rolls back the statements before it when the connection closes.

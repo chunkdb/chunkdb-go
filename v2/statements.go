@@ -61,7 +61,8 @@ func (p *Pool) Do(ctx context.Context, statement string, params ...[]byte) (Repl
 
 // Ping runs [Client.Ping] on a leased client.
 func (p *Pool) Ping(ctx context.Context) error {
-	return p.WithClient(ctx, func(ctx context.Context, c *Client) error { return c.Ping(ctx) })
+	_, err := withPooledClient(ctx, p, func(ctx context.Context, c *Client) (struct{}, error) { return struct{}{}, c.Ping(ctx) })
+	return err
 }
 
 // Do sends one CQL statement with encoded parameters and returns its decoded reply.
@@ -71,9 +72,18 @@ func (p *Pool) Ping(ctx context.Context) error {
 //
 // BACKUP TO paths refer to the server's filesystem. Use [Client.BackupStream]
 // for BACKUP STREAM.
+// Managed groups require the typed transaction and watch methods for
+// operations that own a connection across statements.
 // Table statements invalidate the affected cached schemas, including renames,
 // swaps, restores and table changes inside MIGRATE.
 func (c *Client) Do(ctx context.Context, statement string, params ...[]byte) (Reply, error) {
+	if c.opts.group != nil {
+		text := statement
+		switch strings.ToUpper(routing.TakeToken(&text)) {
+		case "HELLO", "AUTH", "BEGIN", "COMMIT", "ROLLBACK", "WATCH", "ACK", "UNWATCH", "REPLICATION":
+			return Reply{}, requestErrorf(routing.Command(statement), "connection-bound statements cannot use managed Do")
+		}
+	}
 	return c.schemaStatement(ctx, statement, params, tableStatementTargets(statement)...)
 }
 
@@ -115,7 +125,7 @@ func (c *Client) tableName(command, table string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(c.opts.addresses) != 0 && table != c.opts.table {
+	if c.opts.group == nil && len(c.opts.addresses) != 0 && table != c.opts.table {
 		return "", requestErrorf(command, "this address list resolves the primary for table %s; use a client configured for %s", c.opts.table, table)
 	}
 	return table, nil

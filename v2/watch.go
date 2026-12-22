@@ -164,8 +164,9 @@ type Watch struct {
 }
 
 // Watch opens a stream with the client's endpoints, TLS options and login.
-// It uses a dedicated connection and resolves the named table when more
-// than one endpoint is configured.
+// It uses a dedicated connection. Managed watches open on the leader and
+// can reconnect only to the same member. After a leader change reopen the
+// watch with the last processed position.
 func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*Watch, error) {
 	c.mu.Lock()
 	closed := c.closed
@@ -347,7 +348,7 @@ func (p *Pool) Watch(ctx context.Context, table string, opts WatchOptions) (*Wat
 	if closed {
 		return nil, closedError("WATCH")
 	}
-	c, err := NewClient(p.clientOpts)
+	c, err := p.dedicatedClient()
 	if err != nil {
 		return nil, err
 	}
@@ -520,6 +521,7 @@ func (w *Watch) describe(ctx context.Context, cn *conn) (*Schema, error) {
 	if cn != nil && len(metadata.opts.addresses) != 0 {
 		// Fetch missing schema from the same endpoint that sent the event.
 		metadata.opts.addresses = nil
+		metadata.opts.group = nil
 		metadata.opts.uri.setAddresses([]string{cn.address})
 	}
 	w.metadataMu.Lock()
@@ -544,6 +546,19 @@ func (w *Watch) describe(ctx context.Context, cn *conn) (*Schema, error) {
 		}
 		w.metadataMu.Unlock()
 	}()
+	if cn != nil && w.client.opts.group != nil {
+		// The same address may now serve another member. Check the login
+		// and issue DESCRIBE on that exact socket, without a redial.
+		source, err := metadata.connection(lookupCtx)
+		if err != nil {
+			return nil, err
+		}
+		group := source.info.ReplicationGroup
+		if !source.info.Supports("quorum_failover") || group == nil || *group != *cn.info.ReplicationGroup {
+			return nil, protocolErrorf("WATCH", "group member or term changed during schema lookup")
+		}
+		return w.describeOn(lookupCtx, source)
+	}
 	return metadata.Describe(lookupCtx, w.table)
 }
 
@@ -1315,7 +1330,7 @@ func (p *Pool) openDedicatedWatch(ctx context.Context, open func(*Client, contex
 	if closed {
 		return nil, closedError("WATCH")
 	}
-	c, err := NewClient(p.clientOpts)
+	c, err := p.dedicatedClient()
 	if err != nil {
 		return nil, err
 	}
@@ -1807,6 +1822,12 @@ func (w *Watch) reattach(ctx context.Context, position Position) (err error) {
 	cn, err := w.client.connection(ctx)
 	if err != nil {
 		return err
+	}
+	if w.client.opts.group != nil && cn.info.ReplicationGroup.MemberID != w.conn.info.ReplicationGroup.MemberID {
+		_ = cn.shutdown(closedError("WATCH"))
+		w.resume.failure = connectionErrorf("WATCH", nil, "group leader changed from %s to %s; reopen the watch from the last processed position",
+			w.conn.info.ReplicationGroup.MemberID, cn.info.ReplicationGroup.MemberID)
+		return w.resume.failure
 	}
 	defer func() {
 		if err != nil {

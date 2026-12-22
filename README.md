@@ -44,6 +44,28 @@ A rerun skips the applied migration and prints `schema: skipped`.
 From a local checkout, use `go run ./examples/world` in `v2/`.
 See [Operations](docs/OPERATIONS.md) for migration rules.
 
+## Connect to a managed replication group
+
+Set `Group` and supply one or more seeds. Use a login valid on every member and a trusted TLS certificate.
+
+```go
+client, err := chunkdb.Connect(ctx, chunkdb.Options{
+	Addresses: []string{"a.example:4242", "b.example:4242"},
+	TLS:       true,
+	User:      os.Getenv("CHUNKDB_USER"),
+	Password:  os.Getenv("CHUNKDB_PASSWORD"),
+	Group:     &chunkdb.GroupOptions{ReadPreference: chunkdb.ReadPreferFollower},
+})
+if err != nil {
+	log.Fatal(err)
+}
+defer client.Close()
+```
+
+Writes go to the serving leader. Reads default to the leader. `ReadPreferFollower` allows potentially stale reads from a follower or learner and falls back to the leader. Servers with elections disabled can serve `ReadAny` reads. A server can still fence application writes.
+
+After a lost write reply, check the outcome before retrying. See [ExampleConnect_managedGroup](v2/example_test.go) and [discovery and reconnect rules](docs/CONNECTIONS.md#managed-replication-groups).
+
 ## Data layout
 
 A block holds typed column values at a grid coordinate.

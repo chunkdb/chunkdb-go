@@ -23,7 +23,8 @@ import (
 
 // FlushWAL runs [Client.FlushWAL] on a leased client.
 func (p *Pool) FlushWAL(ctx context.Context) error {
-	return p.WithClient(ctx, func(ctx context.Context, c *Client) error { return c.FlushWAL(ctx) })
+	_, err := withPooledClient(ctx, p, func(ctx context.Context, c *Client) (struct{}, error) { return struct{}{}, c.FlushWAL(ctx) })
+	return err
 }
 
 // Metrics runs [Client.Metrics] on a leased client.
@@ -733,7 +734,7 @@ func (c *Client) BackupStream(ctx context.Context, dst io.Writer) (BackupResult,
 	defer stage.Close()
 
 	dedicated := c.copyOptions()
-	cn, err := dedicated.dial(ctx, true)
+	cn, err := dedicated.dial(ctx, true, ReadLeader)
 	if err != nil {
 		return BackupResult{}, err
 	}
@@ -793,7 +794,7 @@ func (p *Pool) BackupStream(ctx context.Context, dst io.Writer) (BackupResult, e
 	if closed {
 		return BackupResult{}, closedError(backupStreamCommand)
 	}
-	c, err := NewClient(p.clientOpts)
+	c, err := p.dedicatedClient()
 	if err != nil {
 		return BackupResult{}, err
 	}
@@ -1825,8 +1826,8 @@ func (p *Pool) PromoteTable(ctx context.Context, table string) (PromotionResult,
 // WatchReplication opens a dedicated stream of single-table commits, schema
 // changes and tombstone events. A non-nil after resumes from that position.
 // It needs the REPLICATION server right and the replication_watch capability.
-// With several addresses, primary discovery also needs READ on the table,
-// MONITOR on *, or ADMIN on *.
+// Table-primary discovery also needs READ on the table, MONITOR on *,
+// or ADMIN on *. Managed groups use the authenticated leader instead.
 func (c *Client) WatchReplication(ctx context.Context, table string, after *Position) (*Watch, error) {
 	const command = "WATCH"
 	name, err := resolveTableName(command, table, c.opts.table)
@@ -2265,12 +2266,8 @@ func (c *Client) discoverPrimary(ctx context.Context, backupStream bool) (*conn,
 			cause := errors.Join(failures...)
 			return nil, connectionErrorf("CONNECT", cause, "no writable primary for table %s: %s", c.opts.table, cause)
 		}
-		timer := time.NewTimer(discoveryBackoff)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, timeoutErrorf("CONNECT", ctx.Err(), "%s", ctx.Err())
+		if err := waitDiscovery(ctx, discoveryBackoff); err != nil {
+			return nil, err
 		}
 	}
 }
@@ -2279,6 +2276,8 @@ func (c *Client) probePrimary(ctx context.Context, candidate *conn) error {
 	table := c.opts.table
 	info := candidate.info
 	switch {
+	case info.ReplicationGroup != nil:
+		return connectionErrorf("CONNECT", nil, "use Options.Group to discover a managed replication group")
 	case !info.Supports("failover") || info.ReplicationRole == "":
 		return protocolErrorf("HELLO", "the server did not report failover and its local replication role")
 	case info.ReadOnly:
@@ -2375,13 +2374,17 @@ func pinSession(ctx context.Context, s session) (context.Context, error) {
 // request on the same connection. A reconnect may change the table epoch
 // without changing its schema version.
 func (c *Client) pinSchemaConnection(ctx context.Context) (context.Context, error) {
+	return c.pinConnection(ctx, true)
+}
+
+func (c *Client) pinConnection(ctx context.Context, read bool) (context.Context, error) {
 	if len(c.opts.addresses) == 0 {
 		return ctx, nil
 	}
 	if schemaConnection(ctx, c) != nil {
 		return ctx, nil
 	}
-	cn, err := c.connection(ctx)
+	cn, err := c.connectionFor(ctx, read)
 	if err != nil {
 		return nil, err
 	}

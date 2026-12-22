@@ -270,6 +270,30 @@ func ExampleConnect() {
 	// docs:end ExampleConnect
 }
 
+// This example reads a block from a managed group using the seed addresses
+// and credentials in a chunks:// URI.
+func ExampleConnect_managedGroup() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := chunkdb.Connect(ctx, chunkdb.Options{
+		URI: os.Getenv("CHUNKDB_URI"),
+		Group: &chunkdb.GroupOptions{
+			ID:             os.Getenv("CHUNKDB_GROUP_ID"),
+			ReadPreference: chunkdb.ReadPreferFollower,
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+	block, err := client.GetBlock(ctx, "world_go", 0, 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+	group := client.ServerInfo().ReplicationGroup
+	fmt.Println(group.MemberID, group.Role, group.Term, block)
+}
+
 // ExampleConnectPool is checked against docs/CONNECTIONS.md by the integration runner.
 func ExampleConnectPool() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
