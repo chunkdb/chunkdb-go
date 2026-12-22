@@ -112,7 +112,7 @@ const (
 	CodeBadRequest = "BAD_REQUEST"
 	// CodeBusy: the server has no room for the connection.
 	CodeBusy = "BUSY"
-	// CodeSlotLost: a durable slot exceeded its retention limit.
+	// CodeSlotLost: a durable slot lost its history or was dropped.
 	CodeSlotLost = "SLOT_LOST"
 	// CodeInternal reports a server failure. [CodeOutcomeUnknown] identifies
 	// a write whose outcome the server could not determine.
@@ -166,6 +166,9 @@ type ErrorMetadata struct {
 	// and index lookup columns. Applied is set only with explicit outcome metadata.
 	Chunk, Columns string
 	Applied        *bool
+	// LeaderID and LeaderEndpoint name the leader known to a member that refused
+	// a write with reason not_leader. Both are empty while it knows none.
+	LeaderID, LeaderEndpoint string
 }
 
 const (
@@ -186,6 +189,46 @@ const (
 	// CodeResyncRequired: retained history no longer covers the requested revision.
 	CodeResyncRequired = "RESYNC_REQUIRED"
 )
+
+// Reasons in [ErrorMetadata.Reason] that name how to proceed. Match them with
+// [IsReason]. A server can send other reasons.
+const (
+	// ReasonIDReused: the ID names an earlier commit of another request.
+	ReasonIDReused = "id_reused"
+	// ReasonIDTranscript: COMMIT cannot compare a transaction with an ID
+	// because one of its statements was refused before it ran. Nothing was
+	// written; send the whole transaction again with the same ID.
+	ReasonIDTranscript = "id_transcript"
+	// ReasonIDResultTooLarge: the result does not fit the server's
+	// [ServerLimits.RequestIDMaxBytes]. Nothing was written.
+	ReasonIDResultTooLarge = "id_result_too_large"
+	// ReasonTransactionRecovery: an earlier commit has an unknown outcome until
+	// the writer restarts. This request changed nothing.
+	ReasonTransactionRecovery = "transaction_recovery"
+	// ReasonGroupRequired: APPLY received one part of a transaction over
+	// several tables. Send every part with [Client.ApplyGroup].
+	ReasonGroupRequired = "group_required"
+	// ReasonGroupIncomplete: APPLY GROUP lacks the push of a table that the
+	// receiver holds.
+	ReasonGroupIncomplete = "group_incomplete"
+	// ReasonGroupPosition: one follower of the transaction already passed its
+	// revision and another did not.
+	ReasonGroupPosition = "group_position"
+	// ReasonSplitTransactions: RESTORE TABLE would restore one table's part of
+	// a transaction over several tables. See [RestoreOptions.AllowSplit].
+	ReasonSplitTransactions = "split_transactions"
+	// ReasonSlotDropped: the slot was dropped. It is the Reason of SLOT_LOST
+	// when a watch opens and [ErrorMetadata.SlotReason] when it ends one.
+	ReasonSlotDropped = "slot_dropped"
+)
+
+// IsReason reports whether err is, or wraps, a server error with the given
+// Reason or SlotReason, for example [ReasonIDReused].
+func IsReason(err error, reason string) bool {
+	var typed *Error
+	return reason != "" && errors.As(err, &typed) && typed.ServerCode != "" &&
+		(typed.Metadata.Reason == reason || typed.Metadata.SlotReason == reason)
+}
 
 // Error is the error type returned by every operation in this package.
 // Use [errors.As] to read its fields and [errors.Is] to test it against the
@@ -580,7 +623,7 @@ var errNotExecuted = errors.New("the server did not execute the request")
 // before COMMIT, which the server rolls back when the connection closes.
 func mayApply(command string, inTransaction bool) bool {
 	switch command {
-	case "HELLO", "AUTH", "BEGIN", "ROLLBACK", "WATCH AREA", "CHECK TABLE", "SHOW APPLIED CATALOG", backupStreamCommand:
+	case "HELLO", "AUTH", "BEGIN", "ROLLBACK", "WATCH AREA", "CHECK TABLE", "SHOW APPLIED CATALOG", "SHOW COMMIT", backupStreamCommand:
 		return false
 	case "COMMIT":
 		return true
@@ -626,6 +669,7 @@ func errorMetadata(keys map[string]string) ErrorMetadata {
 		LoginReason: keys["login_reason"], SlotReason: keys["slot_reason"],
 		Check: keys["check"], Feature: keys["feature"], Option: keys["option"],
 		Bound: keys["bound"], Chunk: keys["chunk"], Columns: keys["columns"],
+		LeaderID: keys["leader_id"], LeaderEndpoint: keys["leader_endpoint"],
 	}
 	for key, dest := range map[string]**uint64{"current": &m.Current, "expected": &m.Expected, "actual": &m.Actual, "revision": &m.Revision, "connection_id": &m.ConnectionID, "retry_after_ms": &m.RetryAfterMS, "floor": &m.Floor, "available": &m.Available, "used": &m.Used, "limit": &m.Limit, "required": &m.Required} {
 		if value, err := strconv.ParseUint(keys[key], 10, 64); err == nil {

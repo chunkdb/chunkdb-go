@@ -26,11 +26,13 @@
 //
 // # Connections and transactions
 //
-// [Client] supports concurrent use on one connection; [Pool] leases several connections.
+// [Client] supports concurrent use. [Pool] leases several connections.
+// Set [Options.Group] to discover a managed replication group from seed addresses.
 // Credentials use SCRAM-SHA-256; chunks:// enables TLS.
 // Over TLS each login is bound to its connection, so a login relayed by something that ends TLS fails; set [Options.ChannelBinding] to [ChannelBindingOff] behind a load balancer that ends TLS.
 // Network methods take a context; an interrupted in-flight request closes its connection.
-// The next ordinary request reconnects without replaying the failed request; a failed write's outcome can be unknown.
+// After a lost reply the next ordinary request reconnects without replaying the failed request.
+// Managed clients can retry a statement once after a definitive leadership refusal.
 //
 // [Client.Transaction] reads several tables at one snapshot and publishes writes to one table together.
 // Conflict retries can repeat its callback; keep external effects outside it.
@@ -222,8 +224,11 @@ type Options struct {
 	Port int
 	// Addresses overrides the URI's endpoints with an ordered list of
 	// host[:port] or [IPv6][:port] targets. It cannot be combined with Host
-	// or Port. Several endpoints require a default table.
+	// or Port. Several endpoints require a default table unless Group is set.
 	Addresses []string
+	// Group enables managed replication discovery from the configured
+	// addresses. A nil Group keeps direct or table-primary routing.
+	Group *GroupOptions
 	// User and Password authenticate each connection with SCRAM-SHA-256.
 	// The password never crosses the network.
 	// Omitting User requires a server started with --auth none.
@@ -289,8 +294,9 @@ type ServerInfo struct {
 	ReplicationRole string
 	// ReadOnly is the access mode reported alongside ReplicationRole.
 	ReadOnly bool
-	// ReplicationGroup is the optional group summary from login. Use
-	// [Client.ShowReplicationGroup] for voters and the committed position.
+	// ReplicationGroup is the group membership and election state at login.
+	// It is nil on a standalone server. Use [Client.ShowReplicationGroup]
+	// for the roster and log positions.
 	ReplicationGroup *ReplicationGroup
 
 	// Protocol is the protocol version, always 3.
@@ -319,7 +325,8 @@ type resolvedOptions struct {
 	sessionOptions map[string]any
 
 	uri            URI
-	addresses      []string // Set only for multi-address discovery.
+	addresses      []string // Set for table-primary or managed group discovery.
+	group          *groupState
 	connectTimeout time.Duration
 	commandTimeout time.Duration
 	tls            bool
@@ -416,7 +423,7 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 	if table != "" && !isName(table) {
 		return resolvedOptions{}, connectionErrorf("", nil, "invalid table name %q: names are [a-z_][a-z0-9_]*", table)
 	}
-	if len(addresses) != 0 && table == "" {
+	if opts.Group == nil && len(addresses) != 0 && table == "" {
 		return resolvedOptions{}, connectionErrorf("", nil, "address discovery requires a table in Options.Table or the URI path")
 	}
 
@@ -438,7 +445,7 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 	if err != nil {
 		return resolvedOptions{}, err
 	}
-	return resolvedOptions{
+	resolved := resolvedOptions{
 		sessionOptions: session,
 		addresses:      addresses,
 		uri: URI{
@@ -463,10 +470,19 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 		pipelineDepth:      max(1, opts.PipelineDepth),
 		table:              table,
 		verifierIterations: iterations,
-	}, nil
+	}
+	if opts.Group != nil {
+		resolved.group, err = newGroupState(*opts.Group, resolved)
+		if err != nil {
+			return resolvedOptions{}, err
+		}
+		resolved.addresses = resolved.uri.Addresses()
+	}
+	return resolved, nil
 }
 
-// Client is one long-lived connection to a chunkdb server.
+// Client keeps a long-lived connection to a chunkdb server. Managed groups
+// can use a second connection for reads with a separate preference.
 //
 // A Client is safe for concurrent use. By default it sends one request at a
 // time; raise [Options.PipelineDepth] to keep several requests in flight on the
@@ -491,9 +507,11 @@ type Client struct {
 
 	mu     sync.Mutex
 	active *conn
+	reader *conn // separate managed read route
+	lease  *conn // pinned socket that is never redialed
 	closed bool
 
-	// hello is the reply to the most recent successful handshake.
+	// hello describes the most recently selected connection.
 	helloMu sync.Mutex
 	hello   *ServerInfo
 
@@ -560,7 +578,7 @@ func (c *Client) DefaultTable() string {
 	return c.opts.table
 }
 
-// ServerInfo returns server details and limits from the most recent connection,
+// ServerInfo returns server details and limits from the most recently selected connection,
 // or nil before the first successful connection. The result is a copy.
 func (c *Client) ServerInfo() *ServerInfo {
 	c.helloMu.Lock()
@@ -583,9 +601,10 @@ func (c *Client) ServerInfo() *ServerInfo {
 }
 
 // Connect opens the connection if it is not already established. With several
-// addresses it discovers a serving primary for the configured table.
+// addresses it discovers a serving primary for the configured table. For a
+// managed group it opens the route selected by the read preference.
 func (c *Client) Connect(ctx context.Context) error {
-	_, err := c.connection(ctx)
+	_, err := c.connectionFor(ctx, true)
 	return err
 }
 
@@ -598,14 +617,18 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
-	active := c.active
-	c.active = nil
+	active, reader := c.active, c.reader
+	c.active, c.reader = nil, nil
 	c.mu.Unlock()
 
-	if active == nil {
-		return nil
+	var err error
+	if active != nil {
+		err = active.shutdown(closedError(""))
 	}
-	return active.shutdown(closedError(""))
+	if reader != nil {
+		err = errors.Join(err, reader.shutdown(closedError("")))
+	}
+	return err
 }
 
 // acquireSlot reserves one pipeline slot for the duration of a public call.
@@ -653,21 +676,57 @@ func (c *Client) holdConnection(ctx context.Context, command string) (release fu
 
 // connection returns the live connection, dialing when necessary.
 func (c *Client) connection(ctx context.Context) (*conn, error) {
+	return c.connectionFor(ctx, false)
+}
+
+// currentConnection returns the selected socket or nil if it needs discovery.
+// A lease never redials under the callback, even after a failed statement.
+func (c *Client) currentConnection(target **conn) (*conn, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, closedError("")
+	}
+	if c.lease != nil {
+		if err := c.lease.terminalError(); err != nil {
+			return nil, err
+		}
+		if g := c.opts.group; g != nil && !g.current(c.lease) {
+			return nil, connectionErrorf("CONNECT", nil, "the leased group session is stale")
+		}
+		return c.lease, nil
+	}
+	cn := *target
+	if cn == nil || cn.terminalError() != nil {
+		return nil, nil
+	}
+	if g := c.opts.group; g != nil {
+		if !g.current(cn) {
+			return nil, nil
+		}
+		c.helloMu.Lock()
+		c.hello = cn.info
+		c.helloMu.Unlock()
+	}
+	return cn, nil
+}
+
+func (c *Client) connectionFor(ctx context.Context, read bool) (*conn, error) {
 	if pinned := schemaConnection(ctx, c); pinned != nil {
 		// roundTrip checks retirement under its queue lock before sending.
 		return pinned, nil
 	}
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil, closedError("")
+	target, other := &c.active, &c.reader
+	preference := ReadLeader
+	if read && c.opts.group != nil {
+		preference = c.opts.group.preference
+		if preference != ReadLeader {
+			target, other = other, target
+		}
 	}
-	if active := c.active; active != nil && active.terminalError() == nil {
-		c.mu.Unlock()
-		return active, nil
+	if cn, err := c.currentConnection(target); cn != nil || err != nil {
+		return cn, err
 	}
-	c.active = nil
-	c.mu.Unlock()
 
 	select {
 	case c.dialGate <- struct{}{}:
@@ -677,19 +736,23 @@ func (c *Client) connection(ctx context.Context) (*conn, error) {
 	defer func() { <-c.dialGate }()
 
 	// Another caller may have connected while this one waited for the gate.
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil, closedError("")
+	if cn, err := c.currentConnection(target); cn != nil || err != nil {
+		return cn, err
 	}
-	if active := c.active; active != nil && active.terminalError() == nil {
+	if c.opts.group != nil {
+		c.mu.Lock()
+		old := *target
+		// A pooled client keeps only one idle route between leases.
+		if c.pool != nil && *other != nil {
+			old = *other
+		}
 		c.mu.Unlock()
-		return active, nil
+		if old != nil {
+			_ = old.shutdown(closedError("CONNECT"))
+		}
 	}
-	c.active = nil
-	c.mu.Unlock()
 
-	established, err := c.dial(ctx, false)
+	established, err := c.dial(ctx, false, preference)
 	if err != nil {
 		return nil, err
 	}
@@ -714,12 +777,15 @@ func (c *Client) connection(ctx context.Context) (*conn, error) {
 	c.helloMu.Lock()
 	c.hello = established.info
 	c.helloMu.Unlock()
-	c.active = established
+	*target = established
 	c.mu.Unlock()
 	return established, nil
 }
 
-func (c *Client) dial(ctx context.Context, backupStream bool) (*conn, error) {
+func (c *Client) dial(ctx context.Context, backupStream bool, preference ReadPreference) (*conn, error) {
+	if c.opts.group != nil {
+		return c.discoverGroup(ctx, backupStream, preference)
+	}
 	if len(c.opts.addresses) != 0 {
 		return c.discoverPrimary(ctx, backupStream)
 	}
@@ -904,6 +970,9 @@ func (c *Client) detach(dead *conn) {
 	if c.active == dead {
 		c.active = nil
 	}
+	if c.reader == dead {
+		c.reader = nil
+	}
 	c.mu.Unlock()
 }
 
@@ -943,14 +1012,21 @@ func (d callDeadline) err() *Error {
 // exec runs one statement on the live connection. The caller must already
 // hold a pipeline slot.
 func (c *Client) exec(ctx context.Context, command, statement string, params [][]byte, options ...areaReplyOptions) (Reply, error) {
-	established, err := c.connection(ctx)
-	if err != nil {
-		return Reply{}, err
+	read := c.opts.group != nil && groupRead(command)
+	run := func() (Reply, error) {
+		established, err := c.connectionFor(ctx, read)
+		if err != nil {
+			return Reply{}, err
+		}
+		if err := checkLimits(established.info, command, statement, params); err != nil {
+			return Reply{}, err
+		}
+		return c.execOn(ctx, established, command, statement, params, options...)
 	}
-	if err := checkLimits(established.info, command, statement, params); err != nil {
-		return Reply{}, err
+	if c.opts.group != nil && schemaConnection(ctx, c) == nil {
+		return c.followLeader(ctx, run)
 	}
-	return c.execOn(ctx, established, command, statement, params, options...)
+	return run()
 }
 
 // checkLimits refuses a statement the server's HELLO limits do not admit.
@@ -1041,11 +1117,12 @@ type result struct {
 // strictly in order: the queue is appended to while holding the write turn,
 // together with the write itself, and drained in the same order by readLoop.
 type conn struct {
-	client  *Client
-	address string
-	netConn net.Conn
-	reader  *bufio.Reader
-	writer  *bufio.Writer
+	client          *Client
+	address         string
+	groupGeneration uint64 // assigned before a managed session is published
+	netConn         net.Conn
+	reader          *bufio.Reader
+	writer          *bufio.Writer
 
 	// writeTurn holds one token while a request is written. It is a channel
 	// rather than a mutex so that a caller waiting behind a stalled write can
@@ -1101,6 +1178,11 @@ func (cn *conn) roundTrip(deadline callDeadline, wire []byte, limits ...*wire.Ar
 		// died must not keep the client pinned to it.
 		cn.client.detach(cn)
 		return Reply{}, err
+	}
+	if cn.groupGeneration != 0 && !cn.watchStarted && !cn.client.opts.group.current(cn) {
+		cn.mu.Unlock()
+		cn.unlockWrite()
+		return Reply{}, connectionErrorf(deadline.command, nil, "the selected group session is stale")
 	}
 	cn.queue = append(cn.queue, waiter)
 	if !cn.readerStarted {
@@ -1347,10 +1429,14 @@ func (cn *conn) deliverReply(reply Reply) bool {
 	cn.queue = cn.queue[1:]
 	closes := terminalReply(waiter.command, reply)
 	refused := reply.Kind == ReplyError && len(cn.client.opts.addresses) != 0 && followerRefusal(reply)
+	if cn.client.opts.group != nil && reply.Kind == ReplyError &&
+		((reply.Code == CodeInvalidArgument && groupRefusal(reply.Keys["reason"])) || reply.Code == CodeOutcomeUnknown) {
+		refused = true
+	}
 	if refused {
-		// Preserve this definitive refusal. Later in-flight requests keep
+		// Preserve this reply. Later in-flight requests keep
 		// the normal lost-reply semantics when we retire the socket.
-		cn.retireLocked(connectionErrorf("", nil, "the server refused a write to a follower; rediscover the primary"))
+		cn.retireLocked(connectionErrorf("", nil, "the server can no longer confirm writes on this session"))
 	} else if closes {
 		cause := reply.Code
 		if cause == "" {
@@ -1392,6 +1478,9 @@ func (cn *conn) shutdown(cause error) error {
 func (cn *conn) retireLocked(cause error) {
 	cn.failed = true
 	cn.termErr = cause
+	if cn.groupGeneration != 0 && errors.Is(cause, ErrConnection) && !errors.Is(cause, ErrClosed) {
+		cn.client.opts.group.invalidate(cn)
+	}
 	for _, waiter := range cn.queue {
 		waiter.ch <- result{err: cause}
 	}
@@ -1615,6 +1704,10 @@ type ServerLimits struct {
 	TxnMaxWrittenChunks, TxnMaxReadChunks            uint64
 	MaxWatches, MaxReturningRows, MaxExpressionNodes uint64
 	MaxMessageBytes                                  uint64
+	// RequestIDWindowMS and RequestIDMaxBytes bound how long the server knows
+	// the result of a request with an ID. The oldest results leave first. Both
+	// are zero on a server without request_ids.
+	RequestIDWindowMS, RequestIDMaxBytes uint64
 }
 
 // Supports reports a protocol capability advertised by the server.
@@ -1830,12 +1923,16 @@ func parseHelloExtensions(reply Reply, info *ServerInfo) error {
 			}
 			*target = n
 		}
-		if value, exists := limits.Lookup("max_message_bytes"); exists {
+		for key, target := range map[string]*uint64{"max_message_bytes": &info.Limits.MaxMessageBytes, "request_id_window_ms": &info.Limits.RequestIDWindowMS, "request_id_max_bytes": &info.Limits.RequestIDMaxBytes} {
+			value, exists := limits.Lookup(key)
+			if !exists {
+				continue
+			}
 			n, ok := value.Uint64()
 			if !ok || n == 0 {
-				return bad("limits max_message_bytes")
+				return bad("limits " + key)
 			}
-			info.Limits.MaxMessageBytes = n
+			*target = n
 		}
 	} else if required {
 		return bad("limits")
@@ -1878,7 +1975,8 @@ func (c *Client) EnableFeature(ctx context.Context, name string) error {
 
 // EnableFeature runs Client.EnableFeature on a leased client.
 func (p *Pool) EnableFeature(ctx context.Context, name string) error {
-	return p.WithClient(ctx, func(ctx context.Context, c *Client) error { return c.EnableFeature(ctx, name) })
+	_, err := withPooledClient(ctx, p, func(ctx context.Context, c *Client) (struct{}, error) { return struct{}{}, c.EnableFeature(ctx, name) })
+	return err
 }
 
 // PoolOptions configure a [Pool]. The embedded [Options] apply to every client
@@ -1907,6 +2005,7 @@ type Pool struct {
 	schemaOps      schemaGate
 	clientOpts     Options
 	routed         bool
+	group          *groupState
 	maxConnections int
 	acquireTimeout time.Duration
 
@@ -1942,6 +2041,10 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 	opts.SessionOptions = resolved.sessionOptions
 	opts.Table = resolved.table
 	opts.Addresses = slices.Clone(opts.Addresses)
+	if opts.Group != nil {
+		group := *opts.Group
+		opts.Group = &group
+	}
 
 	acquireTimeout := opts.AcquireTimeout
 	if acquireTimeout == 0 {
@@ -1951,6 +2054,7 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 	pool := &Pool{
 		clientOpts:     opts.Options,
 		routed:         len(resolved.addresses) != 0,
+		group:          resolved.group,
 		maxConnections: opts.MaxConnections,
 		acquireTimeout: resolveTimeout(acquireTimeout),
 		idle:           make(chan *Client, opts.MaxConnections),
@@ -2037,12 +2141,28 @@ func (p *Pool) Close() error {
 }
 
 // WithClient leases one client for the duration of fn.
+// In a managed group it pins all statements, including reads, to one leader
+// session. A failed session cannot be replaced until fn returns.
 //
 // Finish all client calls before fn returns. The pool discards a closed client,
 // an unfinished transaction or a lease reporting a transport failure
 // ([ErrConnection], [ErrTimeout], or [ErrTLS]).
 func (p *Pool) WithClient(ctx context.Context, fn func(context.Context, *Client) error) error {
 	_, err := withPooledClient(ctx, p, func(ctx context.Context, client *Client) (struct{}, error) {
+		if p.group != nil {
+			cn, err := client.connection(ctx)
+			if err != nil {
+				return struct{}{}, err
+			}
+			client.mu.Lock()
+			client.lease = cn
+			client.mu.Unlock()
+			defer func() {
+				client.mu.Lock()
+				client.lease = nil
+				client.mu.Unlock()
+			}()
+		}
 		return struct{}{}, fn(ctx, client)
 	})
 	return err
@@ -2075,6 +2195,10 @@ func (p *Pool) acquire(ctx context.Context) (*Client, error) {
 		return nil, err
 	}
 
+	// Managed operations choose a route once the statement is known.
+	if p.group != nil {
+		return client, nil
+	}
 	// A pooled client may have lost its socket while idle; Connect restores it
 	// and reports a server that has become unreachable.
 	if err := client.Connect(ctx); err != nil {
@@ -2148,8 +2272,17 @@ func (p *Pool) finishLease() {
 	p.mu.Unlock()
 }
 
-func (p *Pool) newClient() (*Client, error) {
+func (p *Pool) dedicatedClient() (*Client, error) {
 	client, err := NewClient(p.clientOpts)
+	if err != nil {
+		return nil, err
+	}
+	client.opts.group = p.group
+	return client, nil
+}
+
+func (p *Pool) newClient() (*Client, error) {
+	client, err := p.dedicatedClient()
 	if err != nil {
 		return nil, err
 	}

@@ -177,7 +177,7 @@ func setChunk(ctx context.Context, s session, table string, cx, cy int64, chunk 
 	if err != nil {
 		return Reply{}, err
 	}
-	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
+	reply, err := withWriteSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		// Admission depends on the stored size, which only the server knows.
 		writeSchema := *schema
 		writeSchema.Options.VarMaxChunkBytes = maxSectionedVariableBytes
@@ -223,7 +223,7 @@ func setChunkRaw(ctx context.Context, s session, table string, cx, cy int64, for
 	if form == nil {
 		return Reply{}, requestErrorf(command, "the chunk form is nil")
 	}
-	return withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
+	return withWriteSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		limit, err := chunkFormLimit(schema)
 		if err != nil {
 			return Reply{}, err
@@ -565,7 +565,7 @@ func setChunkColumns(ctx context.Context, s session, table string, x, y int64, c
 	if err := checkNames(command, "column", columns...); err != nil {
 		return Reply{}, err
 	}
-	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
+	reply, err := withWriteSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		if _, err := formColumns(schema, columns); err != nil {
 			return Reply{}, &staleSchemaError{err: err, local: true}
 		}
@@ -623,7 +623,7 @@ func setChunkMetadata(ctx context.Context, s session, table string, x, y int64, 
 	if err := checkNames(command, "chunk column", names...); err != nil {
 		return Reply{}, err
 	}
-	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
+	reply, err := withWriteSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
 		var statement strings.Builder
 		statement.WriteString("SET CHUNK " + coordinatePoint(x, y, z...) + " IN " + name + " META ")
 		parameters := make([][]byte, 0, len(names))
@@ -755,20 +755,16 @@ func setChunkBlocks[E chunkBlockEdit](ctx context.Context, s session, table, poi
 	if err != nil {
 		return Reply{}, err
 	}
-	ctx, err = pinSession(ctx, s)
-	if err != nil {
-		return Reply{}, err
-	}
-	info, err := s.areaInfo(ctx)
-	if err != nil {
-		return Reply{}, err
-	}
-	reply, err := withSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
+	reply, err := withWriteSchema(ctx, s, name, func(ctx context.Context, schema *Schema) (Reply, error) {
+		info, err := s.areaInfo(ctx)
+		if err != nil {
+			return Reply{}, err
+		}
 		statement, params, err := chunkBlockRequest(info, schema, name, point, edits, clause)
 		if err != nil {
 			return Reply{}, err
 		}
-		reply, err := s.call(ctx, statement, params)
+		reply, err := sendWrite(ctx, s, statement, params, clause)
 		if isStaleInvalidArgument(err) {
 			return Reply{}, &staleSchemaError{err: err}
 		}
@@ -865,7 +861,7 @@ func chunkBlockRequest[E chunkBlockEdit](info *ServerInfo, schema *Schema, table
 		}
 	}
 
-	params := make([][]byte, len(assignments), len(assignments)+2)
+	params := make([][]byte, len(assignments), len(assignments)+3)
 	line, params := appendWriteMetadata(statement.String()+clause.text, params, clause)
 	if err := checkLimits(info, command, line, params); err != nil {
 		return "", nil, err

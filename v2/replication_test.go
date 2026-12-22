@@ -82,6 +82,51 @@ func TestReplicationGroupStates(t *testing.T) {
 	}
 }
 
+func TestReplicationGroupElectionFields(t *testing.T) {
+	bulk, number := testfixture.RespBulk, testfixture.RespInt
+	member := func(id string) string {
+		return testfixture.RespMap("member_id", bulk(id), "endpoint", bulk("chunks://"+id+".example:4242/"), "peer_user", bulk("peer_"+id))
+	}
+	show := func(writes, elections bool, extra ...string) string {
+		return testfixture.RespMap(append([]string{"state", bulk("bootstrapped"), "writes_fenced", testfixture.RespBool(writes),
+			"elections_fenced", testfixture.RespBool(elections), "group_id", bulk(testPeer.GroupID), "member_id", bulk("a"),
+			"genesis", bulk(testPeer.Genesis), "roster_digest", bulk(testPeer.RosterDigest)}, extra...)...)
+	}
+	election := []string{"term", number(8), "role", bulk("leader"), "leader_id", bulk("a"), "leader_endpoint", bulk("chunks://a.example:4242/")}
+	log := []string{"voted_for", bulk("a"), "last_term", number(8), "last_index", number(12), "applied_index", number(10),
+		"commit_term", number(7), "commit_index", number(11), "voters", testfixture.RespArray(member("a"), member("b")),
+		"incoming_voters", testfixture.RespArray(member("a"), member("b"), member("c")), "learners", testfixture.RespArray(member("d"))}
+	parse := func(command, reply string) (ReplicationGroup, error) {
+		return parseReplicationGroup(command, fakeserver.ReadOne(t, reply))
+	}
+	g, err := parse(showGroup, show(false, false, append(election, log...)...))
+	if err != nil || g.Role != "leader" || g.Term != 8 || g.LeaderID != "a" || g.LeaderEndpoint != "chunks://a.example:4242/" ||
+		g.VotedFor != "a" || *g.Last != (ReplicationPosition{8, 12}) || g.AppliedIndex != 10 || *g.Committed != (ReplicationPosition{7, 11}) ||
+		len(g.Voters) != 2 || len(g.IncomingVoters) != 3 || len(g.Learners) != 1 || g.Learners[0].MemberID != "d" {
+		t.Fatal(g, err)
+	}
+	if g, err = parse("HELLO", show(false, false, election...)); err != nil || g.Term != 8 || g.Voters != nil || g.Last != nil {
+		t.Fatal(g, err)
+	}
+	// A persisted term without elections has no role.
+	if g, err = parse(showGroup, show(true, true, "term", number(3), "voters", testfixture.RespArray(member("a")))); err != nil || g.Term != 3 || g.Role != "" {
+		t.Fatal(g, err)
+	}
+	for name, bad := range map[string]string{
+		"open fence without role": show(false, false),
+		"role without term":       show(true, false, election[2:]...),
+		"unknown role":            show(true, false, "term", number(8), "role", bulk("primary"), "leader_id", bulk(""), "leader_endpoint", bulk("")),
+		"missing leader":          show(true, false, "term", number(8), "role", bulk("follower")),
+		"follower admits writes":  show(false, false, "term", number(8), "role", bulk("follower"), "leader_id", bulk(""), "leader_endpoint", bulk("")),
+		"negative term":           show(true, false, append([]string{"term", number(-1)}, election[2:]...)...),
+		"repeated field":          show(false, false, append(election, "term", number(9))...),
+	} {
+		if _, err := parse("HELLO", bad); !errors.Is(err, ErrProtocol) {
+			t.Fatal(name, err)
+		}
+	}
+}
+
 func TestReplicationPeerIsSeparateFromPoolLease(t *testing.T) {
 	cert, ca := testfixture.EcdsaCertificate(t)
 	login := &fakeserver.Login{User: "peer", Password: "secret", Certificate: cert.Certificate[0], Hello: func(sig string) string {

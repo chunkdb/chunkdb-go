@@ -54,7 +54,7 @@ func replyKeyIs(reply Reply, key string) bool {
 
 // Do runs [Client.Do] on a leased client.
 func (p *Pool) Do(ctx context.Context, statement string, params ...[]byte) (Reply, error) {
-	if err := checkOneShot(statement); err != nil {
+	if err := checkOneShot(statement, p.group != nil); err != nil {
 		return Reply{}, err
 	}
 	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (Reply, error) {
@@ -64,7 +64,8 @@ func (p *Pool) Do(ctx context.Context, statement string, params ...[]byte) (Repl
 
 // Ping runs [Client.Ping] on a leased client.
 func (p *Pool) Ping(ctx context.Context) error {
-	return p.WithClient(ctx, func(ctx context.Context, c *Client) error { return c.Ping(ctx) })
+	_, err := withPooledClient(ctx, p, func(ctx context.Context, c *Client) (struct{}, error) { return struct{}{}, c.Ping(ctx) })
+	return err
 }
 
 // Do sends one CQL statement with encoded parameters and returns its decoded reply.
@@ -75,19 +76,20 @@ func (p *Pool) Ping(ctx context.Context) error {
 // Use [Client.Transaction] for transactions, [Client.Watch] and its variants
 // for subscriptions, and [Client.OpenReplicationPeer] for peer commands.
 // Do rejects these connection-bound commands, including on a leased client.
+// In a managed group it also rejects HELLO, AUTH and every REPLICATION statement.
 //
 // BACKUP TO paths refer to the server's filesystem. Use [Client.BackupStream]
 // for BACKUP STREAM.
 // Table statements invalidate the affected cached schemas, including renames,
 // swaps, restores and table changes inside MIGRATE.
 func (c *Client) Do(ctx context.Context, statement string, params ...[]byte) (Reply, error) {
-	if err := checkOneShot(statement); err != nil {
+	if err := checkOneShot(statement, c.opts.group != nil); err != nil {
 		return Reply{}, err
 	}
 	return c.schemaStatement(ctx, statement, params, tableStatementTargets(statement)...)
 }
 
-func checkOneShot(statement string) error {
+func checkOneShot(statement string, managed bool) error {
 	verb := strings.ToUpper(routing.TakeToken(&statement))
 	switch verb {
 	case "BEGIN", "COMMIT", "ROLLBACK":
@@ -98,6 +100,13 @@ func checkOneShot(statement string) error {
 		switch object := strings.ToUpper(routing.TakeToken(&statement)); object {
 		case "HELLO", "FETCH":
 			return requestErrorf(verb+" "+object, "use OpenReplicationPeer for a dedicated peer connection")
+		}
+		if managed {
+			return requestErrorf(verb, "peer statements cannot use a managed group connection")
+		}
+	case "HELLO", "AUTH":
+		if managed {
+			return requestErrorf(verb, "a managed group connection owns its login")
 		}
 	}
 	return nil
@@ -154,7 +163,7 @@ func (c *Client) tableName(command, table string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(c.opts.addresses) != 0 && table != c.opts.table {
+	if c.opts.group == nil && len(c.opts.addresses) != 0 && table != c.opts.table {
 		return "", requestErrorf(command, "this address list resolves the primary for table %s; use a client configured for %s", c.opts.table, table)
 	}
 	return table, nil

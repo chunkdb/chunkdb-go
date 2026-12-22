@@ -35,6 +35,7 @@ import (
 var documentationExampleNames = map[string]bool{
 	"ExampleClient_SetBlock":           true,
 	"ExampleClient_SetBlock_condition": true,
+	"ExampleClient_SetBlock_requestID": true,
 	"ExampleClient_GetBlocksWhere":     true,
 	"ExampleClient_GetChunk":           true,
 	"ExampleClient_Transaction":        true,
@@ -128,6 +129,9 @@ func TestIntegrationDocumentationExamples(t *testing.T) {
 				defer cancel()
 				client := testclient.Connect(t, server, nil)
 				t.Logf("server: %s; protocol: %d", client.ServerInfo().ServerVersion, client.ServerInfo().Protocol)
+				if name == "ExampleClient_SetBlock_requestID" && !client.ServerInfo().Supports("request_ids") {
+					t.Skip("the server has no request IDs")
+				}
 				if err := client.CreateTable(ctx, "world_go", chunkdb.TableSpec{
 					Columns:    []chunkdb.ColumnDef{{Name: "tile", Type: chunkdb.TypeUint(8)}, {Name: "label", Type: chunkdb.TypeText(16)}},
 					ChunkWidth: 2, ChunkHeight: 2,

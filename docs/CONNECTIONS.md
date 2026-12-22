@@ -45,9 +45,48 @@ Use TLS over an untrusted network because authentication does not encrypt subseq
 
 Use `Options.SessionOptions` to request HELLO options. Set `"default_tag": []byte("import-42")` to give writes a default tag, or `"block_value_lookup": true` to require explicit scan permission for large filtered GET BLOCKS rectangles. Inspect `ServerInfo().Options` for applied values and `ServerInfo().NotApplied` for declined options. See [Write tags](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/write-tags.md) and [Secondary indexes](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/secondary-indexes.md).
 
+## Managed replication groups
+
+Set `Options.Group` to `&chunkdb.GroupOptions{}` to discover a managed group from one or more `Addresses` or a comma-separated `chunks://` URI. A default table is optional. The same client can access multiple tables. Use verified TLS and a SCRAM login valid on all members. Set `GroupOptions.ID` to the expected group ID to check the first seed as well.
+
+The client checks `quorum_failover` and the nested `replication.group` in each authenticated HELLO. It pins the group ID, genesis and bootstrap roster digest across reconnects, pool leases and watches. With MONITOR or ADMIN on `*`, it learns endpoints from the voters, incoming voters and learners in `SHOW REPLICATION GROUP`. Without that grant it can use the seeds and the leader hint. Each discovered endpoint must authenticate as the expected member. `ServerInfo().ReplicationGroup` shows the selected member, election role, term and fences at login. The outer `ReplicationRole` and `ReadOnly` describe local table access.
+
+`Connect` opens the read route. Set `GroupOptions.ReadPreference` for reads, including `GetBlock`, `Describe`, `SHOW` and `TxReadOnly()`. Replica reads can lag acknowledged writes.
+
+| Preference | Read route |
+|---|---|
+| `ReadLeader` (default) | Serving leader |
+| `ReadFollower` | Follower or learner only |
+| `ReadPreferFollower` | Follower or learner, then the serving leader |
+| `ReadAny` | First eligible member, including a bootstrapped read-only server without election fields |
+
+Writes, read-write transactions and watches require a leader in the highest observed term with both fences clear. Group membership changes can be available while the server still refuses application writes with `replication_fenced`. See the [group protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md).
+
+After a disconnect the next operation rediscovers the route. Reconnect waits 50 ms after a dropped connection or leadership refusal. Discovery makes up to three passes with 50 ms and 100 ms between them. While a member that can take part in an election still answers, it makes up to eight passes with doubling waits of at most 800 ms, about three seconds of waiting. Use a context deadline to bound the entire operation.
+
+| Reply to a write | Client |
+|---|---|
+| `INVALID_ARGUMENT` with `not_leader`, `stale_term` or `no_quorum` | The write was not applied. The client finds the leader again and repeats a standalone statement once. A second refusal is returned. |
+| Other `INVALID_ARGUMENT` reasons, including `replication_fenced` and `membership_pending` | Returned without another attempt. |
+| `OUTCOME_UNKNOWN`, or a lost connection or deadline after sending | Returned with `RetryClass` `unknown_outcome` and never repeated, unless the write has [an ID and allows repeats](REQUEST_IDS.md). The write may have applied or may still apply. |
+
+For `not_leader`, `Error.Metadata.LeaderID` and `LeaderEndpoint` hold the leader named by the server, or are empty. After an unknown outcome, check the data on the leader with a read-write `Transaction` or a client using `ReadLeader`. A follower can lag. `Metadata.Stage` and `Metadata.Reason` tell which step was not confirmed. While the outcome is pending, an absent write can still appear later, so repeat only a write that is safe to apply twice.
+
+`Pool.WithClient` pins reads and writes to one leader session for the callback. Transactions stay on their original socket. There a leadership refusal ends the session and returns the error to the caller. Use the transaction and watch methods for connection-bound operations. Numeric version guards, connection controls and manual promotion require a direct client.
+
+A managed watch can reconnect to the same member using the resume rules below. If discovery selects another member, `Next` returns `ErrConnection` before subscribing there. Close the old watch and reopen from the last processed position. Handle a resync by rebuilding the baseline.
+
+### Inspect membership and open peer sessions
+
+With MONITOR or ADMIN on `*`, call `client.ShowReplicationGroup(ctx)` or its pool equivalent. It works on any server and reports that server's state: `standalone`, `bootstrap_required` or `bootstrapped`. In a managed group the read preference selects the server. The result has both fences, the term, role and leader hint, and the `Voters`, `IncomingVoters` and `Learners` rosters. `Role` is empty before the member takes part in elections. `Committed` and `Last` are nil when the server omits them. A term and index of zero denote genesis. `Mode` is `synchronous` when the leader also takes writes to tables. SHOW then reports `DurableIndex`, `AppliedDurableIndex` and, on the leader, the `Progress` of each other member.
+
+With ADMIN on `*`, `AddReplicationGroupMember(ctx, id)` and `RemoveReplicationGroupMember(ctx, id)` change the voters on the leader. After `OUTCOME_UNKNOWN`, check the committed roster on the serving leader before another change. A removed member cannot return.
+
+For peer access, configure a direct client with verified TLS, a peer user and channel binding. Pass the group ID, sending member ID, expected receiver ID, genesis and roster digest in `ReplicationPeerOptions` to `client.OpenReplicationPeer`. The client verifies the receiver and opens a separate session that you must close. Check `peer.CanFetch()` before calling `peer.Fetch(ctx, preceding, offset)`. It returns the raw [fetch reply](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#fetch-committed-log-entries). Read all fragments on that session. After a disconnect, open a new peer and resume from a verified position.
+
 ## Connect to several addresses
 
-Use a comma-separated authority and select the table whose primary the client should find.
+For manual promotion, leave `Options.Group` nil. Use a comma-separated authority and select the table whose primary the client should find.
 
 ```text
 chunks://app:password@db-a.example:4242,db-b.example,[2001:db8::1]:5151/terrain
@@ -86,7 +125,7 @@ Use `Watch.Rejoin` on the original socket after a rebalance. After a disconnect,
 - Both default to five seconds; negative values leave deadlines to the context.
 - The server applies its own `--client-io-timeout-ms` limits. An incomplete parameter frame can receive `CodeProtocol` with reason `parameter_timeout` before closure. A stalled reply can close the connection partway through a response, including during a backup stream.
 - A Client supports concurrent use; PipelineDepth defaults to one request at a time.
-- Failed requests are never replayed; the next ordinary request reconnects after transport failure.
+- After a transport failure the next ordinary request reconnects. The failed request is never replayed, except a write with [an ID](REQUEST_IDS.md) that allows it.
 - Cancelling an in-flight request with no committed reply closes the connection. A reply the reader has committed takes precedence over a write failure or deadline.
 - A request whose connection is lost, or whose deadline or context ends, after it was sent fails with `ErrConnection`, `ErrTLS` or `ErrTimeout` and `Error.RetryClass` `unknown_outcome`: it may have applied, so check before repeating it.
 - Inside a transaction only COMMIT fails that way; the server rolls back the statements before it when the connection closes.
@@ -180,11 +219,11 @@ Control an in-flight request from a separate client connection; pooled controls 
 `RATE_LIMITED` names `max_connections`, `statements_per_sec` or `auth_ban` (repeated failed logins from the address) in its reason and includes `retry_after_ms`.
 
 `Error.ServerKeys` preserves structured keys, including unknown keys and opaque malformed escapes.
-`Error.Metadata.LoginReason` gives the underlying diagnosis for `auth_failure_limit`. `SlotReason` gives the known loss cause for `slot_watch_failed`.
+`Error.Metadata.LoginReason` gives the underlying diagnosis for `auth_failure_limit`. `SlotReason` gives the known loss cause for `slot_watch_failed`, such as `ReasonSlotDropped` for a slot dropped during its watch. `IsReason(err, reason)` checks both fields.
 `Error.Metadata` exposes checked numeric fields; `Error.RetryClass` depends only on ServerCode, except `unknown_outcome` on a lost reply.
 The classes are `reread`, `rerun`, `backoff`, `unknown_outcome`, and `fatal`.
 `CodeDiskFull` has class `backoff`. For `min_free_disk`, metadata reports `Available` and `Limit`. For `max_disk_bytes`, it reports `Table`, `Used` and `Limit`. Both limits refuse the request before changes. A filesystem refusal has reason `disk_full`. For a catalog change, this can follow publication, so check the catalog before retrying. A failed durability barrier can return `CodeOutcomeUnknown` with `Metadata.Stage` set to `barrier_sync` and the affected `Metadata.Table` when supplied.
-Unknown codes are fatal; never replay a write blindly after `OUTCOME_UNKNOWN`.
+Unknown codes are fatal; never replay a write without [an ID](REQUEST_IDS.md) blindly after `OUTCOME_UNKNOWN`.
 
 `Client.Do` and `Pool.Do` reject transaction controls, WATCH, ACK, UNWATCH and replication peer commands, including inside `WithClient`. Use `Transaction`, the watch methods or `OpenReplicationPeer` for these sessions.
 `Do` requires one parameter frame per lexical `$digits` occurrence outside quoted text.
@@ -196,11 +235,5 @@ Valid unique contiguous parameters still bind by numeric index, including when `
 ```go
 gob.RegisterName("github.com/chunkdb/chunkdb-go/v2.Reply", chunkdb.Reply{})
 ```
-
-## Managed replication
-
-`ServerInfo().ReplicationGroup` contains the optional membership summary from login. With MONITOR or ADMIN on `*`, call `client.ShowReplicationGroup(ctx)` or its pool equivalent for local state, fences and voters. The state can be `standalone`, `bootstrap_required` or `bootstrapped`. A nil `Committed` means the server omitted its fetch position. A reported term and index of zero denote genesis. Both fields are exact `uint64` values. Raw `SHOW REPLICATION GROUP` also works through `Do`.
-
-For peer access, configure a direct client with verified TLS, a peer user and channel binding. Pass the group ID, sending member ID, expected receiver ID, genesis and roster digest in `ReplicationPeerOptions` to `client.OpenReplicationPeer`. The client verifies the receiver and opens a separate session that you must close. Check `peer.CanFetch()` before calling `peer.Fetch(ctx, preceding, offset)`. It returns the raw [fetch reply](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#fetch-committed-log-entries). Read all fragments on that session. After a disconnect, open a new peer and resume from a verified position.
 
 For `ReplyKind` or `MapEntry` values stored in interfaces, use the same import path with the corresponding type name.

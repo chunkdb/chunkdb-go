@@ -82,6 +82,7 @@ See [Backup](https://github.com/chunkdb/chunkdb/blob/main/docs/BACKUP.md) for ve
 
 `RestoreTable(ctx, backup, table, RestoreOptions{As: name})` restores a table under a new name and returns its epoch and parent position.
 A missing backup under the server's `--backup-dir` returns `CodeInvalidArgument` with the backup name in the diagnostic.
+A backup can hold transactions that changed this table together with others. The restore then fails with `ReasonSplitTransactions`. Restore the whole backup, or set `AllowSplit: true` to restore this table's part. `RestoreResult.SplitTransactions` lists the affected transactions.
 Restore never replaces a table; `SwapTables(ctx, a, b)` then exchanges the two names atomically.
 
 ## Table maintenance
@@ -101,9 +102,17 @@ Use the [catalog replay guide](CATALOG.md#replay-a-catalog-on-a-receiver) to for
 
 Create an empty follower with the primary’s schema and `TableSpec.FollowerEpoch` set to the primary’s epoch. `Schema.Follower` reports this state. The primary and its follower live on different servers. The follower rejects local data writes. Authenticated clients need REPLICATION to create a follower table or send APPLY.
 
-`Apply(ctx, push)` sends the RESP3 bytes of one replication or progress push and returns `ApplyApplied` or `ApplySkipped`. Use `ReplicationEvent.ApplyBytes()` to encode a commit received from a [replication watch](CHANGE_FEED.md#replication-watch). An applied replication commit preserves the primary’s revision, versions and commit time and is durable when APPLY replies. Use `ApplyProgress` with a `Position` to advance the in-memory frontier. After restart, it resumes at the last durable commit. See [APPLY](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/apply.md) for the wire payload and required rights.
+`Apply(ctx, push)` sends the RESP3 bytes of one push and returns `ApplyApplied` or `ApplySkipped`. Use `ApplyBytes()` to encode an event received from a [replication watch](CHANGE_FEED.md#replication-watch). An applied replication commit preserves the primary’s revision, versions and commit time and is durable when APPLY replies. Use `ApplyProgress` with a `Position` to advance the in-memory frontier. After restart, it resumes at the last durable commit. See [APPLY](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/apply.md) for the wire payload and required rights.
 
-Stop table replay at a stream gap or a `schema`, `collect` or `compact` push. Table APPLY rejects those pushes. Forwarding a later commit or progress can advance the receiver past a change it never applied. Re-establish a consistent table state before continuing. Catalog replay only maintains topology and cannot repair missing table changes.
+Send the pushes of a table in stream order. A server with the `replication_apply_maintenance` capability also takes `schema`, `collect` and `compact` pushes. Without it `Apply` returns an error before sending them, and you must stop there. `ReplicationSchemaEvent.ApplyBytes()` is nil when the primary does not send its schema history. Stop at a stream gap or any push you cannot apply. Forwarding a later commit or progress can advance the receiver past a change it never applied. Re-establish a consistent table state before continuing.
+
+A transaction over several tables sends one push per table. Collect the push of each table in `ReplicationEvent.TxnTables` and send them together, in any order:
+
+```go
+outcome, err := follower.ApplyGroup(ctx, terrain.ApplyBytes(), entities.ApplyBytes())
+```
+
+All the followers take their revisions together or none does. `ReasonGroupIncomplete` means that you left out a table the receiver holds. `ApplyGroup` needs the `replication_apply_group` capability, and `replication_apply_tables` for several tables. Catalog replay only maintains topology and cannot repair missing table changes.
 
 Fence the former primary and stop incoming replication before calling `PromoteTable(ctx, table)` on a direct connection to the follower. The result gives the writable table's new `Epoch` and the previously applied `Parent` position. Refresh any saved version tokens before issuing a conditional write. If promotion reports `OUTCOME_UNKNOWN`, recover the table and inspect its role and epoch before attempting promotion again. See [Manual promotion](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/tables/manual-promotion.md).
 

@@ -2,6 +2,7 @@ package chunkdb_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -43,6 +44,34 @@ func ExampleClient_SetBlock() {
 	}
 	fmt.Println("conditional write: applied")
 	// docs:end ExampleClient_SetBlock
+}
+
+// ExampleClient_SetBlock_requestID is checked against docs/REQUEST_IDS.md by the integration runner.
+func ExampleClient_SetBlock_requestID() {
+	ctx, client, close := documentationClient()
+	defer close()
+	// docs:begin ExampleClient_SetBlock_requestID
+	id := chunkdb.NewRequestID()
+	write := func() (uint64, error) {
+		return client.SetBlock(ctx, "world_go", 0, 0, chunkdb.Record{"tile": 3},
+			chunkdb.WithID(id), chunkdb.WithIDRetries(5))
+	}
+	first, err := write()
+	if err != nil {
+		log.Fatal(err)
+	}
+	// The same request with the same ID writes nothing more.
+	again, err := write()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("same version:", again == first)
+	status, err := client.ShowCommit(ctx, id)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("durability:", status.Durability)
+	// docs:end ExampleClient_SetBlock_requestID
 }
 
 // ExampleClient_GetBlocksWhere is checked against docs/DATA.md by the integration runner.
@@ -270,6 +299,47 @@ func ExampleConnect() {
 	// docs:end ExampleConnect
 }
 
+// This example writes to a managed group and reads from a follower, using the
+// seed addresses and credentials in a chunks:// URI. A write with an unknown
+// outcome is checked on the leader before the program decides what to do.
+func ExampleConnect_managedGroup() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, err := chunkdb.Connect(ctx, chunkdb.Options{
+		URI: os.Getenv("CHUNKDB_URI"),
+		Group: &chunkdb.GroupOptions{
+			ID:             os.Getenv("CHUNKDB_GROUP_ID"),
+			ReadPreference: chunkdb.ReadPreferFollower,
+		},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	_, err = client.SetBlock(ctx, "world_go", 0, 0, chunkdb.Record{"id": 42})
+	var failure *chunkdb.Error
+	if errors.As(err, &failure) && failure.RetryClass == chunkdb.RetryUnknownOutcome {
+		// A read-write transaction reads from the leader.
+		_, err = client.Transaction(ctx, func(tx *chunkdb.Tx) error {
+			block, err := tx.GetBlock(ctx, "world_go", 0, 0)
+			fmt.Println("write not confirmed, the leader has", block)
+			return err
+		})
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// This read can come from a follower and lag behind the write.
+	block, err := client.GetBlock(ctx, "world_go", 0, 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+	group := client.ServerInfo().ReplicationGroup
+	fmt.Println(group.MemberID, group.Role, group.Term, block)
+}
+
 // ExampleConnectPool is checked against docs/CONNECTIONS.md by the integration runner.
 func ExampleConnectPool() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -396,6 +466,7 @@ func ExampleClient_FlushWAL() {
 var documentationExamples = map[string]func(){
 	"ExampleClient_SetBlock":           ExampleClient_SetBlock,
 	"ExampleClient_SetBlock_condition": ExampleClient_SetBlock_condition,
+	"ExampleClient_SetBlock_requestID": ExampleClient_SetBlock_requestID,
 	"ExampleClient_GetBlocksWhere":     ExampleClient_GetBlocksWhere,
 	"ExampleClient_GetChunk":           ExampleClient_GetChunk,
 	"ExampleClient_Transaction":        ExampleClient_Transaction,

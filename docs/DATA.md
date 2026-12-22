@@ -240,6 +240,34 @@ Typed area methods admit at most 4194304 combined block-column and chunk-metadat
 Select fewer columns or request smaller pages when this limit is exceeded.
 Use `Do` with a bounded GET AREA page to retain checked raw forms without dense typed decoding.
 
+## Write an area
+
+`SetArea` updates and `DeleteArea` deletes the blocks of an area, a ball of chunks or a block range in one commit. A failure leaves every block unchanged.
+
+```go
+result, err := client.SetArea(ctx, "world_go",
+	chunkdb.ChunkSelector{Blocks: &chunkdb.BlockRange{X0: 0, Y0: 0, X1: 3, Y1: 0}},
+	chunkdb.Record{"tile": chunkdb.Expr("tile + $2")},
+	chunkdb.AreaWriteOptions{
+		Where:     chunkdb.Where("tile < $1", chunkdb.Arg{Column: "tile", Value: 10}),
+		Args:      []chunkdb.Arg{{Column: "tile", Value: 1}},
+		Returning: &chunkdb.Returning{Columns: []string{"tile"}},
+	})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(result.Chunks, result.Blocks, len(result.Rows))
+```
+
+- Without `Where`, SET updates the blocks that are present. With it, SET also creates a block at each absent position where the condition is true. Start the condition with `EXISTS AND` to keep to present blocks.
+- The parameters of `Where` come first, and `Args` continues their numbering for `Expr` values.
+- `Versions` lists each changed chunk with its new version. It is nil inside a transaction.
+- `SetChunks(ctx, table, []chunkdb.ChunkWrite{...})` replaces whole chunks together. Each `ChunkWrite` takes its own `IfVersion` or `IfAbsent`. If one condition fails, nothing is written and `Metadata.Chunk` names the chunk.
+- These writes need the `area_writes` capability and are always synced. The selection must fit `Limits.MaxAreaChunks` and `Limits.TxnMaxWrittenChunks`.
+- To repeat such a write after a lost reply, run it in a transaction with [an ID](REQUEST_IDS.md#transactions).
+
+See the server's [area writes](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/area-writes.md) for expressions and limits.
+
 ## Aggregates
 
 ```go

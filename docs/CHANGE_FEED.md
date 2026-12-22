@@ -89,13 +89,13 @@ Set `WatchOptions.Channels` to receive mutations whose commits publish to any li
 
 A matching mutation keeps its message and the data selected by the other watch filters. An area filter drops the message when the change has no data in its areas. Without an area, a matching message can arrive from an unchanged write. Skipped mutations can still advance progress. Replacing areas keeps the channel filter.
 
-`ChangeEvent` exposes `Tag`, `Txn`, and `ChunkChanges` for chunk-column rows. `ChunksEvent` carries raw forms or nil deletion forms. Both expose published channel and payload pairs in `Messages`. The current server emits null for `txn`. A tag can be null, empty, or nonempty binary data.
+`ChangeEvent` exposes `Tag`, `Txn`, and `ChunkChanges` for chunk-column rows. `ChunksEvent` carries raw forms or nil deletion forms. Both expose published channel and payload pairs in `Messages`. `Txn` is set for a transaction that wrote several tables, and `TxnTables` lists every table it changed with its epoch. Each table's push arrives on that table's own watch with the same `Txn`, so you hold the whole transaction once you have the push of each listed epoch. A filtered watch can skip one. A tag can be null, empty, or nonempty binary data.
 
-On the wire, a commit that publishes a message appends `messages` as an array of `[channel, payload]` pairs. The two mutation pushes then have these fields.
+On the wire, a commit that publishes a message appends `messages` as an array of `[channel, payload]` pairs. A transaction over several tables appends `messages`, possibly empty, and `txn_tables`. The two mutation pushes then have these fields.
 
 ```text
-[change, epoch, revision, commit_time_ms, user, schema_version, blocks, tag, txn, chunk_changes, messages]
-[chunks, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, messages]
+[change, epoch, revision, commit_time_ms, user, schema_version, blocks, tag, txn, chunk_changes, messages, txn_tables]
+[chunks, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, messages, txn_tables]
 ```
 
 A fully written ChunksEvent returned by Next is ACK-eligible like a ChangeEvent.
@@ -105,16 +105,16 @@ Schema, resync and unknown events never raise that ceiling.
 
 ## Replication watch
 
-`client.WatchReplication(ctx, table, after)` opens a dedicated stream for one table. Pass a saved `*Position` to resume or `nil` to start at the server's current capture position. The server must advertise `replication_watch`. Authenticated callers need REPLICATION on `*`. Multi-address discovery also requires READ on the table, MONITOR on `*`, or ADMIN on `*`.
+`client.WatchReplication(ctx, table, after)` opens a dedicated stream for one table. Pass a saved `*Position` to resume or `nil` to start at the server's current capture position. The server must advertise `replication_watch`. Authenticated callers need REPLICATION on `*`. Table-primary discovery also requires READ on the table, MONITOR on `*`, or ADMIN on `*`. In a [managed group](CONNECTIONS.md#managed-replication-groups), watches open on the leader and can resume automatically only on that member.
 
-- `ReplicationEvent` carries one commit. Each chunk has either a whole form or block and chunk-column rows. Values are CQL parameter bytes in schema order. A nil row is absent and a nil value within a row is NULL. Empty bytes remain distinct from NULL.
+- `ReplicationEvent` carries one commit. Each chunk has either a whole form or block and chunk-column rows. Values are CQL parameter bytes in schema order. A nil row is absent and a nil value within a row is NULL. Empty bytes remain distinct from NULL. `Tag` is the commit's write tag. `Txn` and `TxnTables` are set for a transaction that wrote several tables.
 - `ReplicationSchemaEvent` includes the columns, checks and ordered steps that produced the schema version. `ReplicationCollectEvent` reports collected chunk versions. `ReplicationCompactEvent.Before` is the exclusive bound for compacted tombstones.
 - `ProgressEvent` advances the stream position. On `ResyncEvent`, rebuild the mirror from a fresh copy because the requested position is outside retained history.
 
-The current single-table replication commit has the wire shape below. Its last three fields carry null.
+A replication commit has the wire shape below. `tag`, `txn` and `txn_tables` are null when the commit has none.
 
 ```text
 [replication, epoch, revision, commit_time_ms, user, schema_version, chunks, tag, txn, txn_tables]
 ```
 
-Start capture before taking your initial backup so the server can retain changes around its cut. For a compatible follower, pass `event.ApplyBytes()` from a `ReplicationEvent` to `Apply`, and pass a progress position to `ApplyProgress`. Schema, collection and compaction events need separate handling because APPLY accepts only commit and progress pushes. See the [server replication reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/watch-replication.md).
+Start capture before taking your initial backup so the server can retain changes around its cut. Every event except `ResyncEvent` implements `ReplicationPush`: send its `ApplyBytes()` to a follower as described in [Followers](OPERATIONS.md#followers). See the [server replication reference](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/watch-replication.md).

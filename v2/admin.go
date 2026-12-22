@@ -2,6 +2,7 @@ package chunkdb
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -23,7 +24,8 @@ import (
 
 // FlushWAL runs [Client.FlushWAL] on a leased client.
 func (p *Pool) FlushWAL(ctx context.Context) error {
-	return p.WithClient(ctx, func(ctx context.Context, c *Client) error { return c.FlushWAL(ctx) })
+	_, err := withPooledClient(ctx, p, func(ctx context.Context, c *Client) (struct{}, error) { return struct{}{}, c.FlushWAL(ctx) })
+	return err
 }
 
 // Metrics runs [Client.Metrics] on a leased client.
@@ -591,6 +593,10 @@ func (c *Client) BackupWithOptions(ctx context.Context, destination string, opts
 type RestoreOptions struct {
 	// As names the restored table; empty keeps the backed-up name.
 	As string
+	// AllowSplit restores the table even when the backup holds transactions
+	// that changed it together with other tables. Without it the server
+	// refuses such a restore with [ReasonSplitTransactions].
+	AllowSplit bool
 }
 
 // RestoreResult is the reply of RESTORE TABLE.
@@ -600,6 +606,9 @@ type RestoreResult struct {
 	// Parent is the backed-up epoch and the revision the restored table forks from.
 	Parent       Position
 	Files, Bytes uint64
+	// SplitTransactions lists the transactions of which only this table's part
+	// was restored. It is nil unless AllowSplit let any through.
+	SplitTransactions []uint64
 }
 
 func parseRestore(reply Reply) (RestoreResult, error) {
@@ -617,6 +626,18 @@ func parseRestore(reply Reply) (RestoreResult, error) {
 	for key, target := range map[string]*uint64{"fork_revision": &result.Parent.Revision, "files": &result.Files, "bytes": &result.Bytes} {
 		if *target, err = fieldUint64(command, fields, key); err != nil {
 			return RestoreResult{}, err
+		}
+	}
+	if split, ok := fields["split_transactions"]; ok {
+		if split.Kind != ReplyArray {
+			return RestoreResult{}, protocolErrorf(command, "invalid split_transactions")
+		}
+		for _, item := range split.Array {
+			txn, ok := item.Uint64()
+			if !ok {
+				return RestoreResult{}, protocolErrorf(command, "invalid split_transactions")
+			}
+			result.SplitTransactions = append(result.SplitTransactions, txn)
 		}
 	}
 	return result, nil
@@ -643,6 +664,9 @@ func (c *Client) RestoreTable(ctx context.Context, backup, table string, opts Re
 		}
 		statement += " AS " + opts.As
 		target = opts.As
+	}
+	if opts.AllowSplit {
+		statement += " ALLOW SPLIT"
 	}
 	reply, err := c.schemaStatement(ctx, statement, nil, target)
 	if err != nil {
@@ -733,7 +757,7 @@ func (c *Client) BackupStream(ctx context.Context, dst io.Writer) (BackupResult,
 	defer stage.Close()
 
 	dedicated := c.copyOptions()
-	cn, err := dedicated.dial(ctx, true)
+	cn, err := dedicated.dial(ctx, true, ReadLeader)
 	if err != nil {
 		return BackupResult{}, err
 	}
@@ -793,7 +817,7 @@ func (p *Pool) BackupStream(ctx context.Context, dst io.Writer) (BackupResult, e
 	if closed {
 		return BackupResult{}, closedError(backupStreamCommand)
 	}
-	c, err := NewClient(p.clientOpts)
+	c, err := p.dedicatedClient()
 	if err != nil {
 		return BackupResult{}, err
 	}
@@ -1092,15 +1116,110 @@ const (
 	ApplySkipped ApplyResult = "skipped"
 )
 
-// Apply sends a single RESP3 replication or progress push to the follower
-// selected by its epoch. A replication commit is durable when APPLY answers.
-// Retrying a revision already reached by the follower returns ApplySkipped.
+// ReplicationPush is an event of [Client.WatchReplication] that can be sent to
+// a follower: a [*ReplicationEvent], [*ReplicationSchemaEvent],
+// [*ReplicationCollectEvent], [*ReplicationCompactEvent] or [*ProgressEvent].
+type ReplicationPush interface {
+	Event
+	// ApplyBytes encodes the push for [Client.Apply]. It is nil when the
+	// server's push lacks what a follower needs.
+	ApplyBytes() []byte
+}
+
+// Apply sends a single RESP3 replication, schema, collect, compact or progress
+// push to the follower selected by its epoch; see [ReplicationPush]. Send the
+// pushes of a table in stream order. A replication commit is durable when
+// APPLY answers. Retrying a revision already reached by the follower returns
+// ApplySkipped.
+//
+// Schema, collect and compact pushes need the replication_apply_maintenance
+// capability. Send a commit whose Txn is set with [Client.ApplyGroup].
 func (c *Client) Apply(ctx context.Context, push []byte) (ApplyResult, error) {
 	const command = "APPLY"
 	if len(push) == 0 {
 		return "", requestErrorf(command, "a push is required")
 	}
-	reply, err := c.call(ctx, "APPLY $1", [][]byte{push})
+	switch kind, _ := pushHead(push); kind {
+	case "schema", "collect", "compact":
+		if err := c.requireFeature(ctx, command, "replication_apply_maintenance"); err != nil {
+			return "", err
+		}
+	}
+	return c.apply(ctx, "APPLY $1", [][]byte{push})
+}
+
+// ApplyGroup sends all the replication pushes of one source commit as one
+// atomic step: every follower takes its revision, or none does. Get the bytes
+// from [ReplicationEvent.ApplyBytes]. For a transaction over several tables
+// collect the push of each table in [ReplicationEvent.TxnTables], in any
+// order. Leave out only a table that this server does not mirror.
+//
+// The server must report replication_apply_group, and replication_apply_tables
+// for pushes of several tables.
+func (c *Client) ApplyGroup(ctx context.Context, pushes ...[]byte) (ApplyResult, error) {
+	const command = "APPLY"
+	if len(pushes) == 0 {
+		return "", requestErrorf(command, "at least one push is required")
+	}
+	feature := "replication_apply_group"
+	statement := "APPLY GROUP"
+	_, first := pushHead(pushes[0])
+	for i, push := range pushes {
+		kind, epoch := pushHead(push)
+		if kind != "replication" {
+			return "", requestErrorf(command, "push %d is not a replication commit; send it with Apply", i+1)
+		}
+		if epoch != first {
+			feature = "replication_apply_tables"
+		}
+		statement += " $" + strconv.Itoa(i+1)
+	}
+	if err := c.requireFeature(ctx, command, feature); err != nil {
+		return "", err
+	}
+	return c.apply(ctx, statement, pushes)
+}
+
+// ApplyGroup runs [Client.ApplyGroup] on a leased client.
+func (p *Pool) ApplyGroup(ctx context.Context, pushes ...[]byte) (ApplyResult, error) {
+	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (ApplyResult, error) {
+		return c.ApplyGroup(ctx, pushes...)
+	})
+}
+
+func (c *Client) requireFeature(ctx context.Context, command, feature string) error {
+	info, err := c.areaInfo(ctx)
+	if err != nil {
+		return err
+	}
+	return requireFeature(info, command, feature)
+}
+
+// pushHead reads the kind of an encoded push and, except for a schema push,
+// its epoch. It returns empty strings for other bytes.
+func pushHead(push []byte) (kind, epoch string) {
+	_, rest, _ := bytes.Cut(push, []byte("\r\n"))
+	next := func() string {
+		header, body, ok := bytes.Cut(rest, []byte("\r\n"))
+		if !ok || len(header) < 2 || header[0] != '$' {
+			return ""
+		}
+		n, err := strconv.Atoi(string(header[1:]))
+		if err != nil || n < 0 || n > len(body)-2 {
+			return ""
+		}
+		rest = body[n+2:]
+		return string(body[:n])
+	}
+	if kind = next(); kind != "" {
+		epoch = next()
+	}
+	return kind, epoch
+}
+
+func (c *Client) apply(ctx context.Context, statement string, pushes [][]byte) (ApplyResult, error) {
+	const command = "APPLY"
+	reply, err := c.call(ctx, statement, pushes)
 	if err != nil {
 		return "", err
 	}
@@ -1825,8 +1944,8 @@ func (p *Pool) PromoteTable(ctx context.Context, table string) (PromotionResult,
 // WatchReplication opens a dedicated stream of single-table commits, schema
 // changes and tombstone events. A non-nil after resumes from that position.
 // It needs the REPLICATION server right and the replication_watch capability.
-// With several addresses, primary discovery also needs READ on the table,
-// MONITOR on *, or ADMIN on *.
+// Table-primary discovery also needs READ on the table, MONITOR on *,
+// or ADMIN on *. Managed groups use the authenticated leader instead.
 func (c *Client) WatchReplication(ctx context.Context, table string, after *Position) (*Watch, error) {
 	const command = "WATCH"
 	name, err := resolveTableName(command, table, c.opts.table)
@@ -1854,11 +1973,18 @@ type ReplicationEvent struct {
 	User          *string
 	SchemaVersion uint64
 	Chunks        []ReplicationChunk
+	// Tag is nil for an untagged commit and non-nil for an explicit empty tag.
+	Tag []byte
+	// Txn identifies a transaction that wrote several tables, and is nil for
+	// any other commit. TxnTables then lists every table it changed. Send the
+	// commits of all of them together with [Client.ApplyGroup].
+	Txn       *uint64
+	TxnTables []TxnTable
 }
 
 func (e *ReplicationEvent) GetPosition() Position { return e.Position }
 
-// ApplyBytes encodes this commit for [Client.Apply]. The chunk forms and
+// ApplyBytes encodes this commit for [Client.Apply] or [Client.ApplyGroup]. The chunk forms and
 // parameter bytes are carried through as received by Watch.Next.
 func (e *ReplicationEvent) ApplyBytes() []byte {
 	out := []byte(">10\r\n")
@@ -1889,7 +2015,18 @@ func (e *ReplicationEvent) ApplyBytes() []byte {
 		}
 		out = appendReplicationRow(out, chunk.ChunkRow)
 	}
-	return append(out, "_\r\n_\r\n_\r\n"...)
+	out = appendReplicationBulk(out, e.Tag)
+	if e.Txn == nil {
+		return append(out, "_\r\n_\r\n"...)
+	}
+	out = appendReplicationNumber(out, ':', *e.Txn)
+	out = appendReplicationNumber(out, '*', uint64(len(e.TxnTables)))
+	for _, table := range e.TxnTables {
+		out = append(out, "*2\r\n"...)
+		out = appendReplicationBulk(out, []byte(table.Table))
+		out = appendReplicationBulk(out, []byte(table.Epoch))
+	}
+	return out
 }
 
 func appendReplicationNumber(out []byte, prefix byte, n uint64) []byte {
@@ -1961,6 +2098,20 @@ type ReplicationSchemaEvent struct {
 	SchemaEvent
 	Checks []Check
 	Steps  []ReplicationSchemaStep
+	// BlockSchema and ChunkSchema are the complete binary schema histories a
+	// follower continues its own with. They are nil when the server does not
+	// send them.
+	BlockSchema, ChunkSchema []byte
+	applyFrame               []Reply
+}
+
+// ApplyBytes encodes the received schema push for [Client.Apply]. It is nil
+// without the schema histories.
+func (e *ReplicationSchemaEvent) ApplyBytes() []byte {
+	if len(e.applyFrame) == 0 {
+		return nil
+	}
+	return wire.AppendPush(nil, e.applyFrame)
 }
 
 // ReplicationSchemaStep describes a column or CHECK change. Default is in
@@ -1982,6 +2133,21 @@ type ReplicationCollectEvent struct {
 
 func (e *ReplicationCollectEvent) GetPosition() Position { return e.Position }
 
+// ApplyBytes encodes the push for [Client.Apply].
+func (e *ReplicationCollectEvent) ApplyBytes() []byte {
+	out := []byte(">4\r\n")
+	out = appendReplicationBulk(out, []byte("collect"))
+	out = appendReplicationBulk(out, []byte(e.Position.Epoch))
+	out = appendReplicationNumber(out, ':', e.Position.Revision)
+	out = appendReplicationNumber(out, '*', uint64(len(e.Chunks)))
+	for _, chunk := range e.Chunks {
+		out = appendReplicationCoords(out, 2, chunk.CX, chunk.CY, chunk.CZ)
+		out = appendReplicationNumber(out, ':', chunk.Version)
+		out = appendReplicationNumber(out, ':', chunk.CommitTimeMs)
+	}
+	return out
+}
+
 // CollectedChunk retains the version and commit time of the write that emptied it.
 type CollectedChunk struct {
 	CX, CY       int64
@@ -1998,6 +2164,15 @@ type ReplicationCompactEvent struct {
 
 func (e *ReplicationCompactEvent) GetPosition() Position { return e.Position }
 
+// ApplyBytes encodes the push for [Client.Apply].
+func (e *ReplicationCompactEvent) ApplyBytes() []byte {
+	out := []byte(">4\r\n")
+	out = appendReplicationBulk(out, []byte("compact"))
+	out = appendReplicationBulk(out, []byte(e.Position.Epoch))
+	out = appendReplicationNumber(out, ':', e.Position.Revision)
+	return appendReplicationNumber(out, ':', e.Before)
+}
+
 func decodeReplicationPush(r Reply) (Event, error) {
 	bad := func() (Event, error) { return nil, protocolErrorf("WATCH", "malformed replication push") }
 	a := r.Array
@@ -2012,8 +2187,24 @@ func decodeReplicationPush(r Reply) (Event, error) {
 	switch string(a[0].Bulk) {
 	case "replication":
 		commitTime, timeOK := a[3].Uint64()
-		if len(a) < 10 || !timeOK || a[6].Kind != ReplyArray ||
-			a[7].Kind != ReplyNull || a[8].Kind != ReplyNull || a[9].Kind != ReplyNull {
+		if len(a) < 10 || !timeOK || a[6].Kind != ReplyArray {
+			return bad()
+		}
+		tag, err := nullableTag(a[7])
+		if err != nil {
+			return bad()
+		}
+		txn, err := nullableUint64(a[8])
+		if err != nil {
+			return bad()
+		}
+		var tables []TxnTable
+		if txn != nil {
+			var ok bool
+			if tables, ok = parseTxnTables(a[9]); !ok {
+				return bad()
+			}
+		} else if a[9].Kind != ReplyNull {
 			return bad()
 		}
 		schema, schemaOK := a[5].Uint64()
@@ -2021,7 +2212,7 @@ func decodeReplicationPush(r Reply) (Event, error) {
 		if !schemaOK || err != nil {
 			return bad()
 		}
-		e := &ReplicationEvent{Position: pos, CommitTimeMs: commitTime, User: user, SchemaVersion: schema}
+		e := &ReplicationEvent{Position: pos, CommitTimeMs: commitTime, User: user, SchemaVersion: schema, Tag: tag, Txn: txn, TxnTables: tables}
 		e.Chunks = make([]ReplicationChunk, 0, len(a[6].Array))
 		for _, item := range a[6].Array {
 			chunk, ok := decodeReplicationChunk(item)
@@ -2155,6 +2346,12 @@ func decodeReplicationSchema(schema SchemaEvent, payload Reply) (Event, error) {
 		}
 		e.Steps = append(e.Steps, step)
 	}
+	blockSchema, _ := payload.Lookup("block_schema")
+	chunkSchema, _ := payload.Lookup("chunk_schema")
+	if blockSchema.Kind == ReplyBulk && chunkSchema.Kind == ReplyBulk {
+		e.BlockSchema, e.ChunkSchema = bytes.Clone(blockSchema.Bulk), bytes.Clone(chunkSchema.Bulk)
+		e.applyFrame = []Reply{{Kind: ReplyBulk, Bulk: []byte("schema")}, payload}
+	}
 	return e, nil
 }
 
@@ -2265,12 +2462,8 @@ func (c *Client) discoverPrimary(ctx context.Context, backupStream bool) (*conn,
 			cause := errors.Join(failures...)
 			return nil, connectionErrorf("CONNECT", cause, "no writable primary for table %s: %s", c.opts.table, cause)
 		}
-		timer := time.NewTimer(discoveryBackoff)
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, timeoutErrorf("CONNECT", ctx.Err(), "%s", ctx.Err())
+		if err := waitDiscovery(ctx, discoveryBackoff); err != nil {
+			return nil, err
 		}
 	}
 }
@@ -2279,6 +2472,8 @@ func (c *Client) probePrimary(ctx context.Context, candidate *conn) error {
 	table := c.opts.table
 	info := candidate.info
 	switch {
+	case info.ReplicationGroup != nil:
+		return connectionErrorf("CONNECT", nil, "use Options.Group to discover a managed replication group")
 	case !info.Supports("failover") || info.ReplicationRole == "":
 		return protocolErrorf("HELLO", "the server did not report failover and its local replication role")
 	case info.ReadOnly:
@@ -2375,13 +2570,17 @@ func pinSession(ctx context.Context, s session) (context.Context, error) {
 // request on the same connection. A reconnect may change the table epoch
 // without changing its schema version.
 func (c *Client) pinSchemaConnection(ctx context.Context) (context.Context, error) {
+	return c.pinConnection(ctx, true)
+}
+
+func (c *Client) pinConnection(ctx context.Context, read bool) (context.Context, error) {
 	if len(c.opts.addresses) == 0 {
 		return ctx, nil
 	}
 	if schemaConnection(ctx, c) != nil {
 		return ctx, nil
 	}
-	cn, err := c.connection(ctx)
+	cn, err := c.connectionFor(ctx, read)
 	if err != nil {
 		return nil, err
 	}

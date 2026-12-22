@@ -36,8 +36,12 @@ func isStaleInvalidArgument(err error) bool {
 		return false
 	}
 	reason, keyed := typed.ServerKeys["reason"]
+	if groupRefusal(reason) {
+		return false
+	}
 	switch reason {
-	case followerReason, "no_index", "index_unavailable", "index_candidate_limit":
+	case followerReason, "no_index", "index_unavailable", "index_candidate_limit",
+		"feature_disabled", "archive_enabled", ReasonIDReused, ReasonIDResultTooLarge:
 		return false
 	default:
 		return !terminalErrorReply(typed.Command, typed.ServerCode, reason, keyed)
@@ -274,7 +278,7 @@ func (c *Client) fetchSchema(ctx context.Context, table string) (*Schema, error)
 	}
 	generation := c.beginSchemaFetch(table)
 	reply, err := c.call(ctx, "DESCRIBE "+table, nil)
-	return c.keepSchema(table, generation, reply, err)
+	return c.keepSchema(table, generation, reply, err, schemaConnection(ctx, c))
 }
 
 // resetSchemas invalidates outstanding DESCRIBEs as well as cached replies.
@@ -338,7 +342,7 @@ func (c *Client) beginSchemaFetch(table string) uint64 {
 }
 
 // keepSchema only publishes a DESCRIBE result from the current generation.
-func (c *Client) keepSchema(table string, generation uint64, reply Reply, err error) (*Schema, error) {
+func (c *Client) keepSchema(table string, generation uint64, reply Reply, err error, source ...*conn) (*Schema, error) {
 	missing := err != nil && IsCode(err, CodeNoTable)
 	var schema *Schema
 	if err == nil {
@@ -346,7 +350,7 @@ func (c *Client) keepSchema(table string, generation uint64, reply Reply, err er
 	}
 	c.schemaMu.Lock()
 	state := c.schemaFetches[table]
-	if state.generation == generation {
+	if state.generation == generation && (c.schemaConn == nil || len(source) == 0 || c.schemaConn == source[0]) {
 		if err == nil {
 			c.schemas[table] = schema
 		} else if missing {
@@ -1411,23 +1415,31 @@ func (c *Client) SetColumnDefault(ctx context.Context, table, column string, val
 		return err
 	}
 	defer release()
-	ctx, err = c.pinSchemaConnection(ctx)
-	if err != nil {
-		return err
+	apply := func() (Reply, error) {
+		ctx, err := c.pinConnection(ctx, false)
+		if err != nil {
+			return Reply{}, err
+		}
+		schema, err := c.Schema(ctx, name)
+		if err != nil {
+			return Reply{}, err
+		}
+		target, ok := schema.Column(column)
+		if !ok {
+			return Reply{}, requestErrorf(command, "table %s has no column %s", name, column)
+		}
+		normalized, err := normalize(column, target.Type, value)
+		if err != nil {
+			return Reply{}, err
+		}
+		return Reply{}, c.alterColumn(ctx, name, column, "SET DEFAULT "+literal(normalized))
 	}
-	schema, err := c.Schema(ctx, name)
-	if err != nil {
-		return err
+	if c.opts.group != nil && schemaConnection(ctx, c) == nil {
+		_, err = c.followLeader(ctx, apply)
+	} else {
+		_, err = apply()
 	}
-	target, ok := schema.Column(column)
-	if !ok {
-		return requestErrorf(command, "table %s has no column %s", name, column)
-	}
-	normalized, err := normalize(column, target.Type, value)
-	if err != nil {
-		return err
-	}
-	return c.alterColumn(ctx, name, column, "SET DEFAULT "+literal(normalized))
+	return err
 }
 
 // SetColumnDefaultCommitTime stamps a non-null u64 block column when a

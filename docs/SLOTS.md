@@ -72,7 +72,7 @@ Slots replay durable archived changes, including in relaxed durability mode.
 `Slots(ctx, "")` lists visible tables; empty table arguments elsewhere require Options.Table or a URI table path.
 `SlotsWithPrefix` lists only slots whose names start with a prefix.
 Each slot reports `Revision`, the durable revision recorded for its table, `LagRevisions`, how far `Acked` is below it, and `Attached`, true while a watch holds it.
-A lost slot returns `CodeSlotLost`.
+A lost slot returns `CodeSlotLost`. `IsReason(err, ReasonSlotDropped)` tells that the slot was dropped.
 Rebuild your consumer state, drop the lost slot, and create it again before resuming.
 
 See [Change feed](CHANGE_FEED.md) for events and [server recovery](https://github.com/chunkdb/chunkdb/blob/main/docs/FEED_RESUME.md) for lost slots.

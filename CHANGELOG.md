@@ -9,7 +9,17 @@ uses protocol 3 (CQL); see the engine's
 ## Unreleased
 
 ### Added
-- Read optional group membership at login and inspect voters and committed positions with `ShowReplicationGroup`. Use `OpenReplicationPeer` for dedicated replication sessions.
+- Update and delete blocks over an area, a ball of chunks or a block range with `SetArea` and `DeleteArea`, and replace several chunks together with `SetChunks`, each with its own version guard. All three also run in transactions.
+- Give a write or a transaction an ID with `WithID` and `TxID`, look up its result with `ShowCommit`, and let the client settle an unknown outcome with `WithIDRetries` and `TxIDRetries`. The client never repeats such a write by default.
+- Write several tables in one transaction. `TransactionWithResult` returns the revision of each table.
+- Report the tables of such a transaction in `TxnTables` of change, chunks and replication events, and apply it on a follower with `ApplyGroup`.
+- Send schema, collect and compact pushes to a follower with `Apply`. `ReplicationPush` covers every event that has `ApplyBytes`.
+- Restore one table's part of a transaction over several tables with `RestoreOptions.AllowSplit`.
+- Change group voters with `AddReplicationGroupMember` and `RemoveReplicationGroupMember`, and read the group `Mode`, durable positions and member `Progress`.
+- Match structured error reasons with `IsReason` and the `Reason` constants, including `ReasonSlotDropped` for a slot dropped during its watch.
+- Discover managed replication groups with `Options.Group`, route reads by preference and writes to the leader, and reconnect after leadership changes while preserving unknown write outcomes (chunkdb/chunkdb#155).
+- Read optional group membership at login and inspect voters, learners, election state and log positions with `ShowReplicationGroup`. Use `OpenReplicationPeer` for dedicated replication sessions.
+- Report the leader named by a `not_leader` refusal in `ErrorMetadata.LeaderID` and `LeaderEndpoint` (chunkdb/chunkdb#155).
 - Read point lists with `GetBlockPoints` and edit one chunk atomically with `SetChunkBlocks`, including 3D and transaction forms. Add typed lookup parameters, unpaged filtered or scaled selections, and binary block version guards (chunkdb/chunkdb#151).
 - Replay catalog events and progress with `ApplyCatalog` and `ApplyCatalogProgress`, and read the receiver's saved position with `AppliedCatalog` or `Status` (chunkdb/chunkdb#151).
 - Support slot epoch guards, CREATE TABLE checks and default geometry, and prefix indexes. Decode DESCRIBE index progress, archive time bounds and additional structured error keys (chunkdb/chunkdb#151).
@@ -46,6 +56,10 @@ uses protocol 3 (CQL); see the engine's
 - `IsCode(err, code)` reports whether an error is a server error with a given code; a test decodes every server code (chunkdb/chunkdb#151).
 - Logins over TLS are bound to their connection (SCRAM-SHA-256-PLUS with `tls-exporter` on TLS 1.3 and `tls-server-end-point` on TLS 1.2), so a login relayed by something that ends TLS fails with `AUTH_FAILED reason=channel_binding`. `Options.ChannelBinding` takes `ChannelBindingAuto` (the default), `ChannelBindingOff` and `ChannelBindingRequire`; `CreateUserOptions.RequiresChannelBinding`, `Client.SetRequiresChannelBinding` and `User.RequiresChannelBinding` manage users who log in only bound. An `AUTH_REQUIRED` reply with a reason, such as from a server started with `--auth-channel-binding require`, is reported as the server's error rather than as an older server (chunkdb/chunkdb#162).
 - `SlotOptions.Owner` creates a slot for a named user with `CREATE SLOT ... OWNER`, and `Slot.Owner` reports the owner from SHOW SLOTS when the server shows it.
+
+### Fixed
+- Return the versions of a committed transaction over several tables instead of a protocol error.
+- Accept replication events that carry a write tag or a transaction, and keep both in `ReplicationEvent.ApplyBytes`.
 
 ### Changed
 - Use `Transaction`, watch methods and `OpenReplicationPeer` for connection-bound operations. `Do` rejects raw transaction, subscription and peer controls.

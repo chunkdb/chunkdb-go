@@ -308,8 +308,9 @@ func TestIntegrationTransactionRollback(t *testing.T) {
 		t.Fatalf("a rolled back write applied: %v, %v", got, err)
 	}
 
-	// Failed statements leave the transaction open, including an attempt to
-	// write to a second table. Its schema and reads work on the same connection.
+	// Failed statements leave the transaction open. On an older server they
+	// include a write to a second table, whose reads work.
+	severalTables := client.ServerInfo().Supports("feed_transactions")
 	version, err := client.Transaction(ctx, func(tx *chunkdb.Tx) error {
 		if err := tx.SetBlock(ctx, "", 0, 0, chunkdb.Record{"id": 1, "small": 8}); !errors.Is(err, chunkdb.ErrProtocol) {
 			t.Errorf("got %v, want a request error", err)
@@ -324,6 +325,9 @@ func TestIntegrationTransactionRollback(t *testing.T) {
 			t.Errorf("second-table read: got %v, %v; want an absent block", got, err)
 		}
 		err := tx.SetBlock(ctx, "others", 0, 0, chunkdb.Record{"id": 4})
+		if severalTables {
+			return err
+		}
 		var refusal *chunkdb.Error
 		if !chunkdb.IsCode(err, chunkdb.CodeInvalidArgument) || !errors.As(err, &refusal) || refusal.Metadata.Reason != "invalid_argument" {
 			t.Errorf("second-table write: got %v, want INVALID_ARGUMENT reason=invalid_argument", err)
@@ -336,8 +340,8 @@ func TestIntegrationTransactionRollback(t *testing.T) {
 	if got, _ := client.GetBlock(ctx, "", 0, 0, "id"); got["id"] != uint64(3) {
 		t.Fatalf("got %v", got)
 	}
-	if got, err := client.GetBlock(ctx, "others", 0, 0, "id"); err != nil || got != nil {
-		t.Fatalf("refused write applied: %v, %v", got, err)
+	if got, err := client.GetBlock(ctx, "others", 0, 0, "id"); err != nil || (got != nil) != severalTables {
+		t.Fatalf("second-table write: %v, %v; want it applied: %t", got, err, severalTables)
 	}
 
 	// A Tx used after its function returned refuses statements.

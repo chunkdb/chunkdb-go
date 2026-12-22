@@ -12,14 +12,49 @@ type ReplicationGroup struct {
 	State                                    string
 	WritesFenced, ElectionsFenced            bool
 	GroupID, MemberID, Genesis, RosterDigest string
-	// Voters is the roster from SHOW. Login omits the roster.
-	Voters []ReplicationVoter
-	// Committed is the position reported by SHOW when log fetch is available.
-	// A nil pointer means no position was reported, even at genesis.
+	// Term is the local election term. SHOW can report it before the member
+	// takes part in elections. It can be ahead of Committed.
+	Term uint64
+	// Role is "leader", "follower", "candidate", "learner", "removed" or
+	// "fenced". It is empty before the member takes part in elections and is
+	// independent of [ServerInfo.ReplicationRole].
+	Role string
+	// LeaderID and LeaderEndpoint are hints and are empty while unknown.
+	LeaderID, LeaderEndpoint string
+	// Voters is the committed roster from SHOW. Login omits all rosters.
+	// During a voter change it is the old set and IncomingVoters the new one.
+	Voters, IncomingVoters, Learners []ReplicationVoter
+	// VotedFor is the member chosen in Term, from SHOW with elections.
+	VotedFor string
+	// Committed is the position reported by SHOW when log fetch or election
+	// state is available. A nil pointer means no position was reported, even
+	// at genesis.
 	Committed *ReplicationPosition
+	// Last is the durable log end, including uncommitted entries, and
+	// AppliedIndex the last applied entry. SHOW reports both with elections.
+	Last         *ReplicationPosition
+	AppliedIndex uint64
+	// Mode is "synchronous" when the leader also takes writes to tables and
+	// "membership" when it takes only membership changes. It is empty on a
+	// server that does not report it.
+	Mode string
+	// DurableIndex is the end of the synced local log and AppliedDurableIndex
+	// the end of the entries that the tables hold durably. Only SHOW in the
+	// synchronous mode reports them and Progress.
+	DurableIndex, AppliedDurableIndex uint64
+	// Progress lists the other members on the leader and is empty elsewhere.
+	Progress []ReplicationProgress
 }
 
-// ReplicationVoter is a member of the configured voting roster.
+// ReplicationProgress is the leader's view of another member. NeedsSnapshot
+// reports that the member needs the leader's directory to continue.
+type ReplicationProgress struct {
+	MemberID      string
+	MatchedIndex  uint64
+	NeedsSnapshot bool
+}
+
+// ReplicationVoter is a member of the group's roster.
 type ReplicationVoter struct {
 	MemberID, Endpoint, PeerUser string
 }
@@ -31,7 +66,8 @@ type ReplicationPosition struct {
 
 const showGroup = "SHOW REPLICATION GROUP"
 
-// ShowReplicationGroup returns this server's membership and fetch position.
+// ShowReplicationGroup returns this server's membership, election state and
+// log positions. In a managed group the read preference selects the server.
 func (c *Client) ShowReplicationGroup(ctx context.Context) (ReplicationGroup, error) {
 	reply, err := c.call(ctx, showGroup, nil)
 	if err != nil {
@@ -47,11 +83,63 @@ func (p *Pool) ShowReplicationGroup(ctx context.Context) (ReplicationGroup, erro
 	})
 }
 
+// AddReplicationGroupMember makes a member of the bootstrap roster a voter
+// (ALTER REPLICATION GROUP ADD MEMBER). It returns once the change is
+// committed. It requires ADMIN on * and the serving leader, which a managed
+// group connection selects.
+//
+// OUTCOME_UNKNOWN with stage replication_membership can still take effect:
+// check [Client.ShowReplicationGroup] on the serving leader before another
+// change.
+func (c *Client) AddReplicationGroupMember(ctx context.Context, memberID string) error {
+	return c.alterGroup(ctx, "ADD", memberID)
+}
+
+// RemoveReplicationGroupMember removes a voter for good (ALTER REPLICATION
+// GROUP REMOVE MEMBER). See [Client.AddReplicationGroupMember].
+func (c *Client) RemoveReplicationGroupMember(ctx context.Context, memberID string) error {
+	return c.alterGroup(ctx, "REMOVE", memberID)
+}
+
+func (c *Client) alterGroup(ctx context.Context, action, memberID string) error {
+	const command = "ALTER REPLICATION GROUP"
+	if err := checkNames(command, "member", memberID); err != nil {
+		return err
+	}
+	if err := c.requireFeature(ctx, command, "quorum_failover"); err != nil {
+		return err
+	}
+	reply, err := c.call(ctx, command+" "+action+" MEMBER "+literal(memberID), nil)
+	if err != nil {
+		return err
+	}
+	return expectSimple(reply, command, "OK")
+}
+
+// AddReplicationGroupMember runs [Client.AddReplicationGroupMember] on a leased client.
+func (p *Pool) AddReplicationGroupMember(ctx context.Context, memberID string) error {
+	_, err := withPooledClient(ctx, p, func(ctx context.Context, c *Client) (struct{}, error) {
+		return struct{}{}, c.AddReplicationGroupMember(ctx, memberID)
+	})
+	return err
+}
+
+// RemoveReplicationGroupMember runs [Client.RemoveReplicationGroupMember] on a leased client.
+func (p *Pool) RemoveReplicationGroupMember(ctx context.Context, memberID string) error {
+	_, err := withPooledClient(ctx, p, func(ctx context.Context, c *Client) (struct{}, error) {
+		return struct{}{}, c.RemoveReplicationGroupMember(ctx, memberID)
+	})
+	return err
+}
+
 func parseReplicationGroup(command string, reply Reply) (ReplicationGroup, error) {
 	var g ReplicationGroup
 	fields, err := replyFields(command, reply)
 	if err != nil {
 		return g, err
+	}
+	if len(fields) != len(reply.Map) {
+		return g, protocolErrorf(command, "duplicate replication group field")
 	}
 	g.State, err = fieldText(command, fields, "state")
 	if err != nil {
@@ -75,52 +163,148 @@ func parseReplicationGroup(command string, reply Reply) (ReplicationGroup, error
 				return g, protocolErrorf(command, "invalid %s", key)
 			}
 		}
-		if !groupHex(g.GroupID, 32) || !groupHex(g.Genesis, 64) || !groupHex(g.RosterDigest, 64) {
-			return g, protocolErrorf(command, "invalid group ID or digest")
+		if !validGroupID(g.GroupID) || !isName(g.MemberID) || !groupHex(g.Genesis, 64) || !groupHex(g.RosterDigest, 64) {
+			return g, protocolErrorf(command, "invalid group identity or digest")
 		}
+	}
+	if _, ok := fields["term"]; ok {
+		if g.Term, err = fieldUint64(command, fields, "term"); err != nil {
+			return g, err
+		}
+	}
+	if err := parseElection(command, fields, &g); err != nil {
+		return g, err
 	}
 	if command != showGroup {
 		return g, nil
 	}
-	voters := fields["voters"]
-	if voters.Kind != ReplyArray || (g.State == "bootstrap_required" && len(voters.Array) != 0) {
-		return g, protocolErrorf(command, "invalid voters")
+	err = parseGroupLog(command, fields, &g)
+	return g, err
+}
+
+// parseElection reads the fields a member adds once it takes part in
+// elections. Without them both fences are closed.
+func parseElection(command string, fields map[string]Reply, g *ReplicationGroup) error {
+	if _, ok := fields["role"]; !ok {
+		if !g.WritesFenced || !g.ElectionsFenced {
+			return protocolErrorf(command, "missing replication group role")
+		}
+		return nil
 	}
-	g.Voters = make([]ReplicationVoter, len(voters.Array))
-	for i, entry := range voters.Array {
-		voter, err := replyFields(command, entry)
-		if err != nil {
-			return g, err
-		}
-		v := &g.Voters[i]
-		if v.MemberID, err = fieldText(command, voter, "member_id"); err != nil {
-			return g, err
-		}
-		if v.Endpoint, err = fieldText(command, voter, "endpoint"); err != nil {
-			return g, err
-		}
-		if v.PeerUser, err = fieldText(command, voter, "peer_user"); err != nil {
-			return g, err
+	if _, ok := fields["term"]; !ok || g.State != "bootstrapped" {
+		return protocolErrorf(command, "invalid election term")
+	}
+	for key, dst := range map[string]*string{"role": &g.Role, "leader_id": &g.LeaderID, "leader_endpoint": &g.LeaderEndpoint} {
+		var err error
+		if *dst, err = fieldText(command, fields, key); err != nil {
+			return err
 		}
 	}
-	_, term := fields["commit_term"]
-	_, index := fields["commit_index"]
-	if term || index {
-		t, err := fieldUint64(command, fields, "commit_term")
-		if err != nil {
-			return g, err
+	if _, ok := fields["mode"]; ok {
+		var err error
+		if g.Mode, err = fieldText(command, fields, "mode"); err != nil {
+			return err
 		}
-		n, err := fieldUint64(command, fields, "commit_index")
-		if err != nil {
-			return g, err
-		}
-		g.Committed = &ReplicationPosition{Term: t, Index: n}
 	}
-	return g, nil
+	switch g.Role {
+	case "leader", "follower", "learner", "candidate", "removed", "fenced":
+	default:
+		return protocolErrorf(command, "invalid group role")
+	}
+	if !g.WritesFenced && (g.ElectionsFenced || g.Role != "leader" || g.Term == 0) {
+		return protocolErrorf(command, "inconsistent group write admission")
+	}
+	return nil
+}
+
+// parseGroupLog reads the rosters and log positions that only SHOW reports.
+func parseGroupLog(command string, fields map[string]Reply, g *ReplicationGroup) error {
+	for key, dst := range map[string]*[]ReplicationVoter{"voters": &g.Voters, "incoming_voters": &g.IncomingVoters, "learners": &g.Learners} {
+		list, ok := fields[key]
+		if !ok && key != "voters" {
+			continue
+		}
+		if list.Kind != ReplyArray || (g.State == "bootstrap_required" && len(list.Array) != 0) {
+			return protocolErrorf(command, "invalid %s", key)
+		}
+		*dst = make([]ReplicationVoter, len(list.Array))
+		for i, entry := range list.Array {
+			voter, err := replyFields(command, entry)
+			if err != nil {
+				return err
+			}
+			v := &(*dst)[i]
+			for key, dst := range map[string]*string{"member_id": &v.MemberID, "endpoint": &v.Endpoint, "peer_user": &v.PeerUser} {
+				if *dst, err = fieldText(command, voter, key); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for prefix, dst := range map[string]**ReplicationPosition{"commit": &g.Committed, "last": &g.Last} {
+		_, term := fields[prefix+"_term"]
+		_, index := fields[prefix+"_index"]
+		if !term && !index {
+			continue
+		}
+		t, err := fieldUint64(command, fields, prefix+"_term")
+		if err != nil {
+			return err
+		}
+		n, err := fieldUint64(command, fields, prefix+"_index")
+		if err != nil {
+			return err
+		}
+		*dst = &ReplicationPosition{Term: t, Index: n}
+	}
+	var err error
+	if _, ok := fields["voted_for"]; ok {
+		if g.VotedFor, err = fieldText(command, fields, "voted_for"); err != nil {
+			return err
+		}
+	}
+	for key, dst := range map[string]*uint64{"applied_index": &g.AppliedIndex, "durable_index": &g.DurableIndex, "applied_durable_index": &g.AppliedDurableIndex} {
+		if _, ok := fields[key]; !ok {
+			continue
+		}
+		if *dst, err = fieldUint64(command, fields, key); err != nil {
+			return err
+		}
+	}
+	progress, ok := fields["progress"]
+	if !ok {
+		return nil
+	}
+	if progress.Kind != ReplyArray {
+		return protocolErrorf(command, "invalid progress")
+	}
+	for _, entry := range progress.Array {
+		member, err := replyFields(command, entry)
+		if err != nil {
+			return err
+		}
+		var p ReplicationProgress
+		if p.MemberID, err = fieldText(command, member, "member_id"); err != nil {
+			return err
+		}
+		if p.MatchedIndex, err = fieldUint64(command, member, "matched_index"); err != nil {
+			return err
+		}
+		if member["needs_snapshot"].Kind != ReplyBoolean {
+			return protocolErrorf(command, "invalid needs_snapshot")
+		}
+		p.NeedsSnapshot = member["needs_snapshot"].Bool
+		g.Progress = append(g.Progress, p)
+	}
+	return nil
 }
 
 func groupHex(s string, size int) bool {
 	return len(s) == size && strings.Trim(s, "0123456789abcdef") == ""
+}
+
+func validGroupID(id string) bool {
+	return groupHex(id, 32) && strings.Trim(id, "0") != ""
 }
 
 // ReplicationPeerOptions supplies the expected group and peer identities.
