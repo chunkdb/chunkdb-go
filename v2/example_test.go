@@ -103,7 +103,7 @@ func ExampleClient_GetChunk() {
 	}
 	chunk := chunkdb.NewChunk(schema)
 	chunk.SetBlock(0, 0, chunkdb.Record{"tile": 5, "label": "lake"})
-	if _, err := client.SetChunk(ctx, "world_go", 2, 0, chunk); err != nil {
+	if _, err := client.SetChunk(ctx, "world_go", 2, 0, chunk, chunkdb.IfAbsent()); err != nil {
 		log.Fatal(err)
 	}
 	read, err := client.GetChunk(ctx, "world_go", 2, 0)

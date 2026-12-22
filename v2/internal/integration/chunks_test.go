@@ -14,6 +14,45 @@ import (
 	"github.com/chunkdb/chunkdb-go/v2/internal/testclient"
 )
 
+func TestIntegrationConcurrentFirstChunkWrites(t *testing.T) {
+	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{})
+	a, b := testclient.Connect(t, server, nil), testclient.Connect(t, server, nil)
+	ctx := t.Context()
+	createTable(t, a, "tiles", chunkdb.TableSpec{Columns: []chunkdb.ColumnDef{{Name: "tile", Type: chunkdb.TypeUint(8)}}, ChunkWidth: 2, ChunkHeight: 2})
+	prepare := func(c *chunkdb.Client, x int) *chunkdb.Chunk {
+		t.Helper()
+		if got, err := c.GetChunk(ctx, "tiles", 0, 0); err != nil || got != nil {
+			t.Fatal(got, err)
+		}
+		schema, err := c.Schema(ctx, "tiles")
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunk := chunkdb.NewChunk(schema)
+		chunk.SetBlock(x, 0, chunkdb.Record{"tile": x + 1})
+		return chunk
+	}
+	left, right := prepare(a, 0), prepare(b, 1)
+	if _, err := b.SetChunk(ctx, "tiles", 0, 0, right, chunkdb.IfAbsent()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SetChunk(ctx, "tiles", 0, 0, left, chunkdb.IfAbsent()); !errors.Is(err, chunkdb.ErrVersionMismatch) {
+		t.Fatal("concurrent first write", err)
+	}
+	merged, err := a.GetChunk(ctx, "tiles", 0, 0)
+	if err != nil || merged == nil {
+		t.Fatal(merged, err)
+	}
+	merged.SetBlock(0, 0, left.Block(0, 0))
+	if _, err := a.SetChunk(ctx, "tiles", 0, 0, merged, chunkdb.IfVersion(merged.Version)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := b.GetChunk(ctx, "tiles", 0, 0)
+	if err != nil || got == nil || got.Block(0, 0)["tile"] != uint64(1) || got.Block(1, 0)["tile"] != uint64(2) {
+		t.Fatal(got, err)
+	}
+}
+
 func TestIntegrationChunkNull(t *testing.T) {
 	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{})
 	client := testclient.Connect(t, server, func(o *chunkdb.Options) { o.Table = "things" })

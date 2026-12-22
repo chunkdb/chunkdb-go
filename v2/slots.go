@@ -602,7 +602,7 @@ func (w *Watch) Rejoin(ctx context.Context) (*Watch, error) {
 	}
 	start, subscription, err := next.attach(ctx, cn, next.memberStatement, "slot_members")
 	if err == nil && next.columnNames != nil {
-		err = next.verifyProjection(ctx, cn, projected)
+		err = next.verifyProjection(ctx, cn, start, projected, nil)
 	}
 	if err != nil {
 		next.ackCancel()
@@ -611,9 +611,6 @@ func (w *Watch) Rejoin(ctx context.Context) (*Watch, error) {
 	}
 	next.useSubscription(cn, subscription)
 	next.start, next.delivered = start, start
-	if next.columnNames != nil && next.columnEpoch == "" {
-		next.columnEpoch = start.Epoch
-	}
 	w.memberRejoined = true
 	return next, nil
 }

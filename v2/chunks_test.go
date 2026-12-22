@@ -11,6 +11,7 @@ import (
 	"net"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -262,7 +263,7 @@ func TestChunkModelThreeDimensionalFeedFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := server.LastCommand(t); got != "WATCH space AREA -1 -2 0 TO 3 4 0 COLUMNS (n) CHUNKS" {
+	if got := server.Commands(); len(got) < 3 || !slices.Equal(got[len(got)-3:], []string{"WATCH space AREA -1 -2 0 TO 3 4 0 COLUMNS (n) CHUNKS", "HELLO 3", "DESCRIBE space"}) {
 		t.Fatal(got)
 	}
 	if err := watch.Close(); err != nil {

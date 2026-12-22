@@ -64,6 +64,7 @@ committed: true
 - `TxReadOnly()` sends BEGIN READ ONLY. It keeps no chunk read set, so `--txn-max-read-chunks` does not apply. The server refuses writes and still checks the tables used.
 - Keep external effects outside the callback because it can run again.
 - Return statement errors; other callback errors roll back without retrying.
+- A refused COMMIT such as `RATE_LIMITED` returns the original error. The client confirms ROLLBACK on the same connection or drops the connection. It never resends COMMIT. If the reply was lost, check the outcome before trying the transaction again.
 
 ## Write tags
 

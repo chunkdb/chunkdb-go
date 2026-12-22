@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,51 @@ func nextWatch(t *testing.T, w *Watch) Event {
 		t.Fatal(err)
 	}
 	return e
+}
+
+func TestWatchDrainedSchemaHistoryIsBounded(t *testing.T) {
+	w := &Watch{pushes: make(chan Reply, 1), nextGate: make(chan struct{}, 1), closing: make(chan struct{}), done: make(chan struct{})}
+	for version := int64(1); version <= 100; version++ {
+		name := "column" + strconv.FormatInt(version, 10)
+		column := testfixture.FakeColumn(1, name, "u8", false, false, testfixture.RespNull)
+		w.pushes <- fakeserver.ReadOne(t, testfixture.WatchSchemaPush(testfixture.WatchEpoch, version, version, column))
+		if got := nextWatch(t, w).(*SchemaEvent); got.Columns[0].Name != name {
+			t.Fatal(got)
+		}
+		w.pushes <- fakeserver.ReadOne(t, testfixture.ChangePush(version, testfixture.RespNull, testfixture.RespArray(testfixture.RespInt(5))))
+		if got := nextWatch(t, w).(*ChangeEvent); got.Blocks[0].After[name] != uint64(5) {
+			t.Fatal(got)
+		}
+		if len(w.schemaDetails) > watchSchemaHistory || len(w.schemaOrder) > watchSchemaHistory {
+			t.Fatal("retained layouts", len(w.schemaDetails), len(w.schemaOrder))
+		}
+	}
+	if w.schemaDetails[watchSchemaKey{testfixture.WatchEpoch, 1}] != nil {
+		t.Fatal("retained first layout")
+	}
+}
+
+func TestEvictedWatchLayoutNeedsMatchingDescribe(t *testing.T) {
+	server := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, cn net.Conn, line string) {
+		if line != "DESCRIBE world" {
+			t.Error(line)
+		}
+		fakeserver.WriteRaw(cn, fakeserver.EpochDescription(testfixture.WatchEpoch, 1, "original"))
+	}))
+	c := newTestClient(t, server, nil)
+	w := c.newWatch("world", "", "")
+	defer w.client.Close()
+	defer w.ackCancel()
+	for version := uint64(1); version <= watchSchemaHistory+2; version++ {
+		w.cacheSchema(&Schema{Epoch: testfixture.WatchEpoch, Version: version})
+	}
+	restored, err := w.eventSchema(t.Context(), testfixture.WatchEpoch, 1)
+	if err != nil || len(restored.Columns) != 1 || restored.Columns[0].Name != "original" || len(w.schemaDetails) != watchSchemaHistory {
+		t.Fatal(restored, err)
+	}
+	if _, err := w.eventSchema(t.Context(), testfixture.WatchEpoch, 2); !errors.Is(err, ErrProtocol) {
+		t.Fatal(err)
+	}
 }
 
 func TestWatchRejectsLegacyPushShapes(t *testing.T) {
@@ -588,7 +634,8 @@ func TestFoundationChunksApplicationDeliveryAck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := &Watch{client: c, slot: "consumer", start: Position{testfixture.WatchEpoch, 10}, delivered: Position{testfixture.WatchEpoch, 10}, schemas: map[watchSchemaKey][]Column{{testfixture.WatchEpoch, 1}: {{ID: 1, Name: "id", Type: TypeUint(8)}}}, pushes: make(chan Reply, 5), closing: make(chan struct{}), done: make(chan struct{}), nextGate: make(chan struct{}, 1), controlGate: make(chan struct{}, 1)}
+	w := &Watch{client: c, slot: "consumer", start: Position{testfixture.WatchEpoch, 10}, delivered: Position{testfixture.WatchEpoch, 10}, pushes: make(chan Reply, 5), closing: make(chan struct{}), done: make(chan struct{}), nextGate: make(chan struct{}, 1), controlGate: make(chan struct{}, 1)}
+	w.cacheSchema(&Schema{Epoch: testfixture.WatchEpoch, Version: 1, Dims: 2, Columns: []Column{{ID: 1, Name: "id", Type: TypeUint(8)}}})
 	w.ackContext, w.ackCancel = context.WithCancel(context.Background())
 	defer w.ackCancel()
 	w.conn = &conn{client: c, netConn: left, writer: bufio.NewWriter(left), writeTurn: make(chan struct{}, 1)}

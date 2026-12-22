@@ -188,7 +188,7 @@ if err != nil {
 }
 chunk := chunkdb.NewChunk(schema)
 chunk.SetBlock(0, 0, chunkdb.Record{"tile": 5, "label": "lake"})
-if _, err := client.SetChunk(ctx, "world_go", 2, 0, chunk); err != nil {
+if _, err := client.SetChunk(ctx, "world_go", 2, 0, chunk, chunkdb.IfAbsent()); err != nil {
 	log.Fatal(err)
 }
 read, err := client.GetChunk(ctx, "world_go", 2, 0)
@@ -210,7 +210,7 @@ chunks: 1
 
 - `SetChunk` replaces the whole chunk; `Chunk.Present` identifies present blocks.
 - `GetChunk` and `GetChunkRaw` return `nil, nil` for a never-written chunk.
-- Create its first form with `NewChunk(schema)` and an unconditional write.
+- Use `IfAbsent()` for the first write. To edit an existing chunk, read it with `GetChunk`, merge your changes and pass `IfVersion(chunk.Version)`. On `ErrVersionMismatch`, read again and merge with the other writer's changes before retrying.
 - Collection keeps an empty written chunk's version and commit time in a retained tombstone.
 - Typed chunk decoding and raw writes require the checked CKCF form for both table dimensions.
 - `Schema.Locate` maps block coordinates to chunk and local coordinates, including negative addresses.

@@ -121,6 +121,17 @@ func TestIntegrationSlotsResume(t *testing.T) {
 			if err := c.DropSlot(t.Context(), "slotted", "consumer"); err != nil {
 				t.Fatal(err)
 			}
+			// The same name and epoch can now refer to a different slot
+			// created after the consumer's last durable position.
+			if err := c.CreateSlot(t.Context(), "slotted", "consumer"); err != nil {
+				t.Fatal(err)
+			}
+			if stale, err := c.Watch(t.Context(), "slotted", chunkdb.WatchOptions{Slot: "consumer", After: &saved}); stale != nil || !errors.Is(err, chunkdb.ErrProtocol) {
+				t.Fatalf("recreated slot accepted an old position: %v, %v", stale, err)
+			}
+			if err := c.DropSlot(t.Context(), "slotted", "consumer"); err != nil {
+				t.Fatal(err)
+			}
 			listed, err = c.Slots(t.Context(), "slotted")
 			if err != nil || len(listed) != 0 {
 				t.Fatal(listed, err)

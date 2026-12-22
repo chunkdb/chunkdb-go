@@ -53,7 +53,7 @@ tile: 6
 - `Areas` and `Areas3D` add more areas, up to 64 in all; a change inside any of them is delivered. A slot watch can inherit the stored areas or specify the same set in any order, including repeats.
 - `ChangeEvent.Blocks` has Before and After records; nil means absence, while a nil field means NULL.
 - Columns selects block fields in its declared order; chunk metadata remains complete. A name the table does not have is refused before WATCH is sent.
-- Projections follow column IDs within an epoch; a replacement table resolves the requested names again unless a schema event supplies its projection.
+- Projections follow column IDs within an epoch. The client checks the epoch and schema version before and after WATCH, including on a single endpoint. A missing epoch or a layout change during setup returns `ErrProtocol` before any rows are delivered. Reopen the watch after checking the current column names. Resuming with a position from a replaced table delivers a `ResyncEvent` first.
 - A revision orders committed changes within a table; timestamps can move backwards.
 - An epoch identifies the table's lifetime and changes when you drop and recreate it.
 - Save `event.GetPosition()` after applying the event; resume with `WatchOptions.After`.
@@ -65,7 +65,7 @@ Use [Slots](SLOTS.md) to resume a durable consumer, and [Catalog](CATALOG.md) to
 Idle Next waits use the context without a command timeout; cancelling that wait keeps the watch open.
 A schema lookup for a received event runs to its end, bounded by CommandTimeout and Close, even when the context of Next ends, so the event is not lost.
 Lookup or decoding failures end the stream, including unavailable schemas with `ErrProtocol`.
-When DESCRIBE provides an epoch, cached layouts are bound to that epoch and schema version.
+The client retains a bounded history of layouts by epoch and schema version. A missing layout triggers a fresh DESCRIBE.
 A mismatched fallback description ends decoding with `ErrProtocol`; resume or rebuild state.
 User is nil for anonymous writes; `ChunkOffset` represents coordinates outside int64.
 `ChangeEvent.Tag` and `ChunksEvent.Tag` contain the commit's tag bytes. A nil slice means there was no tag. An explicit empty tag is a non-nil, zero-length slice. See [Write tags](DATA.md#write-tags).
