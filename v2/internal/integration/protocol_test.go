@@ -122,8 +122,8 @@ func TestIntegrationRawWatchMutations(t *testing.T) {
 				t.Fatal(push)
 			}
 			if tc.kind == "replication" {
-				if push[7].Kind != ReplyNull || push[8].Kind != ReplyNull || push[9].Kind != ReplyNull {
-					t.Fatal("replication tag, txn and txn_tables must be null", push)
+				if push[7].Kind != ReplyBulk || len(push[7].Bulk) != 0 || push[8].Kind != ReplyNull || push[9].Kind != ReplyNull {
+					t.Fatal("empty replication tag, null txn and txn_tables", push)
 				}
 				return
 			}
