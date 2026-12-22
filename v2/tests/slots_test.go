@@ -1,8 +1,10 @@
 package chunkdb_test
 
 import (
+	"errors"
 	"net"
 	"slices"
+	"strings"
 	"testing"
 
 	. "github.com/chunkdb/chunkdb-go/v2"
@@ -79,6 +81,16 @@ func TestSlotPartitionsWire(t *testing.T) {
 	}
 	if !slices.Contains(server.Commands(), "ACK 14") {
 		t.Fatal(server.Commands())
+	}
+	for _, test := range []struct {
+		revision uint64
+		want     string
+	}{{8, "slot starts"}, {9, "slot partition 0 starts"}} {
+		after := &Position{Epoch: testfixture.WatchEpoch, Revision: test.revision}
+		w, err := c.Watch(ctx, "world", WatchOptions{Slot: "workers", Partitions: []int{0, 1}, Channels: channels, After: after})
+		if w != nil || !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), test.want) {
+			t.Fatalf("slot start after %v: %v, %v", after, w, err)
+		}
 	}
 }
 

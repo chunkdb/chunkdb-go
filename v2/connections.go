@@ -294,8 +294,9 @@ type ServerInfo struct {
 	ReplicationRole string
 	// ReadOnly is the access mode reported alongside ReplicationRole.
 	ReadOnly bool
-	// ReplicationGroup is the managed membership and election state at
-	// login. It is nil on a standalone server.
+	// ReplicationGroup is the group membership and election state at login.
+	// It is nil on a standalone server. Use [Client.ShowReplicationGroup]
+	// for the roster and log positions.
 	ReplicationGroup *ReplicationGroup
 
 	// Protocol is the protocol version, always 3.
@@ -507,7 +508,7 @@ type Client struct {
 	mu     sync.Mutex
 	active *conn
 	reader *conn // separate managed read route
-	lease  *conn // pinned for a managed Pool.WithClient callback
+	lease  *conn // pinned socket that is never redialed
 	closed bool
 
 	// hello describes the most recently selected connection.
@@ -515,6 +516,7 @@ type Client struct {
 	hello   *ServerInfo
 
 	// schemas caches DESCRIBE replies by table name.
+	schemaOps     schemaGate
 	schemaMu      sync.Mutex
 	schemaConn    *conn // scopes the cache to the selected multi-address connection
 	schemas       map[string]*Schema
@@ -689,7 +691,7 @@ func (c *Client) currentConnection(target **conn) (*conn, error) {
 		if err := c.lease.terminalError(); err != nil {
 			return nil, err
 		}
-		if !c.opts.group.current(c.lease) {
+		if g := c.opts.group; g != nil && !g.current(c.lease) {
 			return nil, connectionErrorf("CONNECT", nil, "the leased group session is stale")
 		}
 		return c.lease, nil
@@ -1315,10 +1317,11 @@ func (cn *conn) readLoop() {
 			reply.Message == "no slot watch is open" {
 			continue
 		}
-		areaControl := watchControl == "WATCH AREA" && (reply.Code == CodeInvalidArgument || reply.Code == CodeRateLimited) &&
+		admissionRefusal := (reply.Code == CodeRateLimited && reply.Keys["reason"] == "statements_per_sec") ||
+			(reply.Code == CodeBusy && reply.Keys["reason"] == "user_admission_memory")
+		areaControl := watchControl == "WATCH AREA" && (reply.Code == CodeInvalidArgument || reply.Code == CodeRateLimited || admissionRefusal) &&
 			!terminalReply("WATCH AREA", reply)
-		quotaRefusal := watch != nil && reply.Code == CodeRateLimited && reply.Keys["reason"] == "statements_per_sec"
-		unwatchRefused := watchControl == "UNWATCH" && quotaRefusal
+		unwatchRefused := watchControl == "UNWATCH" && admissionRefusal
 		if reply.Kind == ReplyPush {
 			if len(reply.Array) == 0 || reply.Array[0].Kind != ReplyBulk {
 				_ = cn.shutdown(protocolErrorf("", "push has no string kind"))
@@ -1349,7 +1352,7 @@ func (cn *conn) readLoop() {
 		}
 		if watch != nil && (reply.Kind == ReplyPush || (reply.Kind == ReplyError && !areaControl && !unwatchRefused)) {
 			if reply.Kind == ReplyError {
-				ackRefused := reply.Code == CodeInvalidArgument || quotaRefusal
+				ackRefused := reply.Code == CodeInvalidArgument || admissionRefusal
 				if !streaming || watch.slot == "" || !ackRefused || terminalReply("WATCH", reply) {
 					_ = cn.shutdown(replyError(PhaseResponse, "WATCH", reply))
 					return
@@ -1821,7 +1824,7 @@ func parseHelloExtensions(reply Reply, info *ServerInfo) error {
 		}
 		info.ReadOnly = readOnly.Bool
 		if group, ok := replication.Lookup("group"); ok {
-			parsed, err := parseGroupInfo("HELLO", group)
+			parsed, err := parseReplicationGroup("HELLO", group)
 			if err != nil {
 				return err
 			}
@@ -1991,6 +1994,7 @@ type PoolOptions struct {
 // request multiplexing, so parallelism comes from multiple sockets. Each
 // client keeps its own schema cache. A Pool is safe for concurrent use.
 type Pool struct {
+	schemaOps      schemaGate
 	clientOpts     Options
 	routed         bool
 	group          *groupState
@@ -2132,8 +2136,9 @@ func (p *Pool) Close() error {
 // In a managed group it pins all statements, including reads, to one leader
 // session. A failed session cannot be replaced until fn returns.
 //
-// The client is returned to the pool afterwards, or discarded when fn reports a
-// transport failure ([ErrConnection], [ErrTimeout], or [ErrTLS]).
+// Finish all client calls before fn returns. The pool discards a closed client,
+// an unfinished transaction or a lease reporting a transport failure
+// ([ErrConnection], [ErrTimeout], or [ErrTLS]).
 func (p *Pool) WithClient(ctx context.Context, fn func(context.Context, *Client) error) error {
 	_, err := withPooledClient(ctx, p, func(ctx context.Context, client *Client) (struct{}, error) {
 		if p.group != nil {
@@ -2231,6 +2236,9 @@ func (p *Pool) take(ctx context.Context) (*Client, error) {
 }
 
 func (p *Pool) release(client *Client, discard bool) {
+	client.mu.Lock()
+	discard = discard || client.closed || len(client.txGate) != 0
+	client.mu.Unlock()
 	p.mu.Lock()
 	closed := p.closed
 	p.mu.Unlock()

@@ -1,6 +1,7 @@
 package chunkdb
 
 import (
+	"context"
 	"errors"
 	"math"
 	"net"
@@ -13,6 +14,115 @@ import (
 	"github.com/chunkdb/chunkdb-go/v2/internal/fakeserver"
 	"github.com/chunkdb/chunkdb-go/v2/internal/testfixture"
 )
+
+func TestPoolSwapInvalidatesWarmedLeasesAndPendingFetches(t *testing.T) {
+	ctx := t.Context()
+	describe := func(table, typ string) string {
+		return fakeserver.DescribeReply(table, 1, []string{testfixture.FakeColumn(1, "v", typ, false, false, testfixture.RespNull)})
+	}
+	var swapped atomic.Bool
+	server := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, cn net.Conn, line string) {
+		switch line {
+		case "DESCRIBE a", "DESCRIBE b":
+			table := strings.TrimPrefix(line, "DESCRIBE ")
+			typ := "u64"
+			if (table == "b") != swapped.Load() {
+				typ = "f64"
+			}
+			fakeserver.WriteRaw(cn, describe(table, typ))
+		case "swap tables a, b":
+			swapped.Store(true)
+			fakeserver.WriteSimple(cn, "OK")
+		default:
+			t.Error("unexpected send", line)
+			fakeserver.WriteServerError(cn, "ERR INVALID_ARGUMENT unexpected statement")
+		}
+	}))
+	pool := newTestPool(t, server, func(o *PoolOptions) { o.MinConnections = 2 })
+	err := pool.WithClient(ctx, func(ctx context.Context, held *Client) error {
+		for _, name := range []string{"a", "b"} {
+			if _, err := held.Schema(ctx, name); err != nil {
+				return err
+			}
+			if _, err := pool.Describe(ctx, name); err != nil {
+				return err
+			}
+		}
+		generation := held.beginSchemaFetch("a")
+		if _, err := pool.Do(ctx, "swap tables a, b"); err != nil {
+			return err
+		}
+		if _, err := held.keepSchema("a", generation, fakeserver.ReadOne(t, describe("a", "u64")), nil); err != nil {
+			return err
+		}
+		if held.cachedSchema("a") != nil || held.cachedSchema("b") != nil {
+			t.Fatal("swap left a stale schema on another lease")
+		}
+		if _, err := held.SetBlock(ctx, "a", 0, 0, Record{"v": uint64(1)}); !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "float") {
+			t.Fatalf("wrong type after swap: %v", err)
+		}
+		_, err := withSchema(ctx, held, "a", func(context.Context, *Schema) (int, error) {
+			// A mutation cannot start between schema selection and the send.
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			if unlock, err := pool.schemaOps.enter(cancelled, true); !errors.Is(err, ErrTimeout) {
+				if unlock != nil {
+					unlock()
+				}
+				t.Fatal("mutation could overlap a typed send", err)
+			}
+			return 0, nil
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRawRecreateInvalidatesTableNamedIf(t *testing.T) {
+	ctx := t.Context()
+	var recreated atomic.Bool
+	server := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, cn net.Conn, line string) {
+		switch line {
+		case "DESCRIBE if":
+			typ := "u64"
+			if recreated.Load() {
+				typ = "f64"
+			}
+			fakeserver.WriteRaw(cn, fakeserver.DescribeReply("if", 1, []string{testfixture.FakeColumn(1, "v", typ, false, false, testfixture.RespNull)}))
+		case "DROP TABLE if":
+			fakeserver.WriteSimple(cn, "OK")
+		case "CREATE TABLE if (v f64)":
+			recreated.Store(true)
+			fakeserver.WriteSimple(cn, "OK")
+		default:
+			t.Error("unexpected send", line)
+			fakeserver.WriteServerError(cn, "ERR INVALID_ARGUMENT unexpected statement")
+		}
+	}))
+	pool := newTestPool(t, server, func(o *PoolOptions) { o.MinConnections = 2 })
+	err := pool.WithClient(ctx, func(ctx context.Context, held *Client) error {
+		for _, statement := range []string{"DROP TABLE if", "CREATE TABLE if (v f64)"} {
+			if _, err := held.Schema(ctx, "if"); err != nil {
+				return err
+			}
+			if _, err := pool.Do(ctx, statement); err != nil {
+				return err
+			}
+			if held.cachedSchema("if") != nil {
+				t.Fatalf("%s left a stale schema on another lease", statement)
+			}
+		}
+		if _, err := held.SetBlock(ctx, "if", 0, 0, Record{"v": uint64(1)}); !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "float") {
+			t.Fatalf("wrong type after recreate: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestIndexDDLAndCachedDescribe(t *testing.T) {
 	const committedMessage = "index definition committed; run RECOVER TABLE before using the table"
@@ -226,6 +336,15 @@ func TestTableStatementTarget(t *testing.T) {
 		"DROP TABLE IF NOT world":                              "",
 		"CREATE TABLE IF EXISTS x land (id u8)":                "",
 		"DROP TABLE IF EXISTS":                                 "",
+		"DROP TABLE if":                                        "if",
+		"CREATE TABLE if (v f64)":                              "if",
+		"CREATE TABLE if(v f64)":                               "if",
+		"MIGRATE 'm3' CREATE TABLE if (v u64)":                 "if",
+		"DROP TABLE IF EXISTS if":                              "if",
+		"CREATE TABLE IF NOT EXISTS if (v u64)":                "if",
+		"CREATE INDEX if ON world (id)":                        "world",
+		"DROP INDEX if ON world":                               "world",
+		"DROP INDEX IF EXISTS if ON world":                     "world",
 		"DESCRIBE world":                                       "",
 		"DROP COLUMN x y":                                      "",
 	}

@@ -351,12 +351,13 @@ func TestIntegrationTransactionRollback(t *testing.T) {
 }
 
 func TestIntegrationTransactionRefusedStatements(t *testing.T) {
-	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{})
+	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{AuthNone: true})
+	raw := openProtocolSocket(t, server)
 	client := testclient.Connect(t, server, nil)
 	ctx := t.Context()
 	createTable(t, client, "things", typesSpec)
 
-	// Statements sent with Do on one connection: the server refuses all but
+	// On a dedicated protocol socket, the server refuses all but
 	// the block, chunk and area statements, DESCRIBE and PING inside a
 	// transaction, and IF VERSION, and keeps the transaction open.
 	steps := []struct {
@@ -373,26 +374,27 @@ func TestIntegrationTransactionRefusedStatements(t *testing.T) {
 		{"PING", ""},
 	}
 	for _, step := range steps {
-		reply, err := client.Do(ctx, step.statement)
-		if step.code == "" && err != nil {
-			t.Fatalf("%s: %v", step.statement, err)
-		}
-		if step.code != "" && !chunkdb.IsCode(err, step.code) {
-			t.Fatalf("%s: got %v, %v; want %s", step.statement, reply, err, step.code)
+		raw.send(step.statement)
+		reply := raw.read()
+		if reply.Code != step.code || (reply.Kind == chunkdb.ReplyError) != (step.code != "") {
+			t.Fatalf("%s: got %v, want code %q", step.statement, reply, step.code)
 		}
 	}
-	reply, err := client.Do(ctx, "COMMIT")
-	if version, ok := reply.Uint64(); err != nil || !ok || version == 0 {
-		t.Fatalf("COMMIT: %v, %v", reply, err)
+	raw.send("COMMIT")
+	reply := raw.read()
+	if version, ok := reply.Uint64(); !ok || version == 0 {
+		t.Fatalf("COMMIT: %v", reply)
 	}
 	if got, _ := client.GetBlock(ctx, "things", 0, 0, "id"); got["id"] != uint64(4) {
 		t.Fatalf("got %v", got)
 	}
-	if _, err := client.Do(ctx, "COMMIT"); !chunkdb.IsCode(err, chunkdb.CodeInvalidArgument) {
-		t.Fatalf("COMMIT without a transaction: got %v", err)
+	raw.send("COMMIT")
+	if reply := raw.read(); reply.Code != chunkdb.CodeInvalidArgument {
+		t.Fatalf("COMMIT without a transaction: got %v", reply)
 	}
-	if reply, err := client.Do(ctx, "ROLLBACK"); err != nil || reply.Text != "OK" {
-		t.Fatalf("ROLLBACK without a transaction: %v, %v", reply, err)
+	raw.send("ROLLBACK")
+	if reply := raw.read(); reply.Text != "OK" {
+		t.Fatalf("ROLLBACK without a transaction: %v", reply)
 	}
 }
 
@@ -435,75 +437,74 @@ func TestIntegrationTransactionDisconnectRollsBack(t *testing.T) {
 	}
 }
 
-func TestIntegrationTransactionConflictAtAStatement(t *testing.T) {
-	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{Workers: 4, Args: []string{"--txn-max-duration-ms", "200"}})
-	client := testclient.Connect(t, server, func(o *chunkdb.Options) { o.Table = "things" })
-	ctx := t.Context()
-	createTable(t, client, "things", typesSpec)
-
-	// A transaction open longer than the server allows ends with CONFLICT
-	// duration at its next statement; the second attempt is quick.
-	attempts := 0
-	version, err := client.Transaction(ctx, func(tx *chunkdb.Tx) error {
-		attempts++
-		if err := tx.SetBlock(ctx, "", 0, 0, chunkdb.Record{"id": attempts}); err != nil {
-			return err
-		}
-		if attempts == 1 {
-			time.Sleep(400 * time.Millisecond)
-			_, err := tx.GetBlock(ctx, "", 0, 0)
-			var conflict *chunkdb.ConflictError
-			if !errors.As(err, &conflict) || conflict.Reason != chunkdb.ConflictDuration {
-				t.Errorf("got %v, want a duration conflict", err)
-			}
-			// A statement after the conflict is not applied.
-			if err := tx.SetBlock(ctx, "", 20, 20, chunkdb.Record{"id": 9}); !errors.Is(err, chunkdb.ErrConflict) {
-				t.Errorf("got %v, want the conflict again", err)
-			}
-			return err
-		}
-		return nil
+func TestIntegrationTransactionDuration(t *testing.T) {
+	const duration = 200 * time.Millisecond
+	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{
+		AuthNone: true, Args: []string{"--txn-max-duration-ms", fmt.Sprint(duration.Milliseconds())},
 	})
-	if err != nil || version == 0 || attempts != 2 {
-		t.Fatalf("Transaction: %d, %v after %d attempts", version, err, attempts)
-	}
-	if got, _ := client.GetBlock(ctx, "", 0, 0, "id"); got["id"] != uint64(2) {
-		t.Fatalf("got %v, want the second attempt's write", got)
-	}
-	if got, err := client.GetBlock(ctx, "", 20, 20); err != nil || got != nil {
-		t.Fatalf("got %v, %v; want the write after the conflict absent", got, err)
+	client := testclient.Connect(t, server, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	createTable(t, client, "things", typesSpec)
+	if _, err := client.Schema(ctx, "things"); err != nil {
+		t.Fatal(err)
 	}
 
-	// On the wire: after a statement's CONFLICT every statement answers the
-	// same CONFLICT and nothing applies, until ROLLBACK closes the
-	// transaction.
-	raw := testclient.Connect(t, server, nil)
-	if _, err := raw.Do(ctx, "BEGIN"); err != nil {
-		t.Fatalf("BEGIN: %v", err)
+	// A pause at any point after BEGIN can expire the transaction. Check
+	// the reason on the first affected statement, without timing a retry.
+	_, err := client.Transaction(ctx, func(tx *chunkdb.Tx) error {
+		err := tx.SetBlock(ctx, "things", 0, 0, chunkdb.Record{"id": 1})
+		if err == nil {
+			<-time.After(duration)
+			_, err = tx.GetBlock(ctx, "things", 0, 0)
+		}
+		if later := tx.SetBlock(ctx, "things", 20, 20, chunkdb.Record{"id": 9}); !errors.Is(later, chunkdb.ErrConflict) {
+			t.Errorf("after expiry: %v", later)
+		}
+		return err
+	}, chunkdb.TxRetries(0))
+	var conflict *chunkdb.ConflictError
+	if !errors.As(err, &conflict) || conflict.Reason != chunkdb.ConflictDuration {
+		t.Fatalf("expected duration conflict, got %v", err)
 	}
-	if _, err := raw.Do(ctx, "SET BLOCK 30 30 IN things id = 1"); err != nil {
-		t.Fatalf("SET BLOCK: %v", err)
+
+	// On the wire the conflict persists until ROLLBACK.
+	raw := openProtocolSocket(t, server)
+	raw.send("BEGIN")
+	if reply := raw.read(); reply.Text != "OK" {
+		t.Fatal(reply)
 	}
-	time.Sleep(400 * time.Millisecond)
+	<-time.After(duration)
 	for _, statement := range []string{"GET BLOCK 30 30 FROM things", "SET BLOCK 31 31 IN things id = 1", "PING", "BEGIN"} {
-		if _, err := raw.Do(ctx, statement); !errors.Is(err, chunkdb.ErrConflict) {
-			t.Fatalf("%s: got %v, want CONFLICT", statement, err)
+		raw.send(statement)
+		if reply := raw.read(); reply.Code != chunkdb.CodeConflict || reply.Keys["reason"] != chunkdb.ConflictDuration {
+			t.Fatalf("%s: got %v, want duration conflict", statement, reply)
 		}
 	}
-	if reply, err := raw.Do(ctx, "ROLLBACK"); err != nil || reply.Text != "OK" {
-		t.Fatalf("ROLLBACK: %v, %v", reply, err)
+	raw.send("ROLLBACK")
+	if reply := raw.read(); reply.Text != "OK" {
+		t.Fatalf("ROLLBACK: %v", reply)
 	}
-	for _, at := range [][2]int64{{30, 30}, {31, 31}} {
-		if got, err := raw.GetBlock(ctx, "things", at[0], at[1]); err != nil || got != nil {
+	for _, at := range [][2]int64{{0, 0}, {20, 20}, {30, 30}, {31, 31}} {
+		if got, err := client.GetBlock(ctx, "things", at[0], at[1]); err != nil || got != nil {
 			t.Fatalf("block %v: got %v, %v; want it absent", at, got, err)
 		}
 	}
+}
 
+func TestIntegrationTransactionConflictAtAStatement(t *testing.T) {
+	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{Workers: 4})
+	client := testclient.Connect(t, server, func(o *chunkdb.Options) { o.Table = "things" })
+	ctx := t.Context()
+	createTable(t, client, "things", typesSpec)
+	if _, err := client.SetBlock(ctx, "", 0, 0, chunkdb.Record{"id": 1}); err != nil {
+		t.Fatal(err)
+	}
 	// ALTER TABLE during a transaction ends it with CONFLICT table_changed;
 	// the next attempt uses the new schema.
 	other := testclient.Connect(t, server, func(o *chunkdb.Options) { o.Table = "things" })
-	attempts = 0
-	_, err = client.Transaction(ctx, func(tx *chunkdb.Tx) error {
+	attempts := 0
+	_, err := client.Transaction(ctx, func(tx *chunkdb.Tx) error {
 		attempts++
 		if _, err := tx.GetBlock(ctx, "", 0, 0); err != nil {
 			return err
@@ -520,6 +521,61 @@ func TestIntegrationTransactionConflictAtAStatement(t *testing.T) {
 	}
 	if got, _ := client.GetBlock(ctx, "", 0, 0, "extra"); got["extra"] != uint64(4) {
 		t.Fatalf("got %v", got)
+	}
+}
+
+func TestIntegrationCommitQuotaRollsBack(t *testing.T) {
+	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{Workers: 4})
+	ctx := t.Context()
+	admin := testclient.Connect(t, server, nil)
+	createTable(t, admin, "things", typesSpec)
+	const password = "limited-password"
+	if err := admin.CreateUser(ctx, "limited", password, chunkdb.CreateUserOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.Grant(ctx, chunkdb.RightWrite, "things", "limited"); err != nil {
+		t.Fatal(err)
+	}
+	writer := testclient.Connect(t, server, func(o *chunkdb.Options) { o.URI = server.URIAs("limited", password) })
+	if _, err := writer.Schema(ctx, "things"); err != nil {
+		t.Fatal(err)
+	}
+	limit := func(n uint64) {
+		t.Helper()
+		if err := admin.SetUserLimits(ctx, "limited", chunkdb.UserLimits{StatementsPerSec: &n}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// COMMIT is refused only while BEGIN is inside the one-second quota
+	// window. After a longer pause it may succeed; then undo the write and
+	// start a new window.
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		limit(2)
+		started := time.Now()
+		_, err = writer.Transaction(ctx, func(tx *chunkdb.Tx) error {
+			return tx.SetBlock(ctx, "things", 0, 0, chunkdb.Record{"id": 1})
+		})
+		if err != nil || time.Since(started) < time.Second {
+			break
+		}
+		limit(0)
+		if _, err := admin.DeleteBlock(ctx, "things", 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var refused *chunkdb.Error
+	if !errors.As(err, &refused) || refused.Command != "COMMIT" || refused.ServerCode != chunkdb.CodeRateLimited || refused.RetryClass != chunkdb.RetryBackoff {
+		t.Fatalf("expected quota refusal at COMMIT, got %v", err)
+	}
+	limit(0)
+	for _, reader := range []*chunkdb.Client{writer, admin} {
+		if got, err := reader.GetBlock(ctx, "things", 0, 0); err != nil || got != nil {
+			t.Fatalf("staged value visible after refused COMMIT: %v, %v", got, err)
+		}
+	}
+	if version, err := writer.SetBlock(ctx, "things", 1, 1, chunkdb.Record{"id": 2}); err != nil || version == 0 {
+		t.Fatalf("expected autocommit after refused COMMIT: %d, %v", version, err)
 	}
 }
 

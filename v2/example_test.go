@@ -2,6 +2,7 @@ package chunkdb_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -103,7 +104,7 @@ func ExampleClient_GetChunk() {
 	}
 	chunk := chunkdb.NewChunk(schema)
 	chunk.SetBlock(0, 0, chunkdb.Record{"tile": 5, "label": "lake"})
-	if _, err := client.SetChunk(ctx, "world_go", 2, 0, chunk); err != nil {
+	if _, err := client.SetChunk(ctx, "world_go", 2, 0, chunk, chunkdb.IfAbsent()); err != nil {
 		log.Fatal(err)
 	}
 	read, err := client.GetChunk(ctx, "world_go", 2, 0)
@@ -270,8 +271,9 @@ func ExampleConnect() {
 	// docs:end ExampleConnect
 }
 
-// This example reads a block from a managed group using the seed addresses
-// and credentials in a chunks:// URI.
+// This example writes to a managed group and reads from a follower, using the
+// seed addresses and credentials in a chunks:// URI. A write with an unknown
+// outcome is checked on the leader before the program decides what to do.
 func ExampleConnect_managedGroup() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -286,6 +288,22 @@ func ExampleConnect_managedGroup() {
 		log.Fatal(err)
 	}
 	defer client.Close()
+
+	_, err = client.SetBlock(ctx, "world_go", 0, 0, chunkdb.Record{"id": 42})
+	var failure *chunkdb.Error
+	if errors.As(err, &failure) && failure.RetryClass == chunkdb.RetryUnknownOutcome {
+		// A read-write transaction reads from the leader.
+		_, err = client.Transaction(ctx, func(tx *chunkdb.Tx) error {
+			block, err := tx.GetBlock(ctx, "world_go", 0, 0)
+			fmt.Println("write not confirmed, the leader has", block)
+			return err
+		})
+	}
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// This read can come from a follower and lag behind the write.
 	block, err := client.GetBlock(ctx, "world_go", 0, 0)
 	if err != nil {
 		log.Fatal(err)

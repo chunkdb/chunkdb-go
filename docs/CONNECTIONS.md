@@ -62,11 +62,25 @@ The client checks `quorum_failover` and the nested `replication.group` in each a
 
 Writes, read-write transactions and watches require a leader in the highest observed term with both fences clear. Group membership changes can be available while the server still refuses application writes with `replication_fenced`. See the [group protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md).
 
-After a disconnect the next operation rediscovers the route. Reconnect waits 50 ms after a dropped connection or leadership refusal. Discovery makes up to three passes, waiting 50 ms and then 100 ms between unsuccessful passes. Use a context deadline to bound the entire operation. After `INVALID_ARGUMENT` with `not_leader`, `stale_term` or `no_quorum`, the client can repeat a refused standalone statement once on a fresh session. It never repeats a write after a lost reply or `OUTCOME_UNKNOWN`. Check the result before issuing another write.
+After a disconnect the next operation rediscovers the route. Reconnect waits 50 ms after a dropped connection or leadership refusal. Discovery makes up to three passes with 50 ms and 100 ms between them. While a member that can take part in an election still answers, it makes up to eight passes with doubling waits of at most 800 ms, about three seconds of waiting. Use a context deadline to bound the entire operation.
 
-`Pool.WithClient` pins reads and writes to one leader session for the callback. Transactions stay on their original socket. A leadership refusal ends the session and returns the error to the caller. Use the transaction and watch methods for connection-bound operations. Numeric version guards, connection controls and manual promotion require a direct client.
+| Reply to a write | Client |
+|---|---|
+| `INVALID_ARGUMENT` with `not_leader`, `stale_term` or `no_quorum` | The write was not applied. The client finds the leader again and repeats a standalone statement once. A second refusal is returned. |
+| Other `INVALID_ARGUMENT` reasons, including `replication_fenced` and `membership_pending` | Returned without another attempt. |
+| `OUTCOME_UNKNOWN`, or a lost connection or deadline after sending | Returned with `RetryClass` `unknown_outcome` and never repeated. The write may have applied or may still apply. |
+
+For `not_leader`, `Error.Metadata.LeaderID` and `LeaderEndpoint` hold the leader named by the server, or are empty. After an unknown outcome, check the data on the leader with a read-write `Transaction` or a client using `ReadLeader`. A follower can lag. `Metadata.Stage` and `Metadata.Reason` tell which step was not confirmed. While the outcome is pending, an absent write can still appear later, so repeat only a write that is safe to apply twice.
+
+`Pool.WithClient` pins reads and writes to one leader session for the callback. Transactions stay on their original socket. There a leadership refusal ends the session and returns the error to the caller. Use the transaction and watch methods for connection-bound operations. Numeric version guards, connection controls and manual promotion require a direct client.
 
 A managed watch can reconnect to the same member using the resume rules below. If discovery selects another member, `Next` returns `ErrConnection` before subscribing there. Close the old watch and reopen from the last processed position. Handle a resync by rebuilding the baseline.
+
+### Inspect membership and open peer sessions
+
+With MONITOR or ADMIN on `*`, call `client.ShowReplicationGroup(ctx)` or its pool equivalent. It works on any server and reports that server's state: `standalone`, `bootstrap_required` or `bootstrapped`. In a managed group the read preference selects the server. The result has both fences, the term, role and leader hint, and the `Voters`, `IncomingVoters` and `Learners` rosters. `Role` is empty before the member takes part in elections. `Committed` and `Last` are nil when the server omits them. A term and index of zero denote genesis.
+
+For peer access, configure a direct client with verified TLS, a peer user and channel binding. Pass the group ID, sending member ID, expected receiver ID, genesis and roster digest in `ReplicationPeerOptions` to `client.OpenReplicationPeer`. The client verifies the receiver and opens a separate session that you must close. Check `peer.CanFetch()` before calling `peer.Fetch(ctx, preceding, offset)`. It returns the raw [fetch reply](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#fetch-committed-log-entries). Read all fragments on that session. After a disconnect, open a new peer and resume from a verified position.
 
 ## Connect to several addresses
 
@@ -92,11 +106,11 @@ After a lost connection or a write rejected with `INVALID_ARGUMENT reason=follow
 
 Use a direct, single-address client for `IfVersion`, `Cancel`, and `KillConnection`, including the equivalent statements through `Do`. Obtain the version from the same table epoch or the connection ID from the same server process. The server compares these numbers without their source identity. For a write with `RETURNING`, a row-decoding error can accompany a confirmed `Applied` and `Version` in the result.
 
-For a multi-address watch, `Next` can rediscover once per call after the connection is lost or the server ends a failed feed. It resumes with `AFTER` at the last completed position returned by `Next`. Process each event before calling `Next` again. Before the first event, it uses your requested `After` position or, for a non-slot table watch, the original start position. The server decides whether the old position is continuous across promotion.
+For a multi-address watch, `Next` can rediscover once per call after the connection is lost or the server ends a failed feed. Table watches resume with `AFTER` at the last completed position returned by `Next`. Process each event before calling `Next` again. Before the first event, a table watch uses your requested `After` position or, for a non-slot watch, the original start position. The server decides whether the old position is continuous across promotion. A [catalog watch](CATALOG.md) reconnects without `AFTER` and delivers a `ResyncEvent` before the new snapshot, even within the same epoch.
 
 After a table `ResyncEvent`, keep consuming and buffering while you rebuild if your baseline needs it. Then close the watch and reopen it with `After` set to the rebuilt, applied position to restore automatic reconnect. Automatic reconnect stays disabled on the original watch. For a catalog watch, rebuild from the next snapshot on that stream. See [Rebuild after resync](https://github.com/chunkdb/chunkdb/blob/main/docs/FEED_RESUME.md#rebuild-after-resync).
 
-A projected watch reattaches by matching the original column IDs to their current names in the same epoch. If the client cannot verify the IDs or sees a schema change during attachment, it returns an error before delivering rows. After promotion, open a new projected watch with the desired columns as part of rebuilding.
+A projected watch reattaches by matching the original column IDs to their current names in the same epoch. On every attachment, including a direct connection, the client checks the epoch and schema version with another DESCRIBE on the same endpoint. Allow a second connection for this check. A missing epoch or concurrent schema change stops attachment before delivery. After promotion, open a new projected watch with the desired columns as part of rebuilding.
 
 Before any event arrives on a watch opened without `AFTER`, a slot watch uses the slot's saved position and a catalog watch requests its initial snapshot. Slot watches keep their slot and filters and reattach without takeover. A slot schema push can share a revision with a change and leaves the resume position at the previous completed event. Promotion carries no slots. An absent slot returns the server's error, and a slot that starts ahead of the consumer returns a rebuild error before delivering later events. After a successful `ReplaceAreas`, automatic resume uses the replacement areas once delivery reaches the transition position. An earlier disconnect returns an error because part of the old-area stream may be missing.
 
@@ -151,7 +165,8 @@ fmt.Println("pool connected")
 pool connected
 ```
 
-Pool mirrors statement methods and Transaction; `WithClient` holds one lease for several calls.
+Pool mirrors statement methods and Transaction. `WithClient` holds one lease for several calls. Finish using the client before the callback returns.
+Table changes through a pool wait for typed operations using a schema and invalidate affected cached schemas on every lease, including pending lookups. Coordinate changes made outside that pool with writers and refresh affected schemas with `Describe`.
 AcquireTimeout bounds waiting for a lease; zero follows CommandTimeout, and a negative value leaves deadlines to the context.
 Idle connections do not reserve server workers.
 
@@ -208,6 +223,7 @@ The classes are `reread`, `rerun`, `backoff`, `unknown_outcome`, and `fatal`.
 `CodeDiskFull` has class `backoff`. For `min_free_disk`, metadata reports `Available` and `Limit`. For `max_disk_bytes`, it reports `Table`, `Used` and `Limit`. Both limits refuse the request before changes. A filesystem refusal has reason `disk_full`. For a catalog change, this can follow publication, so check the catalog before retrying. A failed durability barrier can return `CodeOutcomeUnknown` with `Metadata.Stage` set to `barrier_sync` and the affected `Metadata.Table` when supplied.
 Unknown codes are fatal; never replay a write blindly after `OUTCOME_UNKNOWN`.
 
+`Client.Do` and `Pool.Do` reject transaction controls, WATCH, ACK, UNWATCH and replication peer commands, including inside `WithClient`. Use `Transaction`, the watch methods or `OpenReplicationPeer` for these sessions.
 `Do` requires one parameter frame per lexical `$digits` occurrence outside quoted text.
 Valid unique contiguous parameters still bind by numeric index, including when `$2` precedes `$1`.
 `Reply.BigInt` preserves RESP3 big numbers exactly; Int64 and Uint64 report whether the value fits.

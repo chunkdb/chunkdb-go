@@ -166,6 +166,9 @@ type ErrorMetadata struct {
 	// and index lookup columns. Applied is set only with explicit outcome metadata.
 	Chunk, Columns string
 	Applied        *bool
+	// LeaderID and LeaderEndpoint name the leader known to a member that refused
+	// a write with reason not_leader. Both are empty while it knows none.
+	LeaderID, LeaderEndpoint string
 }
 
 const (
@@ -626,6 +629,7 @@ func errorMetadata(keys map[string]string) ErrorMetadata {
 		LoginReason: keys["login_reason"], SlotReason: keys["slot_reason"],
 		Check: keys["check"], Feature: keys["feature"], Option: keys["option"],
 		Bound: keys["bound"], Chunk: keys["chunk"], Columns: keys["columns"],
+		LeaderID: keys["leader_id"], LeaderEndpoint: keys["leader_endpoint"],
 	}
 	for key, dest := range map[string]**uint64{"current": &m.Current, "expected": &m.Expected, "actual": &m.Actual, "revision": &m.Revision, "connection_id": &m.ConnectionID, "retry_after_ms": &m.RetryAfterMS, "floor": &m.Floor, "available": &m.Available, "used": &m.Used, "limit": &m.Limit, "required": &m.Required} {
 		if value, err := strconv.ParseUint(keys[key], 10, 64); err == nil {

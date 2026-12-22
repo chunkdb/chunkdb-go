@@ -3,6 +3,7 @@ package chunkdb
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,8 +44,11 @@ type WatchOptions struct {
 	Areas []Area
 	// Areas3D is the three-dimensional form of Areas and adds to Area3D.
 	Areas3D []Area3D
-	After   *Position
-	// Columns selects block columns in order; nil inherits slot filters.
+	// After is the last applied position. A slot starting ahead of it
+	// returns [ErrProtocol] so the consumer can rebuild before acknowledging.
+	After *Position
+	// Columns selects block columns in order. Nil inherits slot filters.
+	// Explicit projections require a stable epoch and schema version through setup.
 	Columns  []string
 	NoBefore bool
 	Chunks   bool
@@ -126,30 +130,33 @@ type watchSchemaKey struct {
 // Close can interrupt a pending Next. Closing the originating Client or Pool
 // does not close a Watch: callers must close each watch themselves.
 type Watch struct {
-	client         *Client
-	metadataMu     sync.Mutex
-	metadataCancel context.CancelFunc
-	metadata       *Client
-	conn           *conn
-	table          string
-	start          Position
-	schemas        map[watchSchemaKey][]Column
-	schemaDetails  map[watchSchemaKey]*Schema
-	columnNames    []string
-	columnIDs      []uint32
-	columnEpoch    string
-	pushes         chan Reply
-	closing, done  chan struct{}
-	nextGate       chan struct{}
-	closeOnce      sync.Once
-	closeErr       error
-	slot           string
-	controlGate    chan struct{}
-	ackContext     context.Context
-	ackCancel      context.CancelFunc
-	ackMu          sync.Mutex
-	delivered      Position
-	resume         *watchResume
+	client          *Client
+	metadataMu      sync.Mutex
+	metadataCancel  context.CancelFunc
+	metadata        *Client
+	conn            *conn
+	table           string
+	start           Position
+	schemaDetails   map[watchSchemaKey]*Schema
+	schemaOrder     []watchSchemaKey
+	columnNames     []string
+	columnIDs       []uint32
+	columnEpoch     string
+	resyncEpoch     string // epoch of a resync owed before data, under nextGate
+	pushes          chan Reply
+	closing, done   chan struct{}
+	nextGate        chan struct{}
+	closeOnce       sync.Once
+	closeErr        error
+	slot            string
+	partitions      []int
+	partitionFloors []uint64
+	controlGate     chan struct{}
+	ackContext      context.Context
+	ackCancel       context.CancelFunc
+	ackMu           sync.Mutex
+	delivered       Position
+	resume          *watchResume
 
 	member          bool
 	assignment      SlotAssignment
@@ -248,6 +255,7 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 		return nil, requestErrorf("WATCH", "epoch must be 32 hex digits")
 	}
 	w := c.newWatch(name, opts.Slot, feature)
+	w.partitions = append([]int(nil), opts.Partitions...)
 	w.member = opts.Member != ""
 	w.columnNames = append([]string(nil), opts.Columns...)
 	opened := false
@@ -290,27 +298,24 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 	if err != nil {
 		return nil, err
 	}
-	if len(w.client.opts.addresses) != 0 {
-		if opts.Slot != "" && opts.After != nil {
-			if err := checkSlotResumeStart(start, *opts.After); err != nil {
-				return nil, err
-			}
+	if opts.Slot != "" && !w.member {
+		if err := w.verifySlotStart(ctx, cn, start, opts.After); err != nil {
+			return nil, err
 		}
-		if w.columnNames != nil {
-			if err := w.verifyProjection(ctx, cn, schema); err != nil {
-				return nil, err
-			}
+	}
+	if w.columnNames != nil {
+		after := opts.After
+		if opts.Slot != "" {
+			after = nil
+		}
+		if err := w.verifyProjection(ctx, cn, start, schema, after); err != nil {
+			return nil, err
 		}
 	}
 	w.useSubscription(cn, subscription)
 	w.start, w.delivered = start, start
 	if !w.member {
 		w.enableResume(statement, areas, filters+ackTimeout, "", opts.After)
-	}
-	// A DESCRIBE without an epoch cannot prove ownership; the stream's first
-	// epoch owns the projected IDs, so later DESCRIBEs reuse them after renames.
-	if w.columnNames != nil && w.columnEpoch == "" {
-		w.columnEpoch = w.start.Epoch
 	}
 	opened = true
 	return w, nil
@@ -384,6 +389,15 @@ func (w *Watch) Next(ctx context.Context) (Event, error) {
 	if w.resume != nil && w.resume.failure != nil {
 		return nil, w.resume.failure
 	}
+	if w.resume != nil && w.resume.refreshCatalog {
+		// An incomplete inventory may never receive a correcting delta.
+		// Discard its queued pushes and request another snapshot.
+		_ = w.conn.shutdown(connectionErrorf("WATCH", nil, "catalog snapshot incomplete"))
+		if err := w.resumeWatch(ctx); err != nil {
+			return nil, err
+		}
+		return &ResyncEvent{Position: w.resume.catalogStart}, nil
+	}
 	resumed := false
 	for {
 		select {
@@ -421,6 +435,9 @@ func (w *Watch) Next(ctx context.Context) (Event, error) {
 			}
 			if err := w.resumeWatch(ctx); err != nil {
 				return nil, err
+			}
+			if w.catalog {
+				return &ResyncEvent{Position: w.resume.catalogStart}, nil
 			}
 			resumed = true
 		}
@@ -516,6 +533,12 @@ func decodeWatchRow(columns []Column, r Reply) (Record, error) {
 // Describe connections are short-lived: idle ordinary connections occupy
 // statement workers, so holding one would starve WATCH setup on small servers.
 func (w *Watch) describe(ctx context.Context, cn *conn) (*Schema, error) {
+	return watchMetadata(ctx, w, cn, func(ctx context.Context, metadata *Client) (*Schema, error) {
+		return metadata.Describe(ctx, w.table)
+	})
+}
+
+func watchMetadata[T any](ctx context.Context, w *Watch, cn *conn, read func(context.Context, *Client) (T, error)) (T, error) {
 	lookupCtx, cancel := context.WithCancel(ctx)
 	metadata := w.client.copyOptions()
 	if cn != nil && len(metadata.opts.addresses) != 0 {
@@ -530,7 +553,8 @@ func (w *Watch) describe(ctx context.Context, cn *conn) (*Schema, error) {
 		w.metadataMu.Unlock()
 		cancel()
 		_ = metadata.Close()
-		return nil, closedError("WATCH")
+		var zero T
+		return zero, closedError("WATCH")
 	default:
 	}
 	w.metadata = metadata
@@ -548,18 +572,20 @@ func (w *Watch) describe(ctx context.Context, cn *conn) (*Schema, error) {
 	}()
 	if cn != nil && w.client.opts.group != nil {
 		// The same address may now serve another member. Check the login
-		// and issue DESCRIBE on that exact socket, without a redial.
+		// and pin the lookup to that exact socket, without a redial.
+		var zero T
 		source, err := metadata.connection(lookupCtx)
 		if err != nil {
-			return nil, err
+			return zero, err
 		}
-		group := source.info.ReplicationGroup
-		if !source.info.Supports("quorum_failover") || group == nil || *group != *cn.info.ReplicationGroup {
-			return nil, protocolErrorf("WATCH", "group member or term changed during schema lookup")
+		if !source.info.Supports("quorum_failover") || !source.info.ReplicationGroup.sameSession(cn.info.ReplicationGroup) {
+			return zero, protocolErrorf("WATCH", "group member or term changed during schema lookup")
 		}
-		return w.describeOn(lookupCtx, source)
+		metadata.mu.Lock()
+		metadata.lease = source
+		metadata.mu.Unlock()
 	}
-	return metadata.Describe(lookupCtx, w.table)
+	return read(lookupCtx, metadata)
 }
 
 // DESCRIBE supplies every block column, whereas explicit watch projections
@@ -676,7 +702,8 @@ func (w *Watch) replaceAreas(ctx context.Context, areas []Area, areas3D []Area3D
 
 // Ack acknowledges applied work on a slot watch.
 // It returns after writing the request, before persistence; success has no reply.
-// [Watch.Next] reports asynchronous rejections; INVALID_ARGUMENT leaves the stream open.
+// [Watch.Next] reports asynchronous rejections. INVALID_ARGUMENT and admission
+// refusals for statements_per_sec or user_admission_memory leave the stream open.
 //
 // The client rejects revisions beyond the last change, chunks or progress event returned by Next, or Start before the first change.
 // Schema and resync events do not advance that bound.
@@ -914,16 +941,23 @@ func nullableTag(r Reply) ([]byte, error) {
 	return append([]byte{}, r.Bulk...), nil
 }
 
+// Keep a small history for interleaved schema and change pushes. A miss
+// requires an exact DESCRIBE match or the consumer must rebuild.
+const watchSchemaHistory = 8
+
 func (w *Watch) cacheSchema(schema *Schema) {
-	if w.schemas == nil {
-		w.schemas = make(map[watchSchemaKey][]Column)
-	}
 	if w.schemaDetails == nil {
 		w.schemaDetails = make(map[watchSchemaKey]*Schema)
 	}
 	key := watchSchemaKey{schema.Epoch, schema.Version}
+	if w.schemaDetails[key] == nil {
+		if len(w.schemaOrder) == watchSchemaHistory {
+			delete(w.schemaDetails, w.schemaOrder[0])
+			w.schemaOrder = w.schemaOrder[1:]
+		}
+		w.schemaOrder = append(w.schemaOrder, key)
+	}
 	w.schemaDetails[key] = schema
-	w.schemas[key] = schema.Columns
 }
 
 func (w *Watch) eventSchema(ctx context.Context, epoch string, version uint64) (*Schema, error) {
@@ -932,9 +966,6 @@ func (w *Watch) eventSchema(ctx context.Context, epoch string, version uint64) (
 	for _, key := range []watchSchemaKey{{epoch, version}, {"", version}} {
 		if schema := w.schemaDetails[key]; schema != nil {
 			return schema, nil
-		}
-		if columns, ok := w.schemas[key]; ok {
-			return &Schema{Epoch: key.epoch, Version: version, Dims: 2, Columns: columns}, nil
 		}
 	}
 	// The push is already taken from the stream, so the caller's cancellation
@@ -965,6 +996,12 @@ func (w *Watch) decode(ctx context.Context, r Reply) (Event, error) {
 	}
 	a := r.Array
 	kind := string(a[0].Bulk)
+	if w.resyncEpoch != "" {
+		if kind != "resync" || len(a) < 2 || a[1].Kind != ReplyBulk || string(a[1].Bulk) != w.resyncEpoch {
+			return nil, projectionChanged()
+		}
+		w.resyncEpoch = ""
+	}
 	if w.catalog && kind != "catalog" && kind != "progress" && kind != "resync" {
 		return bad()
 	}
@@ -1266,10 +1303,11 @@ func nullableUint64(r Reply) (*uint64, error) {
 //
 // [Watch.Start] is the catalog epoch and revision. [Watch.Next] returns
 // [*CatalogEvent] values; the first is a snapshot of available visible
-// tables, users and slots. A [*ResyncEvent] means the watch fell behind:
-// discard the catalog you built and rebuild it from the next snapshot.
-// A [*ProgressEvent] moves the position without a change.
-// Use [Client.WatchCatalogAfter] to resume from a saved event or progress.
+// tables, users and slots. After a [ResyncEvent], discard the old catalog.
+// Wait for a complete snapshot before saving progress or applying deltas.
+// Multi-address watches signal resync on reconnect and request a fresh
+// snapshot on the next call after an incomplete inventory. On a direct
+// connection, reopen the watch after an incomplete snapshot.
 // A catalog watch has no slot, so [Watch.Ack] is refused.
 func (c *Client) WatchCatalog(ctx context.Context) (*Watch, error) {
 	return c.openWatchWithoutDescribe(ctx, "", "WATCH CATALOG", "watch_catalog", nil)
@@ -1277,6 +1315,8 @@ func (c *Client) WatchCatalog(ctx context.Context) (*Watch, error) {
 
 // WatchCatalogAfter resumes a catalog view from a saved position. An epoch
 // mismatch or unavailable history produces a resync and a fresh catalog.
+// Resume only a complete view with unchanged identity and permissions.
+// Otherwise start a new view with [Client.WatchCatalog].
 // With the catalog_revision storage feature, the current position survives a restart.
 func (c *Client) WatchCatalogAfter(ctx context.Context, after Position) (*Watch, error) {
 	if !wire.ValidEpoch(after.Epoch) {
@@ -1577,6 +1617,10 @@ type watchResume struct {
 	stopped  bool
 
 	failure error // terminal resume validation error, under nextGate
+	// Catalog positions carry no permission information. Always replace
+	// the view on reconnect, including after a manual initial AFTER.
+	catalogStart                    Position
+	awaitingCatalog, refreshCatalog bool
 }
 
 func (c *Client) newWatch(table, slot, feature string) *Watch {
@@ -1674,15 +1718,29 @@ func (w *Watch) resumeProjection(ctx context.Context, cn *conn) (string, *Schema
 
 // A schema change between resolving IDs and opening WATCH could bind a reused
 // name to a different ID. Verify on the same endpoint before delivering pushes.
-func (w *Watch) verifyProjection(ctx context.Context, cn *conn, before *Schema) error {
+// For a position the table cannot continue from, such as one of a replaced
+// table, WATCH repeats requested and then sends a resync. That resync must
+// confirm the epoch before any other event.
+func (w *Watch) verifyProjection(ctx context.Context, cn *conn, start Position, before *Schema, requested *Position) error {
 	after, err := w.describe(ctx, cn)
 	if err != nil {
 		return err
 	}
-	if before.Epoch != after.Epoch || before.Version != after.Version {
-		return protocolErrorf("WATCH", "table schema changed while opening its projected watch; reopen the watch")
+	w.resyncEpoch = ""
+	if start.Epoch != before.Epoch {
+		if requested == nil || start.Revision != requested.Revision || !strings.EqualFold(start.Epoch, requested.Epoch) {
+			return projectionChanged()
+		}
+		w.resyncEpoch = before.Epoch
+	}
+	if before.Epoch == "" || before.Epoch != after.Epoch || before.Version != after.Version {
+		return projectionChanged()
 	}
 	return nil
+}
+
+func projectionChanged() error {
+	return protocolErrorf("WATCH", "table schema changed while opening its projected watch; reopen the watch")
 }
 
 func checkSlotResumeStart(start, requested Position) error {
@@ -1691,6 +1749,62 @@ func checkSlotResumeStart(start, requested Position) error {
 			start.Epoch, start.Revision, requested.Epoch, requested.Revision)
 	}
 	return nil
+}
+
+// WATCH reports the minimum over the held partitions. After acquiring
+// them, check the individual floors on the same endpoint before any ACK.
+func (w *Watch) verifySlotStart(ctx context.Context, cn *conn, start Position, after *Position) error {
+	if after != nil {
+		if err := checkSlotResumeStart(start, *after); err != nil {
+			return err
+		}
+	} else if len(w.client.opts.addresses) == 0 {
+		return nil // No local position and no automatic reconnect.
+	}
+	if len(w.partitions) == 1 || (len(w.partitions) == 0 && !cn.info.Supports("slot_partitions") && w.partitionFloors == nil) {
+		return nil
+	}
+	slots, err := watchMetadata(ctx, w, cn, func(ctx context.Context, c *Client) ([]Slot, error) {
+		return c.SlotsWithPrefix(ctx, w.table, w.slot)
+	})
+	if err != nil {
+		return err
+	}
+	for _, slot := range slots {
+		if slot.Table != w.table || slot.Name != w.slot {
+			continue
+		}
+		if slot.Lost || slot.Epoch != start.Epoch || len(slot.Partitions) == 0 ||
+			(w.partitionFloors != nil && len(w.partitionFloors) != len(slot.Partitions)) {
+			break
+		}
+		floors := make([]uint64, len(slot.Partitions))
+		held := 0
+		for i, part := range slot.Partitions {
+			if len(w.partitions) != 0 && !slices.Contains(w.partitions, i) {
+				continue
+			}
+			held++
+			if after == nil {
+				floors[i] = part.Acked
+				continue
+			}
+			floor := after.Revision
+			if w.partitionFloors != nil {
+				floor = max(floor, w.partitionFloors[i])
+			}
+			if part.Acked > floor {
+				return protocolErrorf("WATCH", "slot partition %d starts at revision %d, ahead of requested revision %d; rebuild state", i, part.Acked, floor)
+			}
+			floors[i] = floor
+		}
+		if len(w.partitions) != 0 && held != len(w.partitions) {
+			break
+		}
+		w.partitionFloors = floors
+		return nil
+	}
+	return protocolErrorf("WATCH", "cannot verify slot partitions for %s; rebuild state", w.slot)
 }
 
 func watchAfter(statement string, after *Position) string {
@@ -1705,12 +1819,13 @@ func (w *Watch) enableResume(prefix, areas, suffix, feature string, after *Posit
 		return
 	}
 	w.resume = &watchResume{prefix: prefix, areas: areas, suffix: suffix, feature: feature}
-	if after != nil {
+	if w.catalog {
+		w.resume.awaitingCatalog = after == nil
+	} else if after != nil {
 		w.resume.position = *after
-	} else if !w.catalog && w.slot == "" {
+	} else if w.slot == "" {
 		w.resume.position = w.start
 	}
-	// Catalog watches without AFTER still owe the consumer a snapshot.
 	// Slots without AFTER may still owe the consumer a restore resync.
 }
 
@@ -1721,6 +1836,18 @@ func (r *watchResume) advance(position Position) {
 }
 
 func (w *Watch) recordWatchPosition(event Event) {
+	if w.catalog {
+		if r := w.resume; r != nil {
+			switch e := event.(type) {
+			case *ResyncEvent:
+				r.awaitingCatalog = true
+			case *CatalogEvent:
+				r.refreshCatalog = e.Marker == "incomplete" || (r.awaitingCatalog && !e.Whole)
+				r.awaitingCatalog = false
+			}
+		}
+		return
+	}
 	position := event.GetPosition()
 	switch event.(type) {
 	case *ChangeEvent, *ProgressEvent, *ChunksEvent:
@@ -1732,7 +1859,7 @@ func (w *Watch) recordWatchPosition(event Event) {
 			w.resume.advance(position)
 		}
 		w.ackMu.Unlock()
-	case *SchemaEvent, *CatalogEvent, *ReplicationSchemaEvent, *ReplicationEvent, *ReplicationCollectEvent, *ReplicationCompactEvent:
+	case *SchemaEvent, *ReplicationSchemaEvent, *ReplicationEvent, *ReplicationCollectEvent, *ReplicationCompactEvent:
 		// Slots can send schema metadata at the same position as a
 		// still-undelivered commit.
 		if w.resume != nil && w.slot == "" {
@@ -1741,13 +1868,7 @@ func (w *Watch) recordWatchPosition(event Event) {
 			w.ackMu.Unlock()
 		}
 	case *ResyncEvent:
-		if w.catalog && w.resume != nil {
-			w.ackMu.Lock()
-			w.resume.position = Position{}
-			w.ackMu.Unlock()
-		} else {
-			w.stopResume()
-		}
+		w.stopResume()
 	}
 }
 
@@ -1855,17 +1976,26 @@ func (w *Watch) reattach(ctx context.Context, position Position) (err error) {
 				return protocolErrorf("WATCH", "slot epoch changed before a position was delivered; rebuild state")
 			}
 		}
-		if err := checkSlotResumeStart(start, position); err != nil {
+		if err := w.verifySlotStart(ctx, cn, start, &position); err != nil {
 			return err
 		}
 	}
 	if projected != nil {
-		if err := w.verifyProjection(ctx, cn, projected); err != nil {
+		after := &position
+		if w.slot != "" {
+			after = nil
+		}
+		if err := w.verifyProjection(ctx, cn, start, projected, after); err != nil {
 			return err
 		}
 		w.cacheSchema(projected)
 	}
 	w.useSubscription(cn, subscription)
+	if w.catalog {
+		w.resume.catalogStart = start
+		w.resume.awaitingCatalog = true
+		w.resume.refreshCatalog = false
+	}
 	if w.slot != "" {
 		w.ackMu.Lock()
 		if start.Epoch != w.delivered.Epoch {

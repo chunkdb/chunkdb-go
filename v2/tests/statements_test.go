@@ -2,6 +2,7 @@ package chunkdb_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/gob"
 	"errors"
 	"math"
@@ -13,6 +14,70 @@ import (
 	"github.com/chunkdb/chunkdb-go/v2/internal/fakeserver"
 	"github.com/chunkdb/chunkdb-go/v2/internal/testfixture"
 )
+
+func TestDoRejectsSessionControlsBeforeDial(t *testing.T) {
+	client, err := NewClient(Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	pool, err := NewPool(PoolOptions{MaxConnections: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	for _, do := range []func(context.Context, string, ...[]byte) (Reply, error){client.Do, pool.Do} {
+		for _, line := range []string{" begin\tREAD ONLY", "COMMIT;", "roLLback", "watch world", "WATCH CATALOG", "ACK 10", "UNWATCH",
+			"REPLICATION HELLO 'a' 'b' 'c' 'd'", "rePlicaTion\tHeLLo'a' 'b' 'c' 'd'", "REPLICATION FETCH 0 0 OFFSET 9"} {
+			var failure *Error
+			if _, err := do(t.Context(), line); !errors.As(err, &failure) || failure.Phase != PhaseRequest {
+				t.Errorf("%q: %v", line, err)
+			}
+		}
+	}
+}
+
+func TestSessionControlsCannotEscapeOneConnectionPool(t *testing.T) {
+	server := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, cn net.Conn, line string) {
+		switch line {
+		case "WATCH world":
+			fakeserver.WriteRaw(cn, testfixture.WatchStartReply(testfixture.WatchEpoch, testfixture.RespInt(0)))
+		case "WATCH CATALOG":
+			fakeserver.WriteRaw(cn, testfixture.WatchStartReply(testfixture.WatchEpoch, testfixture.RespInt(0))+failoverProgress(testfixture.WatchEpoch, 1))
+		case "PING":
+			fakeserver.WriteSimple(cn, "PONG")
+		default:
+			fakeserver.WriteSimple(cn, "OK")
+		}
+	}))
+	p := newTestPool(t, server, func(o *PoolOptions) { o.MaxConnections = 1 })
+	ctx := t.Context()
+	want := []string{"HELLO 3"}
+	for _, line := range []string{"BEGIN", "WATCH world", "WATCH CATALOG", "REPLICATION HELLO 'a' 'b' 'c' 'd'"} {
+		err := p.WithClient(ctx, func(ctx context.Context, c *Client) error {
+			if _, err := c.Do(ctx, line); !errors.Is(err, ErrProtocol) {
+				t.Errorf("%s: %v", line, err)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Ping(ctx); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, "PING")
+	}
+	if got := server.Commands(); !reflect.DeepEqual(got, want) {
+		t.Fatal(got)
+	}
+	if err := p.WithClient(ctx, func(_ context.Context, c *Client) error { return c.Close() }); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Ping(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestLegacyReplyGobRegistration(t *testing.T) {
 	for _, tc := range []struct {

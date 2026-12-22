@@ -420,7 +420,8 @@ func TestIntegrationJournalExampleResumesWithoutDuplicates(t *testing.T) {
 	var stored []uint64
 	want := []string{"schema 1"}
 	for x := int64(1); x <= 3; x++ {
-		revision, err := c.SetBlock(t.Context(), "journal_go", x, 0, chunkdb.Record{"tile": x})
+		revision, err := c.SetBlock(t.Context(), "journal_go", x, 0, chunkdb.Record{"tile": x},
+			chunkdb.WithTag(nil), chunkdb.WithPublish("orders", []byte{0, 255, byte(x)}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -477,6 +478,21 @@ func TestIntegrationJournalExampleResumesWithoutDuplicates(t *testing.T) {
 	}
 	if got := journalLines(t, journal); !reflect.DeepEqual(got, want) {
 		t.Fatalf("journal = %q, want each change and schema version once: %q", got, want)
+	}
+	data, err := os.ReadFile(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(string(data), "\n")
+	for i, line := range lines[1:4] {
+		var entry struct {
+			Tag      []byte
+			Messages []chunkdb.Message
+		}
+		wantMessages := []chunkdb.Message{{Channel: "orders", Payload: []byte{0, 255, byte(i + 1)}}}
+		if err := json.Unmarshal([]byte(line), &entry); err != nil || entry.Tag == nil || len(entry.Tag) != 0 || !reflect.DeepEqual(entry.Messages, wantMessages) {
+			t.Fatalf("metadata after restart: %s, %v", line, err)
+		}
 	}
 	slots, err = c.Slots(t.Context(), "journal_go")
 	if err != nil || len(slots) != 1 || slots[0].Acked != revision {

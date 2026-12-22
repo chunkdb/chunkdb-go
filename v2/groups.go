@@ -36,30 +36,13 @@ const (
 	ReadAny ReadPreference = "any"
 )
 
-// ReplicationGroup is the local group state from HELLO. Role and Term describe
-// the election, independently of table roles and the last committed log entry.
-// LeaderID and LeaderEndpoint are hints and may be empty.
-type ReplicationGroup struct {
-	State, GroupID, MemberID, Genesis, RosterDigest string
-	WritesFenced, ElectionsFenced                   bool
-	Term                                            uint64
-	Role, LeaderID, LeaderEndpoint                  string
-}
-
-const (
-	showGroup       = "SHOW REPLICATION GROUP"
-	maxGroupMembers = 64
-)
-
-func groupHex(value string, size int) bool {
-	return len(value) == size && strings.Trim(value, "0123456789abcdef") == ""
-}
+const maxGroupMembers = 64
 
 func newGroupState(opts GroupOptions, resolved resolvedOptions) (*groupState, error) {
 	if !resolved.tls || resolved.tlsInsecure || resolved.uri.User == "" {
 		return nil, connectionErrorf("", nil, "managed group discovery requires verified TLS and a user login")
 	}
-	if opts.ID != "" && (!groupHex(opts.ID, 32) || strings.Trim(opts.ID, "0") == "") {
+	if opts.ID != "" && !validGroupID(opts.ID) {
 		return nil, connectionErrorf("", nil, "invalid replication group ID")
 	}
 	preference := cmp.Or(opts.ReadPreference, ReadLeader)
@@ -69,60 +52,6 @@ func newGroupState(opts GroupOptions, resolved resolvedOptions) (*groupState, er
 		return nil, connectionErrorf("", nil, "invalid group read preference %q", preference)
 	}
 	return &groupState{id: opts.ID, preference: preference, generation: 1}, nil
-}
-
-func parseGroupInfo(command string, reply Reply) (ReplicationGroup, error) {
-	var g ReplicationGroup
-	fields, err := replyFields(command, reply)
-	if err != nil || len(fields) != len(reply.Map) {
-		return g, protocolErrorf(command, "invalid replication group map")
-	}
-	g.State, err = fieldText(command, fields, "state")
-	if err != nil || (g.State != "bootstrapped" && g.State != "bootstrap_required") {
-		return g, protocolErrorf(command, "invalid replication group state")
-	}
-	if fields["writes_fenced"].Kind != ReplyBoolean || fields["elections_fenced"].Kind != ReplyBoolean {
-		return g, protocolErrorf(command, "invalid replication group fences")
-	}
-	g.WritesFenced, g.ElectionsFenced = fields["writes_fenced"].Bool, fields["elections_fenced"].Bool
-	if g.State == "bootstrapped" {
-		g.GroupID, _ = fieldText(command, fields, "group_id")
-		g.MemberID, _ = fieldText(command, fields, "member_id")
-		g.Genesis, _ = fieldText(command, fields, "genesis")
-		g.RosterDigest, _ = fieldText(command, fields, "roster_digest")
-		if !groupHex(g.GroupID, 32) || strings.Trim(g.GroupID, "0") == "" || !isName(g.MemberID) ||
-			!groupHex(g.Genesis, 64) || !groupHex(g.RosterDigest, 64) {
-			return g, protocolErrorf(command, "invalid replication group identity")
-		}
-	}
-	if _, ok := fields["role"]; !ok {
-		// Before election admission SHOW may include the persisted term.
-		// It does not bind the HELLO session to a serving term.
-		if !g.WritesFenced || !g.ElectionsFenced {
-			return g, protocolErrorf(command, "missing replication group role")
-		}
-		return g, nil
-	}
-	g.Term, err = fieldUint64(command, fields, "term")
-	if err != nil || g.State != "bootstrapped" {
-		return g, protocolErrorf(command, "invalid election term")
-	}
-	g.Role, _ = fieldText(command, fields, "role")
-	switch g.Role {
-	case "leader", "follower", "learner", "candidate", "removed", "fenced":
-	default:
-		return g, protocolErrorf(command, "invalid group role")
-	}
-	if g.LeaderID, err = fieldText(command, fields, "leader_id"); err != nil {
-		return g, err
-	}
-	if g.LeaderEndpoint, err = fieldText(command, fields, "leader_endpoint"); err != nil {
-		return g, err
-	}
-	if !g.WritesFenced && (g.ElectionsFenced || g.Role != "leader" || g.Term == 0) {
-		return g, protocolErrorf(command, "inconsistent group write admission")
-	}
-	return g, nil
 }
 
 type groupMember struct {
@@ -141,32 +70,28 @@ func groupEndpoint(id, uri string) (groupMember, error) {
 	return groupMember{}, protocolErrorf(showGroup, "invalid group member or endpoint")
 }
 
-func groupRoster(reply Reply, info ReplicationGroup) ([]groupMember, error) {
+func groupRoster(info ReplicationGroup) ([]groupMember, error) {
 	var members []groupMember
 	listed := false
-	for _, key := range []string{"voters", "incoming_voters", "learners"} {
-		list, exists := reply.Lookup(key)
-		if !exists && key != "voters" {
-			continue
-		}
-		if list.Kind != ReplyArray || len(list.Array) > maxGroupMembers || (key == "voters" && len(list.Array) == 0) {
-			return nil, protocolErrorf(showGroup, "invalid %s", key)
+	if len(info.Voters) == 0 {
+		return nil, protocolErrorf(showGroup, "empty voter roster")
+	}
+	for i, list := range [][]ReplicationVoter{info.Voters, info.IncomingVoters, info.Learners} {
+		if len(list) > maxGroupMembers {
+			return nil, protocolErrorf(showGroup, "too many group members")
 		}
 		var previous string
-		for _, entry := range list.Array {
-			fields, err := replyFields(showGroup, entry)
-			if err != nil || len(fields) != len(entry.Map) {
-				return nil, protocolErrorf(showGroup, "invalid roster entry")
-			}
-			member, err := groupEndpoint(string(fields["member_id"].Bulk), string(fields["endpoint"].Bulk))
+		for _, entry := range list {
+			member, err := groupEndpoint(entry.MemberID, entry.Endpoint)
 			if err != nil {
 				return nil, err
 			}
 			if previous >= member.id {
-				return nil, protocolErrorf(showGroup, "unordered or duplicate member in %s", key)
+				return nil, protocolErrorf(showGroup, "unordered or duplicate group member")
 			}
 			previous = member.id
-			if member.id == info.MemberID && (info.Role != "leader" || key != "learners") {
+			// A leader is always a committed or incoming voter.
+			if member.id == info.MemberID && (info.Role != "leader" || i < 2) {
 				listed = true
 			}
 			members = append(members, member)
@@ -176,6 +101,14 @@ func groupRoster(reply Reply, info ReplicationGroup) ([]groupMember, error) {
 		return nil, protocolErrorf(showGroup, "local member is missing from the committed roster")
 	}
 	return members, nil
+}
+
+// sameSession reports whether two replies describe the same member in the
+// same role and term. Leader hints and fences can change within a term.
+// Without a role only SHOW reports the persisted term.
+func (g *ReplicationGroup) sameSession(other *ReplicationGroup) bool {
+	return g != nil && other != nil && g.State == other.State && g.GroupID == other.GroupID && g.MemberID == other.MemberID &&
+		g.Genesis == other.Genesis && g.RosterDigest == other.RosterDigest && g.Role == other.Role && (g.Role == "" || g.Term == other.Term)
 }
 
 // The client, pool leases and their dedicated connections share this identity
@@ -312,11 +245,11 @@ func (c *Client) probeGroup(ctx context.Context, cn *conn) error {
 	case err != nil:
 		return err
 	default:
-		status, err := parseGroupInfo(showGroup, reply)
+		status, err := parseReplicationGroup(showGroup, reply)
 		if err != nil {
 			return err
 		}
-		if status != *hello {
+		if !status.sameSession(hello) || status.WritesFenced != hello.WritesFenced || status.ElectionsFenced != hello.ElectionsFenced {
 			if status.MemberID == hello.MemberID && status.Term >= hello.Term {
 				if _, err := g.observe(cn.address, status); err != nil {
 					return err
@@ -324,7 +257,7 @@ func (c *Client) probeGroup(ctx context.Context, cn *conn) error {
 			}
 			return connectionErrorf("CONNECT", nil, "group state changed after login at %s", cn.address)
 		}
-		members, err = groupRoster(reply, status)
+		members, err = groupRoster(status)
 		if err != nil {
 			return err
 		}
@@ -360,6 +293,15 @@ func (g *ReplicationGroup) rank(preference ReadPreference) int {
 	return 0
 }
 
+// A failed leader is replaced after one to two seconds without heartbeats.
+// Once the short passes fail, keep looking only while a member of the group
+// answers and can still take part in an election.
+const (
+	discoveryPasses = 3
+	electionPasses  = 8
+	maxGroupBackoff = 800 * time.Millisecond
+)
+
 func waitDiscovery(ctx context.Context, delay time.Duration) error {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -384,6 +326,7 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 	for pass := 0; ; pass++ {
 		var selected *conn
 		var failures []error
+		electing := false
 		addresses := g.addresses(c.opts.addresses)
 		for i := 0; i < len(addresses) && ctx.Err() == nil; i++ {
 			address := addresses[i]
@@ -400,6 +343,7 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 			}
 			addresses = g.addresses(c.opts.addresses)
 			rank := cn.info.ReplicationGroup.rank(preference)
+			electing = electing || !cn.info.ReplicationGroup.ElectionsFenced
 			if rank > 0 && g.current(cn) && (selected == nil || !g.current(selected) ||
 				selected.terminalError() != nil || rank > selected.info.ReplicationGroup.rank(preference)) {
 				cn, selected = selected, cn
@@ -417,14 +361,14 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 		if err := ctx.Err(); err != nil {
 			return nil, timeoutErrorf("CONNECT", err, "%s", err)
 		}
-		if pass == 2 {
+		if pass+1 >= electionPasses || (pass+1 >= discoveryPasses && !electing) {
 			cause := errors.Join(failures...)
 			if cause != nil {
 				return nil, connectionErrorf("CONNECT", cause, "no eligible group member for %s: %s", preference, cause)
 			}
 			return nil, connectionErrorf("CONNECT", nil, "no eligible group member for %s", preference)
 		}
-		if err := waitDiscovery(ctx, discoveryBackoff<<pass); err != nil {
+		if err := waitDiscovery(ctx, min(discoveryBackoff<<pass, maxGroupBackoff)); err != nil {
 			return nil, err
 		}
 	}
@@ -432,6 +376,10 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 
 // Unknown statements and mixed transactions use the leader.
 func groupRead(command string) bool {
+	if command == "SHOW COMMIT" {
+		// A follower can lag behind the commit being looked up.
+		return false
+	}
 	verb, _, _ := strings.Cut(strings.TrimSuffix(command, ";"), " ")
 	switch verb {
 	case "GET", "SCAN", "AGGREGATE", "DESCRIBE", "SHOW", "PING":

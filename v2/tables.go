@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/chunkdb/chunkdb-go/v2/internal/routing"
 	"github.com/chunkdb/chunkdb-go/v2/internal/wire"
@@ -78,11 +79,113 @@ func (c *Client) refetchSchema(ctx context.Context, table string, _ error) (*Sch
 	return c.fetchSchema(ctx, table)
 }
 
+// A schema-dependent operation must finish before a mutation can replace
+// the layout it used. Readers can pipeline together. Waiting for either side
+// is cancellable because the other side may be waiting on the network.
+type schemaGate struct {
+	mu                      sync.Mutex
+	readers, writersWaiting int
+	writing                 bool
+	changed                 chan struct{}
+}
+
+func (c *Client) schemaGate() *schemaGate {
+	if c.pool != nil {
+		return &c.pool.schemaOps
+	}
+	return &c.schemaOps
+}
+
+func (g *schemaGate) notify() {
+	if g.changed != nil {
+		close(g.changed)
+		g.changed = nil
+	}
+}
+
+func (g *schemaGate) enter(ctx context.Context, write bool) (func(), error) {
+	g.mu.Lock()
+	if write {
+		g.writersWaiting++
+	}
+	for g.writing || (write && g.readers > 0) || (!write && g.writersWaiting > 0) {
+		if g.changed == nil {
+			g.changed = make(chan struct{})
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		select {
+		case <-changed:
+			g.mu.Lock()
+		case <-ctx.Done():
+			if write {
+				g.mu.Lock()
+				g.writersWaiting--
+				g.notify()
+				g.mu.Unlock()
+			}
+			return nil, timeoutErrorf("", ctx.Err(), "%s", ctx.Err())
+		}
+	}
+	if write {
+		g.writersWaiting--
+		g.writing = true
+	} else {
+		g.readers++
+	}
+	g.mu.Unlock()
+	return func() {
+		g.mu.Lock()
+		if write {
+			g.writing = false
+		} else {
+			g.readers--
+		}
+		if g.readers == 0 {
+			g.notify()
+		}
+		g.mu.Unlock()
+	}, nil
+}
+
+// The value records whether the operation holding the slot is a mutation.
+type schemaSlotKey struct{ client *Client }
+
+// Take a pipeline slot before the gate, in the same order as DDL. A
+// transaction owns all slots already and enters only for each statement.
+func reserveSchema(ctx context.Context, s session, command string, write bool) (context.Context, func(), error) {
+	if tx, ok := s.(*Tx); ok {
+		release, err := tx.client.schemaGate().enter(ctx, write)
+		return ctx, release, err
+	}
+	c := s.(*Client)
+	release, err := c.acquireSlot(ctx, command)
+	if err != nil {
+		return ctx, nil, err
+	}
+	unlock, err := c.schemaGate().enter(ctx, write)
+	if err != nil {
+		release()
+		return ctx, nil, annotate(command, err)
+	}
+	ctx = context.WithValue(ctx, schemaSlotKey{c}, write)
+	return ctx, func() {
+		unlock()
+		release()
+	}, nil
+}
+
 // withSchema runs fn with the schema of table, fetching it when none is
 // cached. When fn reports a stale schema, it fetches the schema again and runs
 // fn once more.
 func withSchema[T any](ctx context.Context, s session, table string, fn func(context.Context, *Schema) (T, error)) (T, error) {
-	ctx, err := pinSession(ctx, s)
+	ctx, release, err := reserveSchema(ctx, s, "DESCRIBE", false)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	defer release()
+	ctx, err = pinSession(ctx, s)
 	if err != nil {
 		var zero T
 		return zero, err
@@ -137,9 +240,9 @@ func forgetSchemaOnFramingError(s session, table string, err error) {
 
 // Schema returns the client's cached schema of table ("" is the default
 // table), asking the server with DESCRIBE when none is cached. The client
-// refreshes a table's schema with [Client.Describe], after a table statement it
-// sent for that table, and when a statement shows the cached one is out of
-// date. The result is a copy.
+// refreshes a table's schema with [Client.Describe], after table changes
+// through this client or its pool, and when a statement shows the cached
+// schema is out of date. The result is a copy.
 func (c *Client) Schema(ctx context.Context, table string) (*Schema, error) {
 	name, err := c.tableName("DESCRIBE", table)
 	if err != nil {
@@ -191,15 +294,22 @@ func (c *Client) forgetAllSchemas() {
 	c.clearSchemasLocked()
 }
 
-func (c *Client) invalidateCatalogSchemas() {
+func (c *Client) invalidateSchemas(tables []string) {
+	invalidate := func(client *Client) {
+		if len(tables) == 0 {
+			client.forgetAllSchemas()
+		} else {
+			client.forgetSchema(tables...)
+		}
+	}
 	if c.pool == nil {
-		c.forgetAllSchemas()
+		invalidate(c)
 		return
 	}
 	c.pool.mu.Lock()
 	defer c.pool.mu.Unlock()
 	for client := range c.pool.clients {
-		client.forgetAllSchemas()
+		invalidate(client)
 	}
 }
 
@@ -1104,10 +1214,7 @@ func checkNames(command, what string, names ...string) error {
 }
 
 func (c *Client) schemaStatement(ctx context.Context, statement string, params [][]byte, tables ...string) (Reply, error) {
-	if len(tables) != 0 {
-		defer c.forgetSchema(tables...)
-	}
-	return c.call(ctx, statement, params)
+	return c.callStatement(ctx, statement, params, tables)
 }
 
 // tableStatementTargets reads the names needed for cache invalidation. The
@@ -1147,13 +1254,20 @@ func schemaTargets(verb string, statement *string) []string {
 	}
 	table := routing.TakeToken(statement)
 	if (verb == "CREATE" || verb == "DROP") && strings.EqualFold(table, "IF") {
-		if verb == "CREATE" && !strings.EqualFold(routing.TakeToken(statement), "NOT") {
-			return nil
+		// The server reads IF as a guard only before NOT or EXISTS;
+		// otherwise it is the name of the table or index.
+		rest := *statement
+		next := routing.TakeToken(&rest)
+		if strings.EqualFold(next, "NOT") || strings.EqualFold(next, "EXISTS") {
+			if (verb == "CREATE") != strings.EqualFold(next, "NOT") {
+				return nil
+			}
+			if verb == "CREATE" && !strings.EqualFold(routing.TakeToken(&rest), "EXISTS") {
+				return nil
+			}
+			*statement = rest
+			table = routing.TakeToken(statement)
 		}
-		if !strings.EqualFold(routing.TakeToken(statement), "EXISTS") {
-			return nil
-		}
-		table = routing.TakeToken(statement)
 	}
 	if index {
 		if !isName(table) || !strings.EqualFold(routing.TakeToken(statement), "ON") {
@@ -1295,23 +1409,36 @@ func (c *Client) SetColumnDefault(ctx context.Context, table, column string, val
 	if value == nil {
 		return requestErrorf(command, "a default needs a value; DropColumnDefault removes it")
 	}
-	ctx, err = c.pinConnection(ctx, false)
+	ctx, release, err := reserveSchema(ctx, c, command, true)
 	if err != nil {
 		return err
 	}
-	schema, err := c.Schema(ctx, name)
-	if err != nil {
-		return err
+	defer release()
+	apply := func() (Reply, error) {
+		ctx, err := c.pinConnection(ctx, false)
+		if err != nil {
+			return Reply{}, err
+		}
+		schema, err := c.Schema(ctx, name)
+		if err != nil {
+			return Reply{}, err
+		}
+		target, ok := schema.Column(column)
+		if !ok {
+			return Reply{}, requestErrorf(command, "table %s has no column %s", name, column)
+		}
+		normalized, err := normalize(column, target.Type, value)
+		if err != nil {
+			return Reply{}, err
+		}
+		return Reply{}, c.alterColumn(ctx, name, column, "SET DEFAULT "+literal(normalized))
 	}
-	target, ok := schema.Column(column)
-	if !ok {
-		return requestErrorf(command, "table %s has no column %s", name, column)
+	if c.opts.group != nil && schemaConnection(ctx, c) == nil {
+		_, err = c.followLeader(ctx, apply)
+	} else {
+		_, err = apply()
 	}
-	normalized, err := normalize(column, target.Type, value)
-	if err != nil {
-		return err
-	}
-	return c.alterColumn(ctx, name, column, "SET DEFAULT "+literal(normalized))
+	return err
 }
 
 // SetColumnDefaultCommitTime stamps a non-null u64 block column when a

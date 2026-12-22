@@ -101,17 +101,26 @@ func (g *testGroup) info(id string, show bool) string {
 		"elections_fenced", testfixture.RespBool(group.ElectionsFenced),
 		"group_id", bulk(group.GroupID), "member_id", bulk(group.MemberID),
 		"genesis", bulk(group.Genesis), "roster_digest", bulk(group.RosterDigest)}
+	// Without elections only SHOW reports the persisted term.
+	if group.Role != "" || show {
+		fields = append(fields, "term", testfixture.RespInt(int64(group.Term)))
+	}
 	if group.Role != "" {
-		fields = append(fields, "role", bulk(group.Role), "term", testfixture.RespInt(int64(group.Term)),
-			"leader_id", bulk(group.LeaderID), "leader_endpoint", bulk(group.LeaderEndpoint))
+		fields = append(fields, "role", bulk(group.Role), "leader_id", bulk(group.LeaderID), "leader_endpoint", bulk(group.LeaderEndpoint))
 	}
 	if show {
 		voter := func(name string, server *fakeserver.Server) string {
-			return testfixture.RespMap("member_id", bulk(name), "peer_user", bulk("peer_"+name),
-				"endpoint", bulk("chunks://"+server.Addr()+"/"))
+			return testfixture.RespMap("member_id", bulk(name), "endpoint", bulk("chunks://"+server.Addr()+"/"),
+				"peer_user", bulk("peer_"+name))
 		}
-		fields = append(fields, "voters", testfixture.RespArray(voter("b", g.b)), "commit_term", testfixture.RespInt(0),
-			"incoming_voters", testfixture.RespArray(voter("a", g.a), voter("b", g.b)), "learners", testfixture.RespArray())
+		both := testfixture.RespArray(voter("a", g.a), voter("b", g.b))
+		if group.Role == "" {
+			fields = append(fields, "commit_term", testfixture.RespInt(0), "commit_index", testfixture.RespInt(0), "voters", both)
+		} else {
+			fields = append(fields, "voted_for", bulk(""), "last_term", testfixture.RespInt(0), "last_index", testfixture.RespInt(0),
+				"applied_index", testfixture.RespInt(0), "commit_term", testfixture.RespInt(0), "commit_index", testfixture.RespInt(0),
+				"voters", testfixture.RespArray(voter("b", g.b)), "incoming_voters", both, "learners", testfixture.RespArray())
+		}
 	}
 	return testfixture.RespMap(fields...)
 }
@@ -259,7 +268,8 @@ func TestManagedLeaderChange(t *testing.T) {
 }
 
 func TestManagedDoesNotReplay(t *testing.T) {
-	for _, outcome := range []string{"disconnect", "OUTCOME_UNKNOWN stage=replication_membership", "INVALID_ARGUMENT reason=replication_fenced", "INVALID_ARGUMENT reason=membership_pending"} {
+	for _, outcome := range []string{"disconnect", "OUTCOME_UNKNOWN stage=replication_membership",
+		"OUTCOME_UNKNOWN stage=replication_quorum reason=quorum_timeout", "INVALID_ARGUMENT reason=replication_fenced", "INVALID_ARGUMENT reason=membership_pending"} {
 		t.Run(outcome, func(t *testing.T) {
 			g := &testGroup{}
 			g.handle = func(id string, conn net.Conn, stmt string) bool {
@@ -485,6 +495,7 @@ func TestManagedRefusesUnsafeRoutes(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			g := &testGroup{monitor: true, view: change}
 			g.start(t)
 			client, err := NewClient(g.opts)
@@ -651,6 +662,7 @@ func TestManagedRetryBound(t *testing.T) {
 }
 
 func TestManagedReadFallbackAndSameTermFence(t *testing.T) {
+	t.Parallel()
 	var fenced atomic.Bool
 	g := &testGroup{monitor: true}
 	g.view = func(id string, _ bool, info *ReplicationGroup) {
@@ -675,5 +687,168 @@ func TestManagedReadFallbackAndSameTermFence(t *testing.T) {
 	}
 	if _, err := client.Do(t.Context(), "SET BLOCK 1 0 IN world id = 2"); !errors.Is(err, ErrConnection) {
 		t.Fatal(err, g.a.Commands())
+	}
+}
+
+func TestManagedUnknownOutcomeIsNeverRepeated(t *testing.T) {
+	for _, reason := range []string{"quorum_timeout", "leader_changed", "storage"} {
+		for name, write := range map[string]func(context.Context, *Client) error{
+			"SET BLOCK": func(ctx context.Context, c *Client) error {
+				_, err := c.SetBlock(ctx, "world", 0, 0, Record{"id": 1})
+				return err
+			},
+			"COMMIT": func(ctx context.Context, c *Client) error {
+				_, err := c.Transaction(ctx, func(tx *Tx) error { return nil })
+				return err
+			},
+		} {
+			t.Run(reason+" "+name, func(t *testing.T) {
+				g := &testGroup{monitor: true}
+				var sent atomic.Int32
+				g.handle = func(_ string, conn net.Conn, statement string) bool {
+					if routing.Command(statement) != name {
+						return false
+					}
+					sent.Add(1)
+					g.term.Store(2)
+					fakeserver.WriteServerError(conn, "ERR OUTCOME_UNKNOWN stage=replication_quorum reason="+reason+" not confirmed")
+					return true
+				}
+				g.start(t)
+				client := g.connect(t)
+				var failure *Error
+				err := write(t.Context(), client)
+				if !errors.As(err, &failure) || failure.ServerCode != CodeOutcomeUnknown || failure.RetryClass != RetryUnknownOutcome ||
+					failure.Metadata.Stage != "replication_quorum" || failure.Metadata.Reason != reason || sent.Load() != 1 {
+					t.Fatal(err, sent.Load())
+				}
+				// The next statement looks for the leader again.
+				if err := client.Ping(t.Context()); err != nil || client.ServerInfo().Address != g.b.Addr() || sent.Load() != 1 {
+					t.Fatal(err, client.ServerInfo(), sent.Load())
+				}
+			})
+		}
+	}
+}
+
+func TestManagedRefusalNamesLeader(t *testing.T) {
+	for name, write := range map[string]func(context.Context, *Client) error{
+		"SET BLOCK": func(ctx context.Context, c *Client) error {
+			_, err := c.SetBlock(ctx, "world", 0, 0, Record{"id": 1})
+			return err
+		},
+		"ALTER TABLE": func(ctx context.Context, c *Client) error {
+			return c.SetColumnDefault(ctx, "world", "id", 1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := &testGroup{monitor: true}
+			var sent atomic.Int32
+			moves := true
+			g.handle = func(id string, conn net.Conn, statement string) bool {
+				if routing.Command(statement) != name {
+					return false
+				}
+				sent.Add(1)
+				if moves && id == "b" {
+					if name == "ALTER TABLE" {
+						fakeserver.WriteSimple(conn, "OK")
+						return true
+					}
+					return false
+				}
+				if moves {
+					g.term.Store(2)
+				}
+				fakeserver.WriteServerError(conn, "ERR INVALID_ARGUMENT reason=not_leader leader_id=b leader_endpoint=chunks://b.example:4242/ refused")
+				return true
+			}
+			g.start(t)
+			client := g.connect(t)
+			if err := write(t.Context(), client); err != nil || client.ServerInfo().Address != g.b.Addr() {
+				t.Fatal(err, g.a.Commands(), g.b.Commands())
+			}
+			// A second refusal reaches the caller with the leader it names.
+			moves = false
+			sent.Store(0)
+			var failure *Error
+			err := write(t.Context(), client)
+			if !errors.As(err, &failure) || failure.Metadata.Reason != "not_leader" || failure.Metadata.LeaderID != "b" ||
+				failure.Metadata.LeaderEndpoint != "chunks://b.example:4242/" || sent.Load() != 2 {
+				t.Fatal(err, sent.Load())
+			}
+		})
+	}
+}
+
+func TestManagedWaitsForElection(t *testing.T) {
+	var elected atomic.Bool
+	g := &testGroup{monitor: true}
+	g.view = func(id string, _ bool, info *ReplicationGroup) {
+		if !elected.Load() {
+			info.Role, info.WritesFenced, info.LeaderID, info.LeaderEndpoint = "follower", true, "", ""
+		}
+	}
+	g.start(t)
+	timer := time.AfterFunc(600*time.Millisecond, func() {
+		g.term.Store(2)
+		elected.Store(true)
+	})
+	defer timer.Stop()
+	client := g.connect(t)
+	if _, err := client.Do(t.Context(), failoverWrite); err != nil || client.ServerInfo().Address != g.b.Addr() {
+		t.Fatal(err, client.ServerInfo())
+	}
+}
+
+func TestManagedCommitLookupUsesLeader(t *testing.T) {
+	g := &testGroup{monitor: true}
+	g.handle = func(_ string, conn net.Conn, statement string) bool {
+		if strings.HasPrefix(statement, "SHOW ") {
+			fakeserver.WriteRaw(conn, testfixture.RespNull)
+			return true
+		}
+		return false
+	}
+	g.start(t)
+	g.opts.Group.ReadPreference = ReadFollower
+	client := g.connect(t)
+	for _, statement := range []string{"SHOW COMMIT $1", "SHOW STATUS"} {
+		var params [][]byte
+		if strings.Contains(statement, "$") {
+			params = [][]byte{[]byte("id")}
+		}
+		if _, err := client.Do(t.Context(), statement, params...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if g.a.LastCommand(t) != "SHOW COMMIT $1" || g.b.LastCommand(t) != "SHOW STATUS" {
+		t.Fatal(g.a.Commands(), g.b.Commands())
+	}
+	group, err := client.ShowReplicationGroup(t.Context())
+	if err != nil || group.MemberID != "b" || group.LeaderID != "a" || len(group.Voters) != 1 || len(group.IncomingVoters) != 2 {
+		t.Fatal(group, err)
+	}
+}
+
+func TestManagedDoRejectsSessionStatements(t *testing.T) {
+	opts := Options{URI: "chunks://app:pw@a.example/", Group: &GroupOptions{}}
+	client, err := NewClient(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	pool, err := NewPool(PoolOptions{Options: opts, MaxConnections: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	for _, do := range []func(context.Context, string, ...[]byte) (Reply, error){client.Do, pool.Do} {
+		for _, statement := range []string{"HELLO 3", "auth $1", "BEGIN", "REPLICATION FETCH 0 0", "REPLICATION VOTE 'i' 1 0 0 'p'"} {
+			var failure *Error
+			if _, err := do(t.Context(), statement); !errors.As(err, &failure) || failure.Phase != PhaseRequest {
+				t.Errorf("%s: %v", statement, err)
+			}
+		}
 	}
 }

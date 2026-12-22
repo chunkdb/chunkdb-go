@@ -54,8 +54,11 @@ func replyKeyIs(reply Reply, key string) bool {
 
 // Do runs [Client.Do] on a leased client.
 func (p *Pool) Do(ctx context.Context, statement string, params ...[]byte) (Reply, error) {
+	if err := checkOneShot(statement, p.group != nil); err != nil {
+		return Reply{}, err
+	}
 	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (Reply, error) {
-		return c.Do(ctx, statement, params...)
+		return c.schemaStatement(ctx, statement, params, tableStatementTargets(statement)...)
 	})
 }
 
@@ -70,41 +73,76 @@ func (p *Pool) Ping(ctx context.Context) error {
 // Statements containing CR or LF are rejected before sending.
 // Server rejections return [Error] or a specialized permission, version, schema, or conflict error.
 //
+// Use [Client.Transaction] for transactions, [Client.Watch] and its variants
+// for subscriptions, and [Client.OpenReplicationPeer] for peer commands.
+// Do rejects these connection-bound commands, including on a leased client.
+// In a managed group it also rejects HELLO, AUTH and every REPLICATION statement.
+//
 // BACKUP TO paths refer to the server's filesystem. Use [Client.BackupStream]
 // for BACKUP STREAM.
-// Managed groups require the typed transaction and watch methods for
-// operations that own a connection across statements.
 // Table statements invalidate the affected cached schemas, including renames,
 // swaps, restores and table changes inside MIGRATE.
 func (c *Client) Do(ctx context.Context, statement string, params ...[]byte) (Reply, error) {
-	if c.opts.group != nil {
-		text := statement
-		switch strings.ToUpper(routing.TakeToken(&text)) {
-		case "HELLO", "AUTH", "BEGIN", "COMMIT", "ROLLBACK", "WATCH", "ACK", "UNWATCH", "REPLICATION":
-			return Reply{}, requestErrorf(routing.Command(statement), "connection-bound statements cannot use managed Do")
-		}
+	if err := checkOneShot(statement, c.opts.group != nil); err != nil {
+		return Reply{}, err
 	}
 	return c.schemaStatement(ctx, statement, params, tableStatementTargets(statement)...)
+}
+
+func checkOneShot(statement string, managed bool) error {
+	verb := strings.ToUpper(routing.TakeToken(&statement))
+	switch verb {
+	case "BEGIN", "COMMIT", "ROLLBACK":
+		return requestErrorf(verb, "use Transaction for transaction control")
+	case "WATCH", "ACK", "UNWATCH":
+		return requestErrorf(verb, "use Watch, WatchCatalog or WatchReplication for subscriptions")
+	case "REPLICATION":
+		switch object := strings.ToUpper(routing.TakeToken(&statement)); object {
+		case "HELLO", "FETCH":
+			return requestErrorf(verb+" "+object, "use OpenReplicationPeer for a dedicated peer connection")
+		}
+		if managed {
+			return requestErrorf(verb, "peer statements cannot use a managed group connection")
+		}
+	case "HELLO", "AUTH":
+		if managed {
+			return requestErrorf(verb, "a managed group connection owns its login")
+		}
+	}
+	return nil
 }
 
 // call runs one statement: it reserves a pipeline slot, sends the statement
 // with its parameters, and returns the reply.
 func (c *Client) call(ctx context.Context, statement string, params [][]byte, options ...areaReplyOptions) (Reply, error) {
+	return c.callStatement(ctx, statement, params, nil, options...)
+}
+
+func (c *Client) callStatement(ctx context.Context, statement string, params [][]byte, tables []string, options ...areaReplyOptions) (Reply, error) {
 	command := routing.Command(statement)
 	if len(c.opts.addresses) != 0 {
 		if err := checkRoutedStatement(command, statement); err != nil {
 			return Reply{}, err
 		}
 	}
-	release, err := c.acquireSlot(ctx, command)
-	if err != nil {
-		return Reply{}, err
+	mutating, reserved := ctx.Value(schemaSlotKey{c}).(bool)
+	if !reserved {
+		release, err := c.acquireSlot(ctx, command)
+		if err != nil {
+			return Reply{}, err
+		}
+		defer release()
 	}
-	defer release()
-	if command == "APPLY CATALOG" {
-		// Replay can change several names before it advances the position,
-		// including when the server reports an error.
-		defer c.invalidateCatalogSchemas()
+	if len(tables) != 0 || command == "APPLY CATALOG" {
+		if !mutating {
+			release, err := c.schemaGate().enter(ctx, true)
+			if err != nil {
+				return Reply{}, annotate(command, err)
+			}
+			defer release()
+		}
+		// Catalog replay can change several names even on an error.
+		defer c.invalidateSchemas(tables)
 	}
 	return c.exec(ctx, command, statement, params, options...)
 }
@@ -186,7 +224,7 @@ func expectBulk(reply Reply, command string) ([]byte, error) {
 
 // session runs the block, chunk and area statements and supplies the schemas
 // they encode and decode values with: a [Client], or a [Tx], which sends on
-// its transaction's connection and cannot ask DESCRIBE inside it.
+// its transaction's connection, including DESCRIBE.
 type session interface {
 	areaInfo(ctx context.Context) (*ServerInfo, error)
 	call(ctx context.Context, statement string, params [][]byte, options ...areaReplyOptions) (Reply, error)

@@ -29,6 +29,10 @@ func hasVersionGuard(statement string) bool {
 			TakeToken(&statement)
 			continue
 		}
+		if isDigit(statement[0]) {
+			statement = skipNumber(statement)
+			continue
+		}
 		word, rest := takeCQLWord(statement)
 		if word == "" {
 			statement = statement[1:]
@@ -41,12 +45,33 @@ func hasVersionGuard(statement string) bool {
 				continue
 			}
 			value = strings.TrimLeft(value, " \t")
-			if value != "" && (value[0] == '$' || value[0] == '-' || value[0] >= '0' && value[0] <= '9') {
+			// A minus is a sign only right before a digit. Otherwise version
+			// is an operand of an expression.
+			if value != "" && (value[0] == '$' || isDigit(value[0]) || value[0] == '-' && len(value) > 1 && isDigit(value[1])) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func isDigit(b byte) bool { return b >= '0' && b <= '9' }
+
+// skipNumber drops the numeric literal at the start of text. As in the
+// server, a word can follow the literal without a space.
+func skipNumber(text string) string {
+	end := 1
+	for end < len(text) {
+		b := text[end]
+		if !isDigit(b) && b != '.' && b != 'e' && b != 'E' {
+			break
+		}
+		end++
+		if (b == 'e' || b == 'E') && end < len(text) && (text[end] == '-' || text[end] == '+') {
+			end++
+		}
+	}
+	return text[end:]
 }
 
 // takeCQLWord consumes one unquoted CQL identifier at the start of text.
@@ -107,6 +132,9 @@ func Command(statement string) string {
 			return "APPLY CATALOG"
 		}
 	case "SHOW":
+		if len(fields) > 2 && fields[1] == "REPLICATION" && fields[2] == "GROUP" {
+			return "SHOW REPLICATION GROUP"
+		}
 		if len(fields) > 2 && fields[1] == "APPLIED" && fields[2] == "CATALOG" {
 			return "SHOW APPLIED CATALOG"
 		}

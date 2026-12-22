@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -10,8 +11,49 @@ import (
 	"github.com/chunkdb/chunkdb-go/v2/internal/testclient"
 )
 
+func TestIntegrationPoolSwapRefreshesSameWidthValues(t *testing.T) {
+	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{Workers: 4})
+	ctx := t.Context()
+	setup := testclient.Connect(t, server, nil)
+	for table, typ := range map[string]chunkdb.ColumnType{"a": chunkdb.TypeUint(64), "b": chunkdb.TypeF64()} {
+		createTable(t, setup, table, chunkdb.TableSpec{Columns: []chunkdb.ColumnDef{{Name: "v", Type: typ}}, ChunkWidth: 2, ChunkHeight: 2})
+	}
+	pool, err := chunkdb.ConnectPool(ctx, chunkdb.PoolOptions{Options: chunkdb.Options{URI: server.URI}, MaxConnections: 2, MinConnections: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	err = pool.WithClient(ctx, func(ctx context.Context, held *chunkdb.Client) error {
+		if _, err := held.Schema(ctx, "a"); err != nil {
+			return err
+		}
+		if _, err := pool.Describe(ctx, "a"); err != nil {
+			return err
+		}
+		if err := pool.SwapTables(ctx, "a", "b"); err != nil {
+			return err
+		}
+		if _, err := held.SetBlock(ctx, "a", 0, 0, chunkdb.Record{"v": uint64(1)}); !errors.Is(err, chunkdb.ErrProtocol) {
+			t.Fatalf("stale integer write: %v", err)
+		}
+		_, err := held.SetBlock(ctx, "a", 1, 0, chunkdb.Record{"v": 1.5})
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := testclient.Connect(t, server, nil)
+	if got, err := fresh.GetBlock(ctx, "a", 0, 0); err != nil || got != nil {
+		t.Fatalf("rejected write reached the table: %v, %v", got, err)
+	}
+	if got, err := fresh.GetBlock(ctx, "a", 1, 0); err != nil || got["v"] != 1.5 {
+		t.Fatal(got, err)
+	}
+}
+
+// A table with a shared durability log cannot change to relaxed.
 func TestIntegrationTables(t *testing.T) {
-	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{})
+	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{Args: []string{"--no-shared-durability-log"}})
 	client := testclient.Connect(t, server, nil)
 	ctx := t.Context()
 

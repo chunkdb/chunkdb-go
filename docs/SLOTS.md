@@ -53,7 +53,9 @@ Apply changes and save their Position atomically in your destination before ackn
 After a crash, skip already applied revisions; an ACK alone cannot prevent duplicate external effects.
 `Ack` sends the request without waiting for a success reply; `Close` waits for persistence unless an interrupted write closes the connection.
 `Next` reports recoverable ACK rejections without ending the stream. If an ACK reaches the user’s statement quota, `Next` returns `CodeRateLimited` with reason `statements_per_sec` and the server’s retry delay.
-If the quota refuses UNWATCH, `Close` returns that refusal and closes the connection.
+`CodeBusy` with reason `user_admission_memory` also leaves the watch open. In both cases the ACK was refused. Retry it after backing off. If admission fails for UNWATCH, `Close` returns that refusal and closes the connection.
+
+The [journal example](../v2/examples/journal/main.go) uses a dedicated unfiltered slot without `CHUNKS`. It saves schemas, block and chunk-column changes, tags and published messages before acknowledging changes. JSON Lines records preserve channel names and encode payloads and tags in base64. A missing tag is `null` and an empty tag is `""`. Use a local file with exclusive `flock` support on Linux, macOS or BSD. Only one collector can open that journal at a time, even with takeover.
 
 | Limit or requirement | Value |
 |---|---|
@@ -65,7 +67,7 @@ If the quota refuses UNWATCH, `Close` returns that refusal and closes the connec
 | Retention | Table's `slot_max_bytes`; exceeded history makes the slot lost. |
 | ACK bound | Last delivered change/chunks/progress event or initial position. |
 
-AFTER selects a later starting point without acknowledging it.
+Set `WatchOptions.After` to the last position you durably applied. AFTER selects a later starting point without acknowledging it. If the slot now starts ahead of that position, even within the same epoch, the client returns `ErrProtocol`. Rebuild before resuming.
 Slots replay durable archived changes, including in relaxed durability mode.
 `Slots(ctx, "")` lists visible tables; empty table arguments elsewhere require Options.Table or a URI table path.
 `SlotsWithPrefix` lists only slots whose names start with a prefix.
@@ -121,6 +123,8 @@ Set `SlotOptions.Partitions` to a count from 1 to 256 when creating the slot. Om
 The server assigns chunks to partitions. A commit touching several partitions reaches each holder under the same revision with that holder's subset of chunks. ACK advances the partitions held by the watch. A watch starts at the lowest saved position among its partitions and skips each partition's acknowledged changes. The lowest acknowledgement across the slot controls its retention.
 
 `Slot.Partitions` reports each partition's acknowledgement, attachment, visible peer and time since its current holder's last accepted ACK. Servers that omit partition status leave this field nil.
+
+For a manual watch holding several partitions, `After` must be safe for every held partition. The client checks individual acknowledgements with SHOW SLOTS on a second connection when attaching with `After` or tracking automatic reconnect. Use separate watches when your partitions have different saved positions.
 
 ## Join a member group
 
