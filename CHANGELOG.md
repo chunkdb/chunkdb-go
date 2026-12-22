@@ -6,7 +6,9 @@ This client follows [Semantic Versioning](https://semver.org/). Version 2.x
 uses protocol 3 (CQL); see the engine's
 [compatibility policy](https://github.com/chunkdb/chunkdb/blob/main/docs/COMPATIBILITY.md).
 
-## Unreleased
+## 2.0.0 - 2026-12-23
+
+Version 2 works with chunkdb 2.x servers only. The "Breaking" section lists what to change in an application that used 1.x, and [Upgrade to chunkdb 2.0](https://github.com/chunkdb/chunkdb/blob/main/docs/UPGRADING.md) describes the server side.
 
 ### Added
 - Update and delete blocks over an area, a ball of chunks or a block range with `SetArea` and `DeleteArea`, and replace several chunks together with `SetChunks`, each with its own version guard. All three also run in transactions.
