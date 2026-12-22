@@ -51,8 +51,9 @@ func TestIntegrationPoolSwapRefreshesSameWidthValues(t *testing.T) {
 	}
 }
 
+// A table with a shared durability log cannot change to relaxed.
 func TestIntegrationTables(t *testing.T) {
-	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{})
+	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{Args: []string{"--no-shared-durability-log"}})
 	client := testclient.Connect(t, server, nil)
 	ctx := t.Context()
 
