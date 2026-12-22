@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -355,6 +356,147 @@ func TestTransactionRetryLimit(t *testing.T) {
 	}
 }
 
+func TestCommitRefusalCleansUpBeforeNextBorrower(t *testing.T) {
+	for _, rejectRollback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollbackRefused=%t", rejectRollback), func(t *testing.T) {
+			var mu sync.Mutex
+			var active net.Conn
+			server := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, cn net.Conn, line string) {
+				mu.Lock()
+				defer mu.Unlock()
+				if line != "BEGIN" && line != "PING" && cn != active {
+					t.Error("changed transaction connection", line)
+				}
+				switch line {
+				case "BEGIN":
+					active = cn
+					fakeserver.WriteSimple(cn, "OK")
+				case "DELETE BLOCK 0 0 FROM world":
+					fakeserver.WriteRaw(cn, testfixture.RespNull)
+				case "COMMIT":
+					fakeserver.WriteServerError(cn, "ERR RATE_LIMITED reason=statements_per_sec retry_after_ms=25 quota")
+				case "ROLLBACK":
+					if rejectRollback {
+						fakeserver.WriteServerError(cn, "ERR RATE_LIMITED reason=statements_per_sec quota")
+					} else {
+						active = nil
+						fakeserver.WriteSimple(cn, "OK")
+					}
+				case "PING":
+					if cn == active {
+						t.Error("borrowed an open transaction")
+					}
+					fakeserver.WriteSimple(cn, "PONG")
+				default:
+					t.Error(line)
+					fakeserver.WriteServerError(cn, "ERR INVALID_ARGUMENT unexpected statement")
+				}
+			}))
+			pool := newTestPool(t, server, func(o *PoolOptions) { o.MaxConnections = 1 })
+			ctx := t.Context()
+			_, err := pool.Transaction(ctx, func(tx *Tx) error { return tx.DeleteBlock(ctx, "world", 0, 0) })
+			var refused *Error
+			if !errors.As(err, &refused) || !IsCode(err, CodeRateLimited) || refused.Command != "COMMIT" || refused.RetryClass != RetryBackoff ||
+				refused.Metadata.RetryAfterMS == nil || *refused.Metadata.RetryAfterMS != 25 {
+				t.Fatal(err)
+			}
+			if err := pool.Ping(ctx); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"HELLO 3", "BEGIN", "DELETE BLOCK 0 0 FROM world", "COMMIT", "ROLLBACK"}
+			if rejectRollback {
+				want = append(want, "HELLO 3")
+			}
+			if got := server.Commands(); !slices.Equal(got, append(want, "PING")) {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestPoolDiscardsUnfinishedTransactions(t *testing.T) {
+	for _, mode := range []string{"returned lease", "Goexit"} {
+		t.Run(mode, func(t *testing.T) {
+			server, _ := newTxServer(t)
+			p := newTestPool(t, server, func(o *PoolOptions) { o.MaxConnections = 1 })
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			started, done := make(chan struct{}), make(chan struct{})
+			err := p.WithClient(ctx, func(ctx context.Context, c *Client) error {
+				go func() {
+					defer close(done)
+					_, err := c.Transaction(ctx, func(*Tx) error {
+						close(started)
+						if mode == "Goexit" {
+							runtime.Goexit()
+						}
+						<-ctx.Done()
+						return ctx.Err()
+					})
+					if err == nil {
+						t.Error("unfinished transaction succeeded")
+					}
+				}()
+				select {
+				case <-started:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				if mode == "Goexit" {
+					<-done
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = p.Ping(ctx)
+			cancel()
+			<-done
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := server.Commands(); !slices.Equal(got, []string{"HELLO 3", "BEGIN", "HELLO 3", "PING"}) {
+				t.Fatal(got)
+			}
+		})
+	}
+}
+
+func TestTransactionDisconnectCannotResumeAsAutocommit(t *testing.T) {
+	server := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, cn net.Conn, line string) {
+		switch line {
+		case "BEGIN":
+			fakeserver.WriteSimple(cn, "OK")
+		case "DELETE BLOCK 0 0 FROM world":
+			fakeserver.WriteRaw(cn, testfixture.RespNull)
+			_ = cn.Close()
+		case "PING":
+			fakeserver.WriteSimple(cn, "PONG")
+		default:
+			t.Error("statement escaped the original connection", line)
+			fakeserver.WriteServerError(cn, "ERR INVALID_ARGUMENT unexpected statement")
+		}
+	}))
+	p := newTestPool(t, server, func(o *PoolOptions) { o.MaxConnections = 1 })
+	ctx := t.Context()
+	_, err := p.Transaction(ctx, func(tx *Tx) error {
+		if err := tx.DeleteBlock(ctx, "world", 0, 0); err != nil {
+			return err
+		}
+		return tx.DeleteBlock(ctx, "world", 1, 0)
+	})
+	if !errors.Is(err, ErrConnection) {
+		t.Fatal(err)
+	}
+	if err := p.Ping(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := server.Commands(); !slices.Equal(got, []string{"HELLO 3", "BEGIN", "DELETE BLOCK 0 0 FROM world", "HELLO 3", "PING"}) {
+		t.Fatal(got)
+	}
+}
+
 func TestTransactionConflictAtAStatement(t *testing.T) {
 	server, state := newTxServer(t)
 	state.replies["GET BLOCK"] = []string{"-ERR CONFLICT reason=duration the transaction was open longer than 5000 ms\r\n"}
@@ -415,11 +557,8 @@ func TestTransactionWithoutWritesHasNoVersion(t *testing.T) {
 	}
 
 	// CONFLICT classification depends on its code, even without diagnostics.
-	if _, err := client.Do(t.Context(), "COMMIT"); err != nil {
-		t.Fatalf("COMMIT: %v", err)
-	}
 	state.commits = []string{"-ERR CONFLICT\r\n"}
-	if _, err := client.Do(t.Context(), "COMMIT"); !errors.Is(err, ErrConflict) || errors.Is(err, ErrProtocol) {
+	if _, err := client.Transaction(t.Context(), func(*Tx) error { return nil }, TxRetries(0)); !errors.Is(err, ErrConflict) || errors.Is(err, ErrProtocol) {
 		t.Fatalf("got %v, want a conflict", err)
 	}
 }

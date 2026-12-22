@@ -63,7 +63,7 @@ Set `BlockLookupOptions.AllowScan` to send `ALLOW SCAN` when starting with no el
 - [Users](docs/USERS.md): grant table access.
 - [Change feed](docs/CHANGE_FEED.md) and [Slots](docs/SLOTS.md): live changes and durable consumers.
 - [Catalog](docs/CATALOG.md): follow table, user and slot changes.
-- [Journal example](v2/examples/journal/main.go): store every slot change and schema description in a file before acknowledging it; see [Event journal](https://github.com/chunkdb/chunkdb/blob/main/docs/EVENT_JOURNAL.md) for rebuilds and retention.
+- The [journal example](v2/examples/journal/main.go) syncs schema descriptions, block and chunk-column changes, tags and published messages before acknowledging changes. Use a dedicated unfiltered slot without `CHUNKS` and a local file supporting exclusive `flock` locks on Linux, macOS or BSD. See [Event journal](https://github.com/chunkdb/chunkdb/blob/main/docs/EVENT_JOURNAL.md) for rebuilds and retention.
 - [Operations](docs/OPERATIONS.md): migrations, backup and restore, table maintenance, durability, and metrics.
 - [Connections](docs/CONNECTIONS.md): authentication, TLS, channel binding, pooling, timeouts, and errors.
 

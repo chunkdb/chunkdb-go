@@ -176,9 +176,7 @@ func TestCatalogWatchFailoverKeepsSnapshotAndReportsGap(t *testing.T) {
 	second := fakeserver.FailoverPeer(t, &newPrimary, promotedEpoch, "u8", func(_ *fakeserver.Server, conn net.Conn, command string) {
 		switch fakeserver.VerbOf(command) {
 		case "WATCH":
-			gap := testfixture.Push(testfixture.RespBulk("resync"), testfixture.RespBulk(promotedEpoch), testfixture.RespInt(12),
-				testfixture.RespNull, testfixture.RespNull)
-			fakeserver.WriteRaw(conn, testfixture.WatchStartReply(promotedEpoch, testfixture.RespInt(12))+gap+snapshot(promotedEpoch, 12))
+			fakeserver.WriteRaw(conn, testfixture.WatchStartReply(promotedEpoch, testfixture.RespInt(12))+snapshot(promotedEpoch, 12))
 		case "UNWATCH":
 			fakeserver.WriteSimple(conn, "OK")
 		}
@@ -198,18 +196,95 @@ func TestCatalogWatchFailoverKeepsSnapshotAndReportsGap(t *testing.T) {
 	if snap := nextWatch(t, w).(*CatalogEvent); !snap.Whole || snap.Position != (Position{Epoch: promotedEpoch, Revision: 12}) {
 		t.Fatal(snap)
 	}
-	if second.LastCommand(t) != "WATCH CATALOG AFTER "+oldEpoch+" 10" {
+	if second.LastCommand(t) != "WATCH CATALOG" {
 		t.Fatal(second.Commands())
 	}
 }
 
-func TestSlotWatchFailoverRejectsMissingOrAdvancedSlot(t *testing.T) {
-	for _, recreated := range []bool{false, true} {
-		name := "missing"
-		if recreated {
-			name = "recreated ahead of consumer"
+func TestCatalogWatchRebuildsWithRetainedHistory(t *testing.T) {
+	const epoch = testfixture.WatchEpoch
+	snapshot := func(visible, whole bool) string {
+		var entries []string
+		if visible {
+			entries = append(entries, testfixture.CatalogEntry("user", "create", "bot", testfixture.RespNull, testfixture.RespMap()))
 		}
-		t.Run(name, func(t *testing.T) {
+		marker := "snapshot"
+		if !whole {
+			marker = "incomplete"
+		}
+		return testfixture.Push(testfixture.RespBulk("catalog"), testfixture.RespBulk(epoch), testfixture.RespInt(10), testfixture.RespInt(0),
+			testfixture.RespNull, testfixture.RespArray(entries...), testfixture.RespNull, testfixture.RespBool(whole), testfixture.RespBulk(marker))
+	}
+	for _, test := range []struct {
+		name                      string
+		before, after, incomplete bool
+	}{
+		{"permission gained", false, true, false}, {"permission lost", true, false, false}, {"overlap without a delta", false, true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var firstPrimary, secondPrimary atomic.Bool
+			firstPrimary.Store(true)
+			start := testfixture.WatchStartReply(epoch, testfixture.RespInt(10))
+			first := fakeserver.FailoverPeer(t, &firstPrimary, epoch, "u8", func(_ *fakeserver.Server, cn net.Conn, line string) {
+				if line != "WATCH CATALOG" {
+					t.Error(line)
+					return
+				}
+				firstPrimary.Store(false)
+				secondPrimary.Store(true)
+				fakeserver.WriteRaw(cn, start+snapshot(test.before, !test.incomplete)+failoverProgress(epoch, 10))
+				// An incomplete inventory can remain on an open connection forever.
+				if !test.incomplete {
+					_ = cn.Close()
+				}
+			}, "watch_catalog")
+			second := fakeserver.FailoverPeer(t, &secondPrimary, epoch, "u8", func(_ *fakeserver.Server, cn net.Conn, line string) {
+				switch line {
+				case "WATCH CATALOG":
+					fakeserver.WriteRaw(cn, start+snapshot(test.after, true))
+				case "UNWATCH":
+					fakeserver.WriteSimple(cn, "OK")
+				default:
+					t.Error(line)
+					fakeserver.WriteServerError(cn, "ERR INVALID_ARGUMENT unexpected resume")
+				}
+			}, "watch_catalog")
+			c := connectFailover(t, first, second, 1)
+			w, err := c.WatchCatalog(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			before := nextWatch(t, w).(*CatalogEvent)
+			if before.Whole == test.incomplete || (len(before.Events) > 0) != test.before {
+				t.Fatal(before)
+			}
+			if !test.incomplete {
+				if _, ok := nextWatch(t, w).(*ProgressEvent); !ok {
+					t.Fatal("missing initial progress")
+				}
+			}
+			if gap, ok := nextWatch(t, w).(*ResyncEvent); !ok || gap.Position != before.Position {
+				t.Fatal(gap)
+			}
+			after := nextWatch(t, w).(*CatalogEvent)
+			if !after.Whole || (len(after.Events) > 0) != test.after || second.LastCommand(t) != "WATCH CATALOG" {
+				t.Fatal(after, second.Commands())
+			}
+		})
+	}
+}
+
+func TestSlotWatchFailoverRejectsMissingOrAdvancedSlot(t *testing.T) {
+	for _, test := range []struct {
+		name, epoch string
+		recreated   bool
+	}{
+		{"missing", promotedEpoch, false},
+		{"recreated on the same table", testfixture.WatchEpoch, true},
+		{"recreated after promotion", promotedEpoch, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			oldEpoch := testfixture.WatchEpoch
 			var oldPrimary, newPrimary atomic.Bool
 			oldPrimary.Store(true)
@@ -223,12 +298,10 @@ func TestSlotWatchFailoverRejectsMissingOrAdvancedSlot(t *testing.T) {
 					_ = conn.Close()
 				}
 			})
-			second := fakeserver.FailoverPeer(t, &newPrimary, promotedEpoch, "u8", func(_ *fakeserver.Server, conn net.Conn, command string) {
+			second := fakeserver.FailoverPeer(t, &newPrimary, test.epoch, "u8", func(_ *fakeserver.Server, conn net.Conn, command string) {
 				if fakeserver.VerbOf(command) == "WATCH" {
-					if recreated {
-						// The server translates the parent position at the fork (100),
-						// then advances to the recreated slot's saved position (120).
-						fakeserver.WriteRaw(conn, testfixture.WatchStartReply(promotedEpoch, testfixture.RespInt(120))+failoverProgress(promotedEpoch, 121))
+					if test.recreated {
+						fakeserver.WriteRaw(conn, testfixture.WatchStartReply(test.epoch, testfixture.RespInt(120))+failoverProgress(test.epoch, 121))
 					} else {
 						fakeserver.WriteServerError(conn, "ERR INVALID_ARGUMENT unknown feed slot: consumer")
 					}
@@ -252,7 +325,7 @@ func TestSlotWatchFailoverRejectsMissingOrAdvancedSlot(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
 			event, err := w.Next(ctx)
-			if recreated {
+			if test.recreated {
 				if event != nil || !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "ahead of requested") ||
 					!strings.Contains(err.Error(), "rebuild state") {
 					t.Fatal(event, err)
@@ -1053,7 +1126,7 @@ func TestWatchProjectionFallbackAfterRename(t *testing.T) {
 		switch fakeserver.VerbOf(command) {
 		case "DESCRIBE":
 			version, name := int64(1), "old"
-			if describes.Add(1) > 1 {
+			if describes.Add(1) > 2 {
 				version, name = 2, "renamed"
 			}
 			columns := []string{testfixture.FakeColumn(1, name, "u8", false, false, testfixture.RespNull),
@@ -1083,7 +1156,7 @@ func TestWatchProjectionFallbackAfterRename(t *testing.T) {
 	change, ok := event.(*ChangeEvent)
 	if err != nil || !ok || len(change.Blocks) != 1 || len(change.ChunkChanges) != 1 ||
 		!reflect.DeepEqual(change.Blocks[0].After, Record{"text": "selected", "renamed": uint64(7)}) ||
-		!reflect.DeepEqual(change.ChunkChanges[0].After, Record{"owner": uint64(9)}) || describes.Load() != 2 {
+		!reflect.DeepEqual(change.ChunkChanges[0].After, Record{"owner": uint64(9)}) || describes.Load() != 3 {
 		t.Fatal("renamed projection fallback", event, err, describes.Load())
 	}
 }
@@ -1109,7 +1182,8 @@ func TestWatchProjectionEpochBinding(t *testing.T) {
 				case "DESCRIBE":
 					epoch, schemaVersion := testfixture.WatchEpoch, int64(1)
 					columns := []string{testfixture.FakeColumn(1, "id", "u8", false, false, testfixture.RespNull)}
-					if describes.Add(1) > 1 {
+					n := describes.Add(1)
+					if n > 2 || n > 1 && (!projected || mode == "start_race") {
 						epoch, schemaVersion = newEpoch, version
 						name := "id"
 						if announced {
@@ -1126,7 +1200,7 @@ func TestWatchProjectionEpochBinding(t *testing.T) {
 					fakeserver.WriteRaw(cn, description)
 				case "WATCH":
 					startEpoch := newEpoch
-					if mode == "resync" {
+					if mode == "resync" || mode == "schema_then_rename" {
 						startEpoch = testfixture.WatchEpoch
 					}
 					frames := testfixture.RespMap("epoch", testfixture.RespBulk(startEpoch), "revision", testfixture.RespInt(10))
@@ -1157,6 +1231,12 @@ func TestWatchProjectionEpochBinding(t *testing.T) {
 				names = []string{"id"}
 			}
 			w, err := c.Watch(ctx, "world", WatchOptions{Columns: names})
+			if mode == "start_race" {
+				if !errors.Is(err, ErrProtocol) || w != nil {
+					t.Fatal("accepted a replacement during setup", w, err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1188,85 +1268,123 @@ func TestWatchProjectionEpochBinding(t *testing.T) {
 			} else if !projected {
 				want["added"] = uint64(9)
 			}
-			if err != nil || !ok || len(change.Blocks) != 1 || !reflect.DeepEqual(change.Blocks[0].After, want) || describes.Load() != 2 {
+			wantDescribes := int32(2)
+			if projected {
+				wantDescribes++
+			}
+			if err != nil || !ok || len(change.Blocks) != 1 || !reflect.DeepEqual(change.Blocks[0].After, want) || describes.Load() != wantDescribes {
 				t.Fatal("epoch-owned projection", event, err, describes.Load())
 			}
 		})
 	}
 }
 
-func TestWatchProjectionKeepsIDsAcrossDescribes(t *testing.T) {
-	for _, mode := range []string{"start_race", "legacy_describe"} {
-		t.Run(mode, func(t *testing.T) {
+func TestProjectedWatchResumesAcrossReplacedTable(t *testing.T) {
+	saved := Position{Epoch: testfixture.WatchEpoch, Revision: 10}
+	resync := func(epoch string) string {
+		return testfixture.Push(testfixture.RespBulk("resync"), testfixture.RespBulk(epoch), testfixture.RespInt(20), testfixture.RespNull, testfixture.RespNull)
+	}
+	change := func(epoch string) string {
+		return testfixture.Push(testfixture.RespBulk("change"), testfixture.RespBulk(epoch), testfixture.RespInt(21), testfixture.RespInt(123), testfixture.RespNull, testfixture.RespInt(1),
+			testfixture.RespArray(testfixture.RespArray(testfixture.RespInt(0), testfixture.RespInt(0), testfixture.RespNull, testfixture.RespArray(testfixture.RespInt(7)))), testfixture.RespNull, testfixture.RespNull, testfixture.RespArray())
+	}
+	for _, tc := range []struct {
+		name          string
+		startRevision int64
+		changed       bool // The table changes between the two DESCRIBEs.
+		pushes        string
+		opens, reads  bool
+	}{
+		{"resync first", 10, false, resync(replacementWatchEpoch) + change(replacementWatchEpoch), true, true},
+		{"data without resync", 10, false, change(replacementWatchEpoch), true, false},
+		{"data of another table", 10, false, change(testfixture.WatchEpoch), true, false},
+		{"resync to another table", 10, false, resync(testfixture.WatchEpoch), true, false},
+		{"start is not the request", 11, false, "", false, false},
+		{"layout changed", 10, true, "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			legacy := mode == "legacy_describe"
-			streamEpoch := replacementWatchEpoch
-			if legacy {
-				streamEpoch = testfixture.WatchEpoch
-			}
-			var describes atomic.Int32
+			var attached atomic.Bool
 			server := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, cn net.Conn, command string) {
 				switch fakeserver.VerbOf(command) {
 				case "DESCRIBE":
-					// start_race: the seed is from the replaced epoch, then the
-					// stream epoch is described twice, the second time after a rename.
-					// legacy_describe: no DESCRIBE reply carries an epoch.
-					epoch, version := testfixture.WatchEpoch, int64(1)
-					columns := []string{testfixture.FakeColumn(1, "id", "u8", false, false, testfixture.RespNull)}
-					switch describes.Add(1) {
-					case 2:
-						epoch = replacementWatchEpoch
-						columns = []string{testfixture.FakeColumn(1, "unused", "u8", false, false, testfixture.RespNull), testfixture.FakeColumn(2, "id", "u8", false, false, testfixture.RespNull)}
-					case 3:
-						epoch, version = replacementWatchEpoch, 2
-						columns = []string{testfixture.FakeColumn(1, "unused", "u8", false, false, testfixture.RespNull), testfixture.FakeColumn(2, "renamed", "u8", false, false, testfixture.RespNull)}
+					version := int64(1)
+					if tc.changed && attached.Load() {
+						version = 2
 					}
-					if legacy {
-						if describes.Load() > 1 {
-							version = 2
-							columns = []string{testfixture.FakeColumn(1, "renamed", "u8", false, false, testfixture.RespNull)}
-						}
-						fakeserver.WriteRaw(cn, fakeserver.DescribeReply("world", version, columns))
-						return
-					}
-					fakeserver.WriteRaw(cn, strings.Replace(fakeserver.DescribeReply("world", version, columns), "%6\r\n", "%10\r\n", 1)+
-						testfixture.RespBulk("epoch")+testfixture.RespBulk(epoch)+testfixture.RespBulk("revision")+testfixture.RespInt(10)+
-						testfixture.RespBulk("dims")+testfixture.RespInt(2)+testfixture.RespBulk("chunk_columns")+testfixture.RespArray())
+					fakeserver.WriteRaw(cn, fakeserver.AppendMapFields(
+						fakeserver.DescribeReply("world", version, []string{testfixture.FakeColumn(1, "id", "u8", false, false, testfixture.RespNull)}),
+						testfixture.RespMap("epoch", testfixture.RespBulk(replacementWatchEpoch), "revision", testfixture.RespInt(20))))
 				case "WATCH":
-					// No schema push binds the IDs; only DESCRIBE supplies them.
-					change := func(revision, version, value int64) string {
-						return testfixture.Push(testfixture.RespBulk("change"), testfixture.RespBulk(streamEpoch), testfixture.RespInt(revision), testfixture.RespInt(123), testfixture.RespNull, testfixture.RespInt(version),
-							testfixture.RespArray(testfixture.RespArray(testfixture.RespInt(0), testfixture.RespInt(0), testfixture.RespNull, testfixture.RespArray(testfixture.RespInt(value)))), testfixture.RespNull, testfixture.RespNull, testfixture.RespArray())
-					}
-					frames := testfixture.RespMap("epoch", testfixture.RespBulk(streamEpoch), "revision", testfixture.RespInt(10))
-					if !legacy {
-						frames += change(11, 1, 7)
-					}
-					fakeserver.WriteRaw(cn, frames+change(12, 2, 8))
+					attached.Store(true)
+					fakeserver.WriteRaw(cn, testfixture.WatchStartReply(saved.Epoch, testfixture.RespInt(tc.startRevision))+tc.pushes)
 				case "UNWATCH":
 					fakeserver.WriteSimple(cn, "OK")
 				}
 			}))
 			c := newTestClient(t, server, nil)
-			w, err := c.Watch(ctx, "world", WatchOptions{Columns: []string{"id"}})
-			if err != nil {
-				t.Fatal(err)
+			w, err := c.Watch(ctx, "world", WatchOptions{Columns: []string{"id"}, After: &saved})
+			if !tc.opens {
+				if w != nil || !errors.Is(err, ErrProtocol) || !attached.Load() {
+					t.Fatal(w, err)
+				}
+				return
+			}
+			if err != nil || w.Start() != saved {
+				t.Fatal(w, err)
 			}
 			defer w.Close()
-			wants := []Record{{"id": uint64(7)}, {"renamed": uint64(8)}}
-			if legacy {
-				wants = wants[1:]
-			}
-			for _, want := range wants {
-				event, err := w.Next(ctx)
-				change, ok := event.(*ChangeEvent)
-				if err != nil || !ok || len(change.Blocks) != 1 || !reflect.DeepEqual(change.Blocks[0].After, want) {
-					t.Fatal("projection after DESCRIBE", want, event, err)
+			event, err := w.Next(ctx)
+			if !tc.reads {
+				if event != nil || !errors.Is(err, ErrProtocol) {
+					t.Fatal("accepted an unconfirmed epoch", event, err)
 				}
+				return
 			}
-			if want := int32(len(wants) + 1); describes.Load() != want {
-				t.Fatal("DESCRIBE count", describes.Load(), want)
+			if _, ok := event.(*ResyncEvent); err != nil || !ok || event.GetPosition().Epoch != replacementWatchEpoch {
+				t.Fatal(event, err)
+			}
+			event, err = w.Next(ctx)
+			row, ok := event.(*ChangeEvent)
+			if err != nil || !ok || len(row.Blocks) != 1 || !reflect.DeepEqual(row.Blocks[0].After, Record{"id": uint64(7)}) {
+				t.Fatal(event, err)
+			}
+		})
+	}
+}
+
+func TestDirectProjectionRefusesUnverifiedIDs(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(map[bool]string{true: "missing epoch", false: "two renames"}[legacy], func(t *testing.T) {
+			var attached atomic.Bool
+			s := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, conn net.Conn, line string) {
+				switch fakeserver.VerbOf(line) {
+				case "DESCRIBE":
+					version, first, second := int64(1), "a", "b"
+					if attached.Load() && !legacy {
+						version, first, second = 3, "c", "a"
+					}
+					desc := fakeserver.DescribeReply("world", version, []string{
+						testfixture.FakeColumn(1, first, "u8", false, false, testfixture.RespNull),
+						testfixture.FakeColumn(2, second, "u8", false, false, testfixture.RespNull),
+					})
+					if !legacy {
+						desc = fakeserver.AppendMapFields(desc, testfixture.RespMap("epoch", testfixture.RespBulk(testfixture.WatchEpoch), "revision", ":10\r\n"))
+					}
+					fakeserver.WriteRaw(conn, desc)
+				case "WATCH":
+					// WATCH binds the reused name to column 2. No schema push
+					// precedes the first projected change.
+					attached.Store(true)
+					fakeserver.WriteRaw(conn, testfixture.WatchStartReply(testfixture.WatchEpoch, ":10\r\n")+
+						testfixture.ChangePush(3, testfixture.RespNull, testfixture.RespArray(testfixture.RespInt(7))))
+				}
+			}))
+			c := newTestClient(t, s, nil)
+			w, err := c.Watch(t.Context(), "world", WatchOptions{Columns: []string{"a"}})
+			if w != nil || !errors.Is(err, ErrProtocol) || !attached.Load() {
+				t.Fatal(w, err, s.Commands())
 			}
 		})
 	}
@@ -1383,13 +1501,13 @@ func TestSlotWatchAckNoReplyAndRecoverableError(t *testing.T) {
 	w, err := c.Watch(t.Context(), "world", WatchOptions{
 		Slot:  "consumer",
 		Area:  &Area{CX0: 0, CY0: 0, CX1: 1, CY1: 1},
-		After: &Position{Epoch: testfixture.WatchEpoch, Revision: 9},
+		After: &Position{Epoch: testfixture.WatchEpoch, Revision: 10},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	if got := <-commands; got != "WATCH world SLOT 'consumer' AREA 0 0 TO 1 1 AFTER "+testfixture.WatchEpoch+" 9" {
+	if got := <-commands; got != "WATCH world SLOT 'consumer' AREA 0 0 TO 1 1 AFTER "+testfixture.WatchEpoch+" 10" {
 		t.Fatal(got)
 	}
 	if err := w.Ack(t.Context(), 12); !errors.Is(err, ErrProtocol) {
@@ -1665,7 +1783,7 @@ func TestSlotOwner(t *testing.T) {
 	}
 }
 
-func TestSlotWatchContinuesAfterRateLimitedAck(t *testing.T) {
+func TestSlotWatchContinuesAfterAdmissionRefusals(t *testing.T) {
 	server := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, conn net.Conn, line string) {
 		switch fakeserver.VerbOf(line) {
 		case "DESCRIBE":
@@ -1673,6 +1791,10 @@ func TestSlotWatchContinuesAfterRateLimitedAck(t *testing.T) {
 		case "WATCH":
 			fakeserver.WriteRaw(conn, testfixture.WatchStartReply(testfixture.WatchEpoch, testfixture.RespInt(10)))
 		case "ACK":
+			if line == "ACK 11" {
+				fakeserver.WriteRaw(conn, "-ERR BUSY reason=user_admission_memory insufficient memory\r\n"+failoverProgress(testfixture.WatchEpoch, 12))
+				return
+			}
 			fakeserver.WriteRaw(conn, "-ERR RATE_LIMITED reason=statements_per_sec retry_after_ms=25 statement quota reached\r\n"+
 				testfixture.Push(testfixture.RespBulk("progress"), testfixture.RespBulk(testfixture.WatchEpoch), testfixture.RespInt(11)))
 		case "UNWATCH":
@@ -1701,32 +1823,49 @@ func TestSlotWatchContinuesAfterRateLimitedAck(t *testing.T) {
 	if err != nil || !ok || progress.Position != (Position{Epoch: testfixture.WatchEpoch, Revision: 11}) {
 		t.Fatalf("progress after ACK refusal: %v, %v", event, err)
 	}
+	if err := w.Ack(ctx, 11); err != nil {
+		t.Fatal(err)
+	}
+	event, err = w.Next(ctx)
+	if event != nil || !errors.As(err, &refused) || !IsCode(err, CodeBusy) || refused.Command != "ACK" || refused.Metadata.Reason != "user_admission_memory" {
+		t.Fatal(event, err)
+	}
+	if progress := nextWatch(t, w).(*ProgressEvent); progress.Position.Revision != 12 {
+		t.Fatal(progress)
+	}
 	if err := w.Close(); err != nil || server.LastCommand(t) != "UNWATCH" {
 		t.Fatalf("failed to unwatch on the original socket: %v", err)
 	}
 }
 
-func TestWatchCloseReturnsRateLimitedUnwatch(t *testing.T) {
-	server := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, conn net.Conn, line string) {
-		switch fakeserver.VerbOf(line) {
-		case "DESCRIBE":
-			fakeserver.WriteRaw(conn, fakeserver.DescribeReply("world", 1, fakeserver.WorldColumns))
-		case "WATCH":
-			fakeserver.WriteRaw(conn, testfixture.WatchStartReply(testfixture.WatchEpoch, testfixture.RespInt(10)))
-		case "UNWATCH":
-			fakeserver.WriteRaw(conn, "-ERR RATE_LIMITED reason=statements_per_sec retry_after_ms=25 statement quota reached\r\n")
-		}
-	}))
-	c := newTestClient(t, server, nil)
-	w, err := c.Watch(t.Context(), "world", WatchOptions{Slot: "consumer"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = w.Close()
-	var refused *Error
-	if !errors.As(err, &refused) || !IsCode(err, CodeRateLimited) || refused.Command != "UNWATCH" ||
-		refused.Metadata.RetryAfterMS == nil || *refused.Metadata.RetryAfterMS != 25 {
-		t.Fatalf("UNWATCH refusal: %+v", err)
+func TestWatchCloseReturnsAdmissionRefusal(t *testing.T) {
+	for _, test := range []struct{ code, reply string }{
+		{CodeRateLimited, "-ERR RATE_LIMITED reason=statements_per_sec retry_after_ms=25 statement quota reached\r\n"},
+		{CodeBusy, "-ERR BUSY reason=user_admission_memory insufficient memory\r\n"},
+	} {
+		t.Run(test.code, func(t *testing.T) {
+			server := fakeserver.New(t, fakeserver.WithHello(func(_ *fakeserver.Server, conn net.Conn, line string) {
+				switch fakeserver.VerbOf(line) {
+				case "DESCRIBE":
+					fakeserver.WriteRaw(conn, fakeserver.DescribeReply("world", 1, fakeserver.WorldColumns))
+				case "WATCH":
+					fakeserver.WriteRaw(conn, testfixture.WatchStartReply(testfixture.WatchEpoch, testfixture.RespInt(10)))
+				case "UNWATCH":
+					fakeserver.WriteRaw(conn, test.reply)
+				}
+			}))
+			c := newTestClient(t, server, nil)
+			w, err := c.Watch(t.Context(), "world", WatchOptions{Slot: "consumer"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = w.Close()
+			var refused *Error
+			if !errors.As(err, &refused) || !IsCode(err, test.code) || refused.Command != "UNWATCH" ||
+				(test.code == CodeRateLimited && (refused.Metadata.RetryAfterMS == nil || *refused.Metadata.RetryAfterMS != 25)) {
+				t.Fatalf("UNWATCH refusal: %+v", err)
+			}
+		})
 	}
 }
 
@@ -1737,7 +1876,7 @@ func TestFoundationProgressDeliveryAckAndFilters(t *testing.T) {
 		case "HELLO":
 			fakeserver.WriteRaw(conn, testfixture.FoundationHelloReply())
 		case "DESCRIBE":
-			fakeserver.WriteRaw(conn, fakeserver.DescribeReply("world", 1, []string{testfixture.FakeColumn(1, "id", "u8", false, false, testfixture.RespInt(0))}))
+			fakeserver.WriteRaw(conn, fakeserver.EpochDescription(testfixture.WatchEpoch, 1, "id"))
 		case "CREATE":
 			if statement != "CREATE SLOT IF NOT EXISTS 'consumer' ON world AREA -1 -2 TO 3 4 COLUMNS (id) NO BEFORE CHUNKS" {
 				t.Errorf("slot: %s", statement)

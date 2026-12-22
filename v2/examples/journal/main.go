@@ -1,6 +1,7 @@
 // Run with CHUNKDB_URI=chunk://admin:password@127.0.0.1:4242/ go run ./examples/journal.
 //
-// The collector follows a durable slot and appends each change and schema description to a JSON Lines file.
+// Use a dedicated unfiltered slot without CHUNKS. The collector holds an exclusive file lock
+// and writes schema, block and chunk-column changes, tags and published messages as JSON Lines.
 // It syncs the file before it acknowledges the change, so an acknowledged change is always stored.
 // On start it resumes after the last stored change and skips changes and schema versions the file already holds.
 // Interrupt it to stop; the slot keeps its acknowledged position.
@@ -35,7 +36,9 @@ type header struct {
 // schemaEntry holds the columns of every later change; blocks stored before it keep the earlier columns.
 type schemaEntry struct {
 	header
-	Columns []column `json:"columns"`
+	Dims         int      `json:"dims"`
+	Columns      []column `json:"columns"`
+	ChunkColumns []column `json:"chunk_columns"`
 }
 
 type column struct {
@@ -47,10 +50,26 @@ type column struct {
 // changeEntry is one committed change.
 type changeEntry struct {
 	header
-	TimeMs uint64  `json:"time_ms"`
-	User   *string `json:"user"`
-	Txn    *uint64 `json:"txn,omitempty"`
-	Blocks []block `json:"blocks"`
+	TimeMs   uint64        `json:"time_ms"`
+	User     *string       `json:"user"`
+	Txn      *uint64       `json:"txn,omitempty"`
+	Blocks   []block       `json:"blocks"`
+	Chunks   []chunkChange `json:"chunk_changes"`
+	Tag      []byte        `json:"tag"`
+	Messages []message     `json:"messages"`
+}
+
+type message struct {
+	Channel string `json:"channel"`
+	Payload []byte `json:"payload"`
+}
+
+type chunkChange struct {
+	CX     int64          `json:"cx"`
+	CY     int64          `json:"cy"`
+	CZ     *int64         `json:"cz,omitempty"`
+	Before map[string]any `json:"before"`
+	After  map[string]any `json:"after"`
 }
 
 // block holds the values before and after the change; null means the block is absent.
@@ -130,9 +149,6 @@ func run() error {
 			if held.epoch != "" && position.Epoch != held.epoch {
 				return fmt.Errorf("change in epoch %s after journal epoch %s: start a new journal from a base snapshot", position.Epoch, held.epoch)
 			}
-			if len(e.Tag) > 0 || len(e.ChunkChanges) > 0 {
-				return fmt.Errorf("change %s:%d carries a tag or chunk changes, which this journal does not store", position.Epoch, position.Revision)
-			}
 			if held.change != nil && position.Revision <= held.change.Revision {
 				// A crash before the ACK reached the server can deliver a stored change again.
 				fmt.Printf("skipped %s:%d\n", position.Epoch, position.Revision)
@@ -168,7 +184,7 @@ func run() error {
 		case *chunkdb.ProgressEvent:
 			// Nothing to store. A slot with AREA must also store and acknowledge progress.
 		default:
-			return fmt.Errorf("unexpected %T: this example stores block changes from a slot without CHUNKS", event)
+			return fmt.Errorf("unexpected %T: use a dedicated unfiltered slot without CHUNKS", event)
 		}
 	}
 }
@@ -210,22 +226,30 @@ func explain(err error, table, slot string) error {
 // A last line without its newline never finished its sync, so it was never acknowledged; it is removed and delivered again.
 func openJournal(path string) (*os.File, state, error) {
 	var held state
-	_, statErr := os.Stat(path)
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, held, err
 	}
-	if errors.Is(statErr, os.ErrNotExist) {
-		if err := syncDir(filepath.Dir(path)); err != nil {
-			file.Close()
-			return nil, held, err
-		}
+	// Closing the file releases the lock, including on process exit.
+	if err := lockJournal(file); err != nil {
+		file.Close()
+		return nil, held, fmt.Errorf("cannot exclusively lock %s: %w", path, err)
+	}
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		file.Close()
+		return nil, held, err
 	}
 	var complete int64
 	reader := bufio.NewReader(file)
 	for {
 		line, err := reader.ReadBytes('\n')
 		if errors.Is(err, io.EOF) {
+			if len(line) != 0 {
+				if err := file.Truncate(complete); err != nil {
+					file.Close()
+					return nil, held, err
+				}
+			}
 			break
 		}
 		if err != nil {
@@ -249,13 +273,8 @@ func openJournal(path string) (*os.File, state, error) {
 			return nil, held, fmt.Errorf("%s: entry at byte %d has kind %q", path, complete-int64(len(line)), stored.Kind)
 		}
 	}
-	info, err := file.Stat()
-	if err == nil && info.Size() > complete {
-		if err = file.Truncate(complete); err == nil {
-			err = file.Sync()
-		}
-	}
-	if err != nil {
+	// A crash can leave a complete line that had not yet been synced.
+	if err := file.Sync(); err != nil {
 		file.Close()
 		return nil, held, err
 	}
@@ -263,9 +282,12 @@ func openJournal(path string) (*os.File, state, error) {
 }
 
 func schemaLine(e *chunkdb.SchemaEvent) schemaEntry {
-	stored := schemaEntry{header: header{Kind: "schema", Epoch: e.Position.Epoch, Revision: e.Position.Revision, SchemaVersion: e.Version}}
+	stored := schemaEntry{header: header{Kind: "schema", Epoch: e.Position.Epoch, Revision: e.Position.Revision, SchemaVersion: e.Version}, Dims: e.Dims}
 	for _, c := range e.Columns {
 		stored.Columns = append(stored.Columns, column{Name: c.Name, Type: c.Type.String(), Null: c.Null})
+	}
+	for _, c := range e.ChunkColumns {
+		stored.ChunkColumns = append(stored.ChunkColumns, column{Name: c.Name, Type: c.Type.String(), Null: c.Null})
 	}
 	return stored
 }
@@ -273,7 +295,13 @@ func schemaLine(e *chunkdb.SchemaEvent) schemaEntry {
 func changeLine(e *chunkdb.ChangeEvent) changeEntry {
 	stored := changeEntry{
 		header: header{Kind: "change", Epoch: e.Position.Epoch, Revision: e.Position.Revision, SchemaVersion: e.SchemaVersion},
-		TimeMs: e.CommitTimeMs, User: e.User, Txn: e.Txn,
+		TimeMs: e.CommitTimeMs, User: e.User, Txn: e.Txn, Tag: e.Tag,
+	}
+	for _, m := range e.Messages {
+		stored.Messages = append(stored.Messages, message{Channel: m.Channel, Payload: m.Payload})
+	}
+	for _, c := range e.ChunkChanges {
+		stored.Chunks = append(stored.Chunks, chunkChange{CX: c.CX, CY: c.CY, CZ: c.CZ, Before: values(c.Before), After: values(c.After)})
 	}
 	for _, b := range e.Blocks {
 		stored.Blocks = append(stored.Blocks, block{X: b.X, Y: b.Y, Z: b.Z, Before: values(b.Before), After: values(b.After)})

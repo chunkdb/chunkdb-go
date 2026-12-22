@@ -755,24 +755,23 @@ type Tx struct {
 	// ROLLBACK is sent after it: the server answers each with the same
 	// CONFLICT until ROLLBACK or COMMIT closes the transaction.
 	conflict error
-	// closed is set once COMMIT was sent: the server has closed the
-	// transaction, and ROLLBACK is not needed.
-	closed bool
 }
 
-// run calls fn and then closes the Tx to further statements. A panic in fn
-// drops the connection, which rolls the transaction back, before it goes on.
+// run closes the Tx to further statements. A panic or Goexit in fn unwinds
+// past the usual rollback, so drop the connection in that case.
 func (tx *Tx) run(fn func(tx *Tx) error) (err error) {
+	returned := false
 	defer func() {
 		tx.mu.Lock()
 		tx.done = true
 		tx.mu.Unlock()
-		if r := recover(); r != nil {
-			_ = tx.conn.shutdown(connectionErrorf("", nil, "the transaction function panicked"))
-			panic(r)
+		if !returned {
+			_ = tx.conn.shutdown(connectionErrorf("", nil, "the transaction function did not return"))
 		}
 	}()
-	return fn(tx)
+	err = fn(tx)
+	returned = true
+	return err
 }
 
 // ended records a CONFLICT, which ends the transaction.
@@ -819,17 +818,17 @@ func (tx *Tx) fetchSchema(ctx context.Context, table string) (*Schema, error) {
 
 func (tx *Tx) forgetSchema(tables ...string) { tx.client.forgetSchema(tables...) }
 
-// commit sends COMMIT, whose reply closes the transaction in any case. When
-// COMMIT was not sent or got no reply, it drops the connection, which rolls
-// back a transaction the server may still have open, so no later request of
-// the client runs inside it.
+// COMMIT can be refused before execution, leaving the transaction open.
+// Preserve the original refusal and confirm cleanup before releasing the
+// connection. A lost reply must never cause another COMMIT.
 func (tx *Tx) commit(ctx context.Context) (uint64, error) {
-	tx.closed = true
 	reply, err := tx.client.execOn(ctx, tx.conn, "COMMIT", "COMMIT", nil)
 	if err != nil {
 		tx.ended(err)
 		if !errors.Is(err, ErrServer) {
 			_ = tx.conn.shutdown(connectionErrorf("COMMIT", err, "COMMIT failed: %s", err))
+		} else if tx.conflict == nil {
+			tx.rollback(ctx)
 		}
 		return 0, err
 	}
@@ -844,10 +843,9 @@ func (tx *Tx) commit(ctx context.Context) (uint64, error) {
 // the connection, which rolls the transaction back, so no later request of
 // the client runs inside it.
 func (tx *Tx) rollback(ctx context.Context) {
-	if tx.closed || tx.conn.terminalError() != nil {
+	if tx.conn.terminalError() != nil {
 		return
 	}
-	tx.closed = true
 	reply, err := tx.client.execOn(ctx, tx.conn, "ROLLBACK", "ROLLBACK", nil)
 	if err == nil {
 		err = expectSimple(reply, "ROLLBACK", "OK")

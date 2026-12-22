@@ -9,6 +9,7 @@ uses protocol 3 (CQL); see the engine's
 ## Unreleased
 
 ### Added
+- Read optional group membership at login and inspect voters and committed positions with `ShowReplicationGroup`. Use `OpenReplicationPeer` for dedicated replication sessions.
 - Read point lists with `GetBlockPoints` and edit one chunk atomically with `SetChunkBlocks`, including 3D and transaction forms. Add typed lookup parameters, unpaged filtered or scaled selections, and binary block version guards (chunkdb/chunkdb#151).
 - Replay catalog events and progress with `ApplyCatalog` and `ApplyCatalogProgress`, and read the receiver's saved position with `AppliedCatalog` or `Status` (chunkdb/chunkdb#151).
 - Support slot epoch guards, CREATE TABLE checks and default geometry, and prefix indexes. Decode DESCRIBE index progress, archive time bounds and additional structured error keys (chunkdb/chunkdb#151).
@@ -47,6 +48,8 @@ uses protocol 3 (CQL); see the engine's
 - `SlotOptions.Owner` creates a slot for a named user with `CREATE SLOT ... OWNER`, and `Slot.Owner` reports the owner from SHOW SLOTS when the server shows it.
 
 ### Changed
+- Use `Transaction`, watch methods and `OpenReplicationPeer` for connection-bound operations. `Do` rejects raw transaction, subscription and peer controls.
+- Catalog watches request a fresh snapshot after reconnect and signal a rebuild. Explicit watch projections require a verifiable epoch and schema version.
 - Point-list reads refresh their projection when the server reports a newer schema. Scaled selections count decoded samples against the client limit. Chunk edit batches check their request budgets before encoding parameter bodies (chunkdb/chunkdb#151).
 - Catalog replay invalidates cached schemas across a pool, including after a partial failure. A DESCRIBE already in flight cannot repopulate an invalidated cache (chunkdb/chunkdb#151).
 - Move the v2 Go module under `v2/` and group client source files by subject. The import path stays `github.com/chunkdb/chunkdb-go/v2` (chunkdb/chunkdb#151).
@@ -108,11 +111,15 @@ uses protocol 3 (CQL); see the engine's
 - Chunks: `GetChunk` / `SetChunk` on a decoded `Chunk`, `GetChunkRaw` / `SetChunkRaw` on the chunk form, `NewChunk`, `DecodeChunk`, `EncodeChunk`, `Schema.Locate`
 - Areas and scans: `GetArea`, `GetAreaAround`, `ScanChunks` (`ScanPage`), `AllChunks`
 - Tables: `CreateTable` with `ColumnDef` columns, `AddColumn`, `DropColumn`, `RenameColumn`, `AlterColumnType` (`Conversion`), `SetTableOption`, `DropTable`, `Tables`, `Describe` and the cached `Schema`, refreshed after the client's own table statements and once when a write's parameter has the wrong size for its column
-- `Do(ctx, statement, params...)` sends any statement and returns the decoded RESP3 `Reply`
+- `Do(ctx, statement, params...)` sends a one-shot statement and returns the decoded RESP3 `Reply`
 - `FlushWAL`, `Metrics` (`SHOW METRICS`), `DefaultTable`; error codes as `Code*` constants
 - The client drops the connection after the error replies on which the server closes it; the next plain call reconnects even while socket teardown is still in progress. Transaction statements remain on the connection that began the transaction
 
 ### Fixed
+- Order typed operations against table changes across pool leases and invalidate pending schema fetches. Clean up refused commits before reusing a connection.
+- Refuse `IF VERSION` after a numeric literal on multi-address connections, and accept expressions such as `IF version - 1 = 7` there.
+- Detect slot starts ahead of the consumer, keep watches open after recoverable ACK admission failures and bound retained watch schemas.
+- Lock journal files through shutdown and persist messages, tags and chunk-column changes before acknowledging. Guard the first chunk write in the example with `IfAbsent`.
 - WATCH with `Columns` decodes changes with the requested block columns in their requested order, keeps complete chunk metadata and follows column renames; the first change no longer fails with `row does not match schema columns`. A name the table does not have is refused before WATCH is sent.
 - `Do` refreshes the cached schema of the named table after `CREATE TABLE IF NOT EXISTS` and `DROP TABLE IF EXISTS`, including inside MIGRATE; typed reads no longer decode a recreated table with the columns of the dropped one.
 - `ParseColumnType`, DESCRIBE replies and table definitions refuse a `text(max)` or `bytes(max)` size or a chunk or large-chunk dimension above 2147483647 on every platform; on 32-bit platforms such a value, a chunk form entry header or a HELLO limit above the largest `int` used to wrap and is now refused.

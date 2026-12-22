@@ -289,6 +289,9 @@ type ServerInfo struct {
 	ReplicationRole string
 	// ReadOnly is the access mode reported alongside ReplicationRole.
 	ReadOnly bool
+	// ReplicationGroup is the optional group summary from login. Use
+	// [Client.ShowReplicationGroup] for voters and the committed position.
+	ReplicationGroup *ReplicationGroup
 
 	// Protocol is the protocol version, always 3.
 	Protocol      int
@@ -495,6 +498,7 @@ type Client struct {
 	hello   *ServerInfo
 
 	// schemas caches DESCRIBE replies by table name.
+	schemaOps     schemaGate
 	schemaMu      sync.Mutex
 	schemaConn    *conn // scopes the cache to the selected multi-address connection
 	schemas       map[string]*Schema
@@ -565,6 +569,10 @@ func (c *Client) ServerInfo() *ServerInfo {
 		return nil
 	}
 	info := *c.hello
+	if info.ReplicationGroup != nil {
+		group := *info.ReplicationGroup
+		info.ReplicationGroup = &group
+	}
 	info.Features = slices.Clone(info.Features)
 	info.Options = maps.Clone(info.Options)
 	for key, value := range info.Options {
@@ -1227,10 +1235,11 @@ func (cn *conn) readLoop() {
 			reply.Message == "no slot watch is open" {
 			continue
 		}
-		areaControl := watchControl == "WATCH AREA" && (reply.Code == CodeInvalidArgument || reply.Code == CodeRateLimited) &&
+		admissionRefusal := (reply.Code == CodeRateLimited && reply.Keys["reason"] == "statements_per_sec") ||
+			(reply.Code == CodeBusy && reply.Keys["reason"] == "user_admission_memory")
+		areaControl := watchControl == "WATCH AREA" && (reply.Code == CodeInvalidArgument || reply.Code == CodeRateLimited || admissionRefusal) &&
 			!terminalReply("WATCH AREA", reply)
-		quotaRefusal := watch != nil && reply.Code == CodeRateLimited && reply.Keys["reason"] == "statements_per_sec"
-		unwatchRefused := watchControl == "UNWATCH" && quotaRefusal
+		unwatchRefused := watchControl == "UNWATCH" && admissionRefusal
 		if reply.Kind == ReplyPush {
 			if len(reply.Array) == 0 || reply.Array[0].Kind != ReplyBulk {
 				_ = cn.shutdown(protocolErrorf("", "push has no string kind"))
@@ -1261,7 +1270,7 @@ func (cn *conn) readLoop() {
 		}
 		if watch != nil && (reply.Kind == ReplyPush || (reply.Kind == ReplyError && !areaControl && !unwatchRefused)) {
 			if reply.Kind == ReplyError {
-				ackRefused := reply.Code == CodeInvalidArgument || quotaRefusal
+				ackRefused := reply.Code == CodeInvalidArgument || admissionRefusal
 				if !streaming || watch.slot == "" || !ackRefused || terminalReply("WATCH", reply) {
 					_ = cn.shutdown(replyError(PhaseResponse, "WATCH", reply))
 					return
@@ -1725,6 +1734,13 @@ func parseHelloExtensions(reply Reply, info *ServerInfo) error {
 			return bad("replication role")
 		}
 		info.ReadOnly = readOnly.Bool
+		if group, ok := replication.Lookup("group"); ok {
+			parsed, err := parseReplicationGroup("HELLO", group)
+			if err != nil {
+				return err
+			}
+			info.ReplicationGroup = &parsed
+		}
 	}
 	required := info.Supports("protocol_foundation")
 	for key, target := range map[string]*uint64{"connection_id": &info.ConnectionID, "idle_timeout_ms": &info.IdleTimeoutMS} {
@@ -1888,6 +1904,7 @@ type PoolOptions struct {
 // request multiplexing, so parallelism comes from multiple sockets. Each
 // client keeps its own schema cache. A Pool is safe for concurrent use.
 type Pool struct {
+	schemaOps      schemaGate
 	clientOpts     Options
 	routed         bool
 	maxConnections int
@@ -2021,8 +2038,9 @@ func (p *Pool) Close() error {
 
 // WithClient leases one client for the duration of fn.
 //
-// The client is returned to the pool afterwards, or discarded when fn reports a
-// transport failure ([ErrConnection], [ErrTimeout], or [ErrTLS]).
+// Finish all client calls before fn returns. The pool discards a closed client,
+// an unfinished transaction or a lease reporting a transport failure
+// ([ErrConnection], [ErrTimeout], or [ErrTLS]).
 func (p *Pool) WithClient(ctx context.Context, fn func(context.Context, *Client) error) error {
 	_, err := withPooledClient(ctx, p, func(ctx context.Context, client *Client) (struct{}, error) {
 		return struct{}{}, fn(ctx, client)
@@ -2102,6 +2120,9 @@ func (p *Pool) take(ctx context.Context) (*Client, error) {
 }
 
 func (p *Pool) release(client *Client, discard bool) {
+	client.mu.Lock()
+	discard = discard || client.closed || len(client.txGate) != 0
+	client.mu.Unlock()
 	p.mu.Lock()
 	closed := p.closed
 	p.mu.Unlock()

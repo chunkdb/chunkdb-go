@@ -153,7 +153,7 @@ func getChunkRaw(ctx context.Context, s session, table string, cx, cy int64, col
 // SetChunk replaces every column of chunk (cx, cy) in table ("" is the default
 // table) with chunk, encoded by the client's cached schema ([EncodeChunk]), and
 // returns the chunk's new version. chunk.Version is not read; pass
-// [IfVersion] to make the write conditional.
+// [IfVersion] when editing a previously read chunk or [IfAbsent] for its first write.
 //
 // When the table's schema version differs from the cached one, the server
 // refuses the form and changes nothing; the client fetches the schema, encodes

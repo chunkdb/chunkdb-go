@@ -2,12 +2,16 @@
 package integration
 
 import (
+	"bufio"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"net"
 	neturl "net/url"
@@ -20,6 +24,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/chunkdb/chunkdb-go/v2/internal/scram"
+	"github.com/chunkdb/chunkdb-go/v2/internal/wire"
 )
 
 // ModuleRoot and RepositoryRoot are relative to the integration test directory.
@@ -119,13 +126,11 @@ func StartServer(t *testing.T, repoRoot string, config ServerConfig) *Server {
 	t.Helper()
 
 	binary := ServerBinary(t, repoRoot)
-	port := freePort(t)
-
 	scheme := "chunk"
 	if config.TLS {
 		scheme = "chunks"
 	}
-	base := scheme + "://127.0.0.1:" + strconv.Itoa(port) + "/"
+	base := scheme + "://127.0.0.1:"
 
 	workers := config.Workers
 	if workers == 0 {
@@ -137,14 +142,14 @@ func StartServer(t *testing.T, repoRoot string, config ServerConfig) *Server {
 		dataDir = t.TempDir()
 	}
 	args := []string{
-		"--listen-uri", base,
+		"--listen-uri", base + "0/",
 		"--data-dir", dataDir,
 		"--durability", "relaxed",
 		"--workers", strconv.Itoa(workers),
-		"--log-level", "warn",
+		"--log-level", "info",
 	}
 
-	server := &Server{URI: base, Base: base, Host: "127.0.0.1", Port: port}
+	server := &Server{Host: "127.0.0.1"}
 	if config.AuthNone {
 		args = append(args, "--auth", "none")
 	} else {
@@ -153,7 +158,6 @@ func StartServer(t *testing.T, repoRoot string, config ServerConfig) *Server {
 			t.Fatalf("write admin password: %v", err)
 		}
 		args = append(args, "--admin-user", Admin, "--admin-password-file", passwordFile)
-		server.URI = server.URIAs(Admin, AdminPassword)
 	}
 	args = append(args, config.Args...)
 	if config.TLS {
@@ -163,20 +167,21 @@ func StartServer(t *testing.T, repoRoot string, config ServerConfig) *Server {
 	}
 
 	command := exec.Command(binary, args...)
-	var output serverOutput
+	ready := make(chan string, 1)
+	output := serverOutput{ready: ready}
 	command.Stdout = &output
 	command.Stderr = &output
 	if err := command.Start(); err != nil {
 		t.Fatalf("start %s: %v", binary, err)
 	}
 
+	done := make(chan struct{})
+	go func() {
+		_ = command.Wait()
+		close(done)
+	}()
 	t.Cleanup(func() {
 		_ = command.Process.Signal(os.Interrupt)
-		done := make(chan struct{})
-		go func() {
-			_ = command.Wait()
-			close(done)
-		}()
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
@@ -185,32 +190,61 @@ func StartServer(t *testing.T, repoRoot string, config ServerConfig) *Server {
 		}
 	})
 
-	waitForListener(t, server.Address(), &output)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	select {
+	case <-ctx.Done():
+		t.Fatalf("waiting for server readiness: %v\n%s", ctx.Err(), output.String())
+	case <-done:
+		t.Fatalf("server exited before readiness: %s\n%s", command.ProcessState, output.String())
+	case line := <-ready:
+		port, err := readyPort(line, command.Process.Pid, config.TLS)
+		if err != nil {
+			t.Fatalf("%v\n%s", err, output.String())
+		}
+		server.Port = port
+	}
+	server.Base = base + strconv.Itoa(server.Port) + "/"
+	server.URI = server.Base
+	if !config.AuthNone {
+		server.URI = server.URIAs(Admin, AdminPassword)
+	}
+	if err := server.verifyHello(ctx, config.AuthNone); err != nil {
+		t.Fatalf("server HELLO on %s: %v\n%s", server.Address(), err, output.String())
+	}
+	select {
+	case <-done:
+		t.Fatalf("server exited during startup: %s\n%s", command.ProcessState, output.String())
+	default:
+	}
 	return server
 }
 
 func (s *Server) Address() string { return net.JoinHostPort(s.Host, strconv.Itoa(s.Port)) }
 
-func freePort(t *testing.T) int {
-	t.Helper()
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	defer func() { _ = listener.Close() }()
-	return listener.Addr().(*net.TCPAddr).Port
-}
-
 type serverOutput struct {
-	mu   sync.Mutex
-	text strings.Builder
+	mu     sync.Mutex
+	text   strings.Builder
+	ready  chan string
+	offset int
 }
 
 func (o *serverOutput) Write(p []byte) (int, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.text.Write(p)
+	n, err := o.text.Write(p)
+	for o.ready != nil {
+		line, _, complete := strings.Cut(o.text.String()[o.offset:], "\n")
+		if !complete {
+			break
+		}
+		o.offset += len(line) + 1
+		if strings.Contains(line, " ready to accept connections ") {
+			o.ready <- line
+			o.ready = nil
+		}
+	}
+	return n, err
 }
 
 func (o *serverOutput) String() string {
@@ -219,19 +253,99 @@ func (o *serverOutput) String() string {
 	return o.text.String()
 }
 
-func waitForListener(t *testing.T, address string, output *serverOutput) {
-	t.Helper()
-
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", address, 200*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
+func readyPort(line string, pid int, secure bool) (int, error) {
+	protocol := "tcp"
+	if secure {
+		protocol = "tls"
 	}
-	t.Fatalf("server did not start on %s; output:\n%s", address, output.String())
+	_, fields, ok := strings.Cut(line, fmt.Sprintf(" INFO server pid=%d ready to accept connections ", pid))
+	values := make(map[string]string)
+	for _, field := range strings.Fields(fields) {
+		key, value, _ := strings.Cut(field, "=")
+		values[key] = value
+	}
+	port, err := strconv.ParseUint(values["port"], 10, 16)
+	if !ok || err != nil || port == 0 || values["protocol"] != protocol || values["host"] != "127.0.0.1" {
+		return 0, fmt.Errorf("unexpected server readiness line: %s", line)
+	}
+	return int(port), nil
+}
+
+// The harness is also used by tests inside the client package, so use the
+// wire and SCRAM packages directly to check the listener's protocol.
+func (s *Server) verifyHello(ctx context.Context, authNone bool) error {
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", s.Address())
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return err
+	}
+	if s.CAPEM != nil {
+		roots := x509.NewCertPool()
+		roots.AppendCertsFromPEM(s.CAPEM)
+		secure := tls.Client(conn, &tls.Config{ServerName: s.Host, RootCAs: roots})
+		if err := secure.HandshakeContext(ctx); err != nil {
+			return err
+		}
+		conn = secure
+	}
+	reader := bufio.NewReader(conn)
+	call := func(statement string, params ...[]byte) (wire.Reply, error) {
+		frame, err := wire.EncodeRequest("HELLO", statement, params)
+		if err != nil {
+			return wire.Reply{}, err
+		}
+		if _, err := conn.Write(frame); err != nil {
+			return wire.Reply{}, err
+		}
+		return wire.ReadReply(reader)
+	}
+	var hello wire.Reply
+	if authNone {
+		hello, err = call("HELLO 3")
+	} else {
+		binding, err := scram.ChannelBinding("auto", conn)
+		if err != nil {
+			return err
+		}
+		nonce, err := scram.NewNonce()
+		if err != nil {
+			return err
+		}
+		login := scram.NewLogin(Admin, nonce, binding)
+		first, err := call("HELLO 3 USER "+Admin+" $1", []byte(login.ClientFirst()))
+		if err != nil {
+			return err
+		}
+		challenge, ok := strings.CutPrefix(first.Text, "SCRAM ")
+		if !ok || first.Kind != wire.ReplySimple {
+			return fmt.Errorf("expected SCRAM challenge, got %s %s", first.Code, first.Message)
+		}
+		answer, err := login.ClientFinal(AdminPassword, challenge)
+		if err != nil {
+			return err
+		}
+		hello, err = call("AUTH $1", []byte(answer.Message))
+		if err != nil {
+			return err
+		}
+		signature, _ := hello.Lookup("server_signature")
+		if string(signature.Bulk) != answer.ServerSignature {
+			return fmt.Errorf("server signature mismatch")
+		}
+	}
+	if err != nil {
+		return err
+	}
+	protocol, _ := hello.Lookup("protocol")
+	if version, ok := protocol.Uint64(); !ok || version != 3 {
+		return fmt.Errorf("expected protocol 3, got %v", protocol)
+	}
+	return nil
 }
 
 // writeTLSFixture generates a self-signed certificate for 127.0.0.1 and returns
