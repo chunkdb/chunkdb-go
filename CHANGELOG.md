@@ -17,10 +17,12 @@ Version 2 works with chunkdb 2.x servers only. The "Breaking" section lists what
 - Report the tables of such a transaction in `TxnTables` of change, chunks and replication events, and apply it on a follower with `ApplyGroup`.
 - Send schema, collect and compact pushes to a follower with `Apply`. `ReplicationPush` covers every event that has `ApplyBytes`.
 - Restore one table's part of a transaction over several tables with `RestoreOptions.AllowSplit`.
-- Change group voters with `AddReplicationGroupMember` and `RemoveReplicationGroupMember`, and read the group `Mode`, durable positions and member `Progress`.
+- Change group voters with `AddReplicationGroupMember` and `RemoveReplicationGroupMember`, and read the group `Mode`, durable positions, member `Progress` and `FailuresTolerated`.
+- Follow the members of a managed group while they change. The client replaces the members it knows when `ConfigurationIndex` rises, stops using a member that has left, and tells members apart by `Identity`. Only the group ID and genesis must stay the same (chunkdb/chunkdb#485).
+- Report the group, member and log position of a backup from a replication group member in `BackupResult.Replication` (chunkdb/chunkdb#485).
 - Match structured error reasons with `IsReason` and the `Reason` constants, including `ReasonSlotDropped` for a slot dropped during its watch.
 - Discover managed replication groups with `Options.Group`, route reads by preference and writes to the leader, and reconnect after leadership changes while preserving unknown write outcomes (chunkdb/chunkdb#155).
-- Read optional group membership at login and inspect voters, learners, election state and log positions with `ShowReplicationGroup`. Use `OpenReplicationPeer` for dedicated replication sessions.
+- Read optional group membership at login and inspect voters, learners, election state and log positions with `ShowReplicationGroup`. Use `OpenReplicationPeer` for dedicated replication sessions. It sends the member record of the sender, and `ReplicationPeer.Do` runs the peer statements.
 - Report the leader named by a `not_leader` refusal in `ErrorMetadata.LeaderID` and `LeaderEndpoint` (chunkdb/chunkdb#155).
 - Read point lists with `GetBlockPoints` and edit one chunk atomically with `SetChunkBlocks`, including 3D and transaction forms. Add typed lookup parameters, unpaged filtered or scaled selections, and binary block version guards (chunkdb/chunkdb#151).
 - Replay catalog events and progress with `ApplyCatalog` and `ApplyCatalogProgress`, and read the receiver's saved position with `AppliedCatalog` or `Status` (chunkdb/chunkdb#151).
