@@ -74,11 +74,11 @@ Only one backup runs at a time; another receives `CodeBusy`.
 After connection failure, inspect the server-side result before assuming completion.
 See [Backup](https://github.com/chunkdb/chunkdb/blob/main/docs/BACKUP.md) for verification and restore.
 
-`Backup(ctx, destination)` runs BACKUP TO and returns `BackupResult` with counts and one `BackupCut` per table. The server captures table data at a common cut, with a separate epoch and revision per table.
+`Backup(ctx, destination)` runs BACKUP TO and returns `BackupResult` with counts and one `BackupCut` per table. The server captures table data at a common cut, with a separate epoch and revision per table. On a member of a replication group, `BackupResult.Replication` names the group, the member and the last log entry that the backup holds. Compare it with `ShowReplicationGroup` on the leader to see how old the copy is.
 
 `BackupWithOptions(ctx, destination, chunkdb.BackupOptions{SkipDamaged: true})` lets the server leave out chunks whose files fail verification. `BackupResult.Skipped` lists each omitted chunk's table, coordinates, file, code and detail. Restoring the backup leaves those chunks absent.
 
-`BackupStream(ctx, dst)` downloads all tables over a dedicated connection and returns the same counts and cuts. It stages the stream in a private file in the system temporary directory, which needs space for the backup. The destination `io.Writer` receives bytes only after the client validates the file checksums and inventory trailer and reads the RESP terminator. The caller closes the writer and handles publication if it needs an atomic rename. `CommandTimeout` covers the transfer from the server. If the final local copy fails, the destination can contain a partial copy.
+`BackupStream(ctx, dst)` downloads all tables over a dedicated connection and returns the same counts and cuts, without `Replication`. It stages the stream in a private file in the system temporary directory, which needs space for the backup. The destination `io.Writer` receives bytes only after the client validates the file checksums and inventory trailer and reads the RESP terminator. The caller closes the writer and handles publication if it needs an atomic rename. `CommandTimeout` covers the transfer from the server. If the final local copy fails, the destination can contain a partial copy.
 
 `RestoreTable(ctx, backup, table, RestoreOptions{As: name})` restores a table under a new name and returns its epoch and parent position.
 A missing backup under the server's `--backup-dir` returns `CodeInvalidArgument` with the backup name in the diagnostic.

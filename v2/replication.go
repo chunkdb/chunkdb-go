@@ -1,30 +1,46 @@
 package chunkdb
 
 import (
+	"cmp"
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"strings"
+
+	"github.com/chunkdb/chunkdb-go/v2/internal/routing"
 )
 
 // ReplicationGroup describes the local server's group membership. State is
 // "standalone", "bootstrap_required" or "bootstrapped". The identity fields
 // are populated only after bootstrap.
 type ReplicationGroup struct {
-	State                                    string
-	WritesFenced, ElectionsFenced            bool
-	GroupID, MemberID, Genesis, RosterDigest string
+	State                         string
+	WritesFenced, ElectionsFenced bool
+	// GroupID and Genesis are the same on every member.
+	GroupID, Genesis string
+	// MemberID is the name of the local member. Identity belongs to its data
+	// directory for good: a member with a new disk has a new identity, also
+	// under the old name.
+	MemberID, Identity string
+	// ConfigurationIndex is the index of the last committed log entry that
+	// changed the members, and 1 for the members of the bootstrap.
+	ConfigurationIndex uint64
 	// Term is the local election term. SHOW can report it before the member
 	// takes part in elections. It can be ahead of Committed.
 	Term uint64
 	// Role is "leader", "follower", "candidate", "learner", "removed" or
-	// "fenced". It is empty before the member takes part in elections and is
-	// independent of [ServerInfo.ReplicationRole].
+	// "fenced". A removed member is out of the group. Role is empty before the
+	// member takes part in elections and is independent of
+	// [ServerInfo.ReplicationRole].
 	Role string
 	// LeaderID and LeaderEndpoint are hints and are empty while unknown.
 	LeaderID, LeaderEndpoint string
-	// Voters is the committed roster from SHOW. Login omits all rosters.
-	// During a voter change it is the old set and IncomingVoters the new one.
+	// Voters, IncomingVoters and Learners are the committed members from SHOW.
+	// Login omits them. During a voter change Voters is the old set and
+	// IncomingVoters the new one. A removed member leaves all three.
 	Voters, IncomingVoters, Learners []ReplicationVoter
-	// VotedFor is the member chosen in Term, from SHOW with elections.
+	// VotedFor is the ID of the member chosen in Term, from SHOW with
+	// elections. If that member has left the group, it is the identity.
 	VotedFor string
 	// Committed is the position reported by SHOW when log fetch or election
 	// state is available. A nil pointer means no position was reported, even
@@ -44,19 +60,29 @@ type ReplicationGroup struct {
 	DurableIndex, AppliedDurableIndex uint64
 	// Progress lists the other members on the leader and is empty elsewhere.
 	Progress []ReplicationProgress
+	// FailuresTolerated is the number of voters that can fail now before
+	// writes stop. Only SHOW on a leader in the synchronous mode reports it.
+	FailuresTolerated *uint64
 }
 
-// ReplicationProgress is the leader's view of another member. NeedsSnapshot
-// reports that the member needs the leader's directory to continue.
+// ReplicationProgress is the leader's view of another member. AppliedIndex is
+// the last entry that the tables of the member had in its last answer.
+// NeedsSnapshot reports that the member needs the leader's directory to
+// continue.
 type ReplicationProgress struct {
-	MemberID      string
-	MatchedIndex  uint64
-	NeedsSnapshot bool
+	MemberID, Identity         string
+	Connected                  bool
+	MatchedIndex, AppliedIndex uint64
+	NeedsSnapshot              bool
 }
 
-// ReplicationVoter is a member of the group's roster.
+// ReplicationVoter is a member of the group. Use Identity as the key: a member
+// that takes the vote of another one can share its MemberID and Endpoint.
 type ReplicationVoter struct {
-	MemberID, Endpoint, PeerUser string
+	MemberID, Identity, Endpoint string
+	// Replaces is the identity of the voter whose vote this member takes, or
+	// empty.
+	Replaces string
 }
 
 // ReplicationPosition identifies a log entry. The zero value denotes genesis.
@@ -83,8 +109,8 @@ func (p *Pool) ShowReplicationGroup(ctx context.Context) (ReplicationGroup, erro
 	})
 }
 
-// AddReplicationGroupMember makes a member of the bootstrap roster a voter
-// (ALTER REPLICATION GROUP ADD MEMBER). It returns once the change is
+// AddReplicationGroupMember gives a learner of the group a vote (ALTER
+// REPLICATION GROUP ADD MEMBER). It returns once the change is
 // committed. It requires ADMIN on * and the serving leader, which a managed
 // group connection selects.
 //
@@ -96,15 +122,16 @@ func (c *Client) AddReplicationGroupMember(ctx context.Context, memberID string)
 }
 
 // RemoveReplicationGroupMember removes a voter for good (ALTER REPLICATION
-// GROUP REMOVE MEMBER). See [Client.AddReplicationGroupMember].
+// GROUP REMOVE MEMBER). A later change of that member is refused with the
+// reason unknown_member. See [Client.AddReplicationGroupMember].
 func (c *Client) RemoveReplicationGroupMember(ctx context.Context, memberID string) error {
 	return c.alterGroup(ctx, "REMOVE", memberID)
 }
 
 func (c *Client) alterGroup(ctx context.Context, action, memberID string) error {
 	const command = "ALTER REPLICATION GROUP"
-	if err := checkNames(command, "member", memberID); err != nil {
-		return err
+	if !isMemberID(memberID) {
+		return requestErrorf(command, "invalid member ID %q", memberID)
 	}
 	if err := c.requireFeature(ctx, command, "quorum_failover"); err != nil {
 		return err
@@ -158,13 +185,16 @@ func parseReplicationGroup(command string, reply Reply) (ReplicationGroup, error
 	g.WritesFenced = fields["writes_fenced"].Bool
 	g.ElectionsFenced = fields["elections_fenced"].Bool
 	if g.State == "bootstrapped" {
-		for key, dst := range map[string]*string{"group_id": &g.GroupID, "member_id": &g.MemberID, "genesis": &g.Genesis, "roster_digest": &g.RosterDigest} {
+		for key, dst := range map[string]*string{"group_id": &g.GroupID, "member_id": &g.MemberID, "identity": &g.Identity, "genesis": &g.Genesis} {
 			if *dst, err = fieldText(command, fields, key); err != nil || *dst == "" {
 				return g, protocolErrorf(command, "invalid %s", key)
 			}
 		}
-		if !validGroupID(g.GroupID) || !isName(g.MemberID) || !groupHex(g.Genesis, 64) || !groupHex(g.RosterDigest, 64) {
-			return g, protocolErrorf(command, "invalid group identity or digest")
+		if !validIdentity(g.GroupID) || !isMemberID(g.MemberID) || !validIdentity(g.Identity) || !groupHex(g.Genesis, 64) {
+			return g, protocolErrorf(command, "invalid group identity")
+		}
+		if g.ConfigurationIndex, err = fieldUint64(command, fields, "configuration_index"); err != nil {
+			return g, err
 		}
 	}
 	if _, ok := fields["term"]; ok {
@@ -217,7 +247,7 @@ func parseElection(command string, fields map[string]Reply, g *ReplicationGroup)
 	return nil
 }
 
-// parseGroupLog reads the rosters and log positions that only SHOW reports.
+// parseGroupLog reads the members and log positions that only SHOW reports.
 func parseGroupLog(command string, fields map[string]Reply, g *ReplicationGroup) error {
 	for key, dst := range map[string]*[]ReplicationVoter{"voters": &g.Voters, "incoming_voters": &g.IncomingVoters, "learners": &g.Learners} {
 		list, ok := fields[key]
@@ -234,10 +264,18 @@ func parseGroupLog(command string, fields map[string]Reply, g *ReplicationGroup)
 				return err
 			}
 			v := &(*dst)[i]
-			for key, dst := range map[string]*string{"member_id": &v.MemberID, "endpoint": &v.Endpoint, "peer_user": &v.PeerUser} {
+			for key, dst := range map[string]*string{"member_id": &v.MemberID, "identity": &v.Identity, "endpoint": &v.Endpoint} {
 				if *dst, err = fieldText(command, voter, key); err != nil {
 					return err
 				}
+			}
+			if _, ok := voter["replaces"]; ok {
+				if v.Replaces, err = fieldText(command, voter, "replaces"); err != nil {
+					return err
+				}
+			}
+			if !isMemberID(v.MemberID) || !validIdentity(v.Identity) || (v.Replaces != "" && !validIdentity(v.Replaces)) {
+				return protocolErrorf(command, "invalid member in %s", key)
 			}
 		}
 	}
@@ -271,6 +309,13 @@ func parseGroupLog(command string, fields map[string]Reply, g *ReplicationGroup)
 			return err
 		}
 	}
+	if _, ok := fields["failures_tolerated"]; ok {
+		tolerated, err := fieldUint64(command, fields, "failures_tolerated")
+		if err != nil {
+			return err
+		}
+		g.FailuresTolerated = &tolerated
+	}
 	progress, ok := fields["progress"]
 	if !ok {
 		return nil
@@ -287,13 +332,22 @@ func parseGroupLog(command string, fields map[string]Reply, g *ReplicationGroup)
 		if p.MemberID, err = fieldText(command, member, "member_id"); err != nil {
 			return err
 		}
+		if p.Identity, err = fieldText(command, member, "identity"); err != nil {
+			return err
+		}
+		if !isMemberID(p.MemberID) || !validIdentity(p.Identity) {
+			return protocolErrorf(command, "invalid member in progress")
+		}
 		if p.MatchedIndex, err = fieldUint64(command, member, "matched_index"); err != nil {
 			return err
 		}
-		if member["needs_snapshot"].Kind != ReplyBoolean {
-			return protocolErrorf(command, "invalid needs_snapshot")
+		if p.AppliedIndex, err = fieldUint64(command, member, "applied_index"); err != nil {
+			return err
 		}
-		p.NeedsSnapshot = member["needs_snapshot"].Bool
+		if member["connected"].Kind != ReplyBoolean || member["needs_snapshot"].Kind != ReplyBoolean {
+			return protocolErrorf(command, "invalid progress flags")
+		}
+		p.Connected, p.NeedsSnapshot = member["connected"].Bool, member["needs_snapshot"].Bool
 		g.Progress = append(g.Progress, p)
 	}
 	return nil
@@ -303,22 +357,54 @@ func groupHex(s string, size int) bool {
 	return len(s) == size && strings.Trim(s, "0123456789abcdef") == ""
 }
 
-func validGroupID(id string) bool {
+// validIdentity checks a group ID or a member identity.
+func validIdentity(id string) bool {
 	return groupHex(id, 32) && strings.Trim(id, "0") != ""
 }
 
-// ReplicationPeerOptions supplies the expected group and peer identities.
-// MemberID identifies the sender. ReceiverID identifies the server to dial.
+// Member IDs allow more than CQL names: a hyphen, and a digit at the start.
+func isMemberID(id string) bool {
+	return id != "" && len(id) <= 64 && id[0] != '_' && id[0] != '-' &&
+		strings.Trim(id, "abcdefghijklmnopqrstuvwxyz0123456789_-") == ""
+}
+
+// ReplicationPeerOptions names the group, the sender and the server to dial.
+// [Client.ShowReplicationGroup] reports the group values and each member.
 type ReplicationPeerOptions struct {
-	GroupID, MemberID, ReceiverID, Genesis, RosterDigest string
+	GroupID, Genesis string
+	// MemberID, Identity and Endpoint describe the sender. They must equal
+	// what the receiver's log has for that identity.
+	MemberID, Identity, Endpoint string
+	// Learner reports that the sender has no vote.
+	Learner bool
+	// AdmittedIndex is the index of the log entry that added the sender. Zero
+	// selects 1, the index of a bootstrap member.
+	AdmittedIndex uint64
+	// ReceiverIdentity is the identity expected at the configured endpoint.
+	ReceiverIdentity string
+}
+
+// record encodes the member record that a peer sends with its greeting.
+func (o ReplicationPeerOptions) record() []byte {
+	body, _ := hex.DecodeString(o.Identity)
+	state := byte(1)
+	if o.Learner {
+		state = 0
+	}
+	body = append(body, state, 0)
+	body = binary.LittleEndian.AppendUint64(body, cmp.Or(o.AdmittedIndex, 1))
+	body = append(body, make([]byte, 16)...) // The sender replaces no voter.
+	for _, text := range []string{o.MemberID, o.Endpoint} {
+		body = append(append(body, byte(len(text))), text...)
+	}
+	return append(binary.LittleEndian.AppendUint16(nil, uint16(len(body))), body...)
 }
 
 // ReplicationPeer owns a single admitted connection. It never reconnects.
 // Close it before opening another session to the same receiver.
 type ReplicationPeer struct {
-	client   *Client
-	cn       *conn
-	logFetch bool
+	client *Client
+	cn     *conn
 }
 
 // OpenReplicationPeer authenticates on a separate connection to the configured
@@ -336,8 +422,11 @@ func (c *Client) OpenReplicationPeer(ctx context.Context, opts ReplicationPeerOp
 	if len(peer.opts.addresses) != 0 || !peer.opts.tls || peer.opts.tlsInsecure || peer.opts.uri.User == "" || peer.opts.channelBinding == ChannelBindingOff {
 		return nil, requestErrorf(command, "configure one endpoint with verified TLS and a channel-bound user login")
 	}
-	if !groupHex(opts.GroupID, 32) || !groupHex(opts.Genesis, 64) || !groupHex(opts.RosterDigest, 64) || opts.MemberID == "" || opts.ReceiverID == "" || opts.ReceiverID == opts.MemberID {
-		return nil, requestErrorf(command, "supply the group ID, both digests and distinct sender and receiver IDs")
+	if !validIdentity(opts.GroupID) || !groupHex(opts.Genesis, 64) || !validIdentity(opts.Identity) || !validIdentity(opts.ReceiverIdentity) || opts.Identity == opts.ReceiverIdentity {
+		return nil, requestErrorf(command, "supply the group ID, the genesis and distinct sender and receiver identities")
+	}
+	if _, err := groupAddress(opts.Endpoint); err != nil || !isMemberID(opts.MemberID) {
+		return nil, requestErrorf(command, "supply the member ID and the chunks:// endpoint of the sender")
 	}
 	peer.opts.channelBinding = ChannelBindingRequire
 	cn, err := peer.connection(ctx)
@@ -354,8 +443,8 @@ func (c *Client) OpenReplicationPeer(ctx context.Context, opts ReplicationPeerOp
 
 func (p *ReplicationPeer) admit(ctx context.Context, opts ReplicationPeerOptions) error {
 	const command = "REPLICATION HELLO"
-	statement := command + " " + literal(opts.GroupID) + " " + literal(opts.MemberID) + " " + literal(opts.Genesis) + " " + literal(opts.RosterDigest)
-	reply, err := p.execute(ctx, command, statement)
+	statement := command + " " + literal(opts.GroupID) + " " + literal(opts.Identity) + " " + literal(opts.Genesis) + " $1"
+	reply, err := p.execute(ctx, command, statement, [][]byte{opts.record()})
 	if err != nil {
 		return err
 	}
@@ -363,40 +452,24 @@ func (p *ReplicationPeer) admit(ctx context.Context, opts ReplicationPeerOptions
 	if err != nil {
 		return err
 	}
-	if g.State != "bootstrapped" || g.GroupID != opts.GroupID || g.MemberID != opts.ReceiverID || g.Genesis != opts.Genesis || g.RosterDigest != opts.RosterDigest {
-		return protocolErrorf(command, "replication peer identity or digests did not match")
-	}
-	if fetch, ok := reply.Lookup("log_fetch"); ok {
-		if fetch.Kind != ReplyBoolean {
-			return protocolErrorf(command, "invalid log_fetch")
-		}
-		p.logFetch = fetch.Bool
+	if g.State != "bootstrapped" || g.GroupID != opts.GroupID || g.Identity != opts.ReceiverIdentity || g.Genesis != opts.Genesis {
+		return protocolErrorf(command, "replication peer identity did not match")
 	}
 	return nil
 }
 
-// CanFetch reports whether the receiver advertised committed log fetch.
-func (p *ReplicationPeer) CanFetch() bool { return p.logFetch }
-
-// Fetch returns the raw reply for the entry after preceding. Offset counts
-// bytes in that entry. Keep the same preceding position across its fragments.
-func (p *ReplicationPeer) Fetch(ctx context.Context, preceding ReplicationPosition, offset uint64) (Reply, error) {
-	const command = "REPLICATION FETCH"
-	if !p.logFetch {
-		return Reply{}, requestErrorf(command, "this peer did not advertise log fetch")
-	}
-	statement := command + " " + literal(preceding.Term) + " " + literal(preceding.Index)
-	if offset != 0 {
-		statement += " OFFSET " + literal(offset)
-	}
-	return p.execute(ctx, command, statement)
+// Do sends one peer statement, such as REPLICATION FETCH SNAPSHOT, and returns
+// its raw reply. An admitted connection takes only REPLICATION statements and
+// PING. The fragments of one snapshot must come from one session.
+func (p *ReplicationPeer) Do(ctx context.Context, statement string, params ...[]byte) (Reply, error) {
+	return p.execute(ctx, routing.Command(statement), statement, params)
 }
 
-func (p *ReplicationPeer) execute(ctx context.Context, command, statement string) (Reply, error) {
-	if err := checkLimits(p.cn.info, command, statement, nil); err != nil {
+func (p *ReplicationPeer) execute(ctx context.Context, command, statement string, params [][]byte) (Reply, error) {
+	if err := checkLimits(p.cn.info, command, statement, params); err != nil {
 		return Reply{}, err
 	}
-	return p.client.execOn(ctx, p.cn, command, statement, nil)
+	return p.client.execOn(ctx, p.cn, command, statement, params)
 }
 
 // Close releases the peer session.

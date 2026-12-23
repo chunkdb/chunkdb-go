@@ -1,11 +1,15 @@
 package chunkdb
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,8 +19,9 @@ import (
 )
 
 var testPeer = ReplicationPeerOptions{
-	GroupID: strings.Repeat("a", 32), MemberID: "sender", ReceiverID: "receiver",
-	Genesis: strings.Repeat("b", 64), RosterDigest: strings.Repeat("c", 64),
+	GroupID: strings.Repeat("a", 32), Genesis: strings.Repeat("b", 64),
+	MemberID: "db-1", Identity: "0123456789abcdef0123456789abcdef", Endpoint: "chunks://b.example/",
+	ReceiverIdentity: strings.Repeat("c", 32),
 }
 
 func groupReply(state string, extra ...string) string {
@@ -25,10 +30,17 @@ func groupReply(state string, extra ...string) string {
 		fields = append(fields, "writes_fenced", testfixture.RespBool(true), "elections_fenced", testfixture.RespBool(true))
 	}
 	if state == "bootstrapped" {
-		fields = append(fields, "group_id", testfixture.RespBulk(testPeer.GroupID), "member_id", testfixture.RespBulk(testPeer.ReceiverID),
-			"genesis", testfixture.RespBulk(testPeer.Genesis), "roster_digest", testfixture.RespBulk(testPeer.RosterDigest))
+		fields = append(fields, "group_id", testfixture.RespBulk(testPeer.GroupID), "member_id", testfixture.RespBulk("receiver"),
+			"identity", testfixture.RespBulk(testPeer.ReceiverIdentity), "genesis", testfixture.RespBulk(testPeer.Genesis),
+			"configuration_index", "(18446744073709551615\r\n")
 	}
 	return testfixture.RespMap(append(fields, extra...)...)
+}
+
+// groupVoter encodes an entry of a member list. Its identity repeats digit.
+func groupVoter(id, digit string, extra ...string) string {
+	return testfixture.RespMap(append([]string{"member_id", testfixture.RespBulk(id), "identity", testfixture.RespBulk(strings.Repeat(digit, 32)),
+		"endpoint", testfixture.RespBulk("chunks://" + id + ".example:4242/")}, extra...)...)
 }
 
 func groupHello(signature, group string) string {
@@ -39,8 +51,7 @@ func groupHello(signature, group string) string {
 
 func TestReplicationGroupStates(t *testing.T) {
 	const maxUint = "(18446744073709551615\r\n"
-	voters := testfixture.RespArray(testfixture.RespMap("member_id", testfixture.RespBulk("receiver"),
-		"endpoint", testfixture.RespBulk("localhost:4242"), "peer_user", testfixture.RespBulk("peer")))
+	voters := testfixture.RespArray(groupVoter("receiver", "c"))
 	info, err := parseServerInfo(fakeserver.ReadOne(t, fakeserver.HelloReply))
 	if err != nil || info.ReplicationGroup != nil {
 		t.Fatal(info, err)
@@ -64,7 +75,8 @@ func TestReplicationGroupStates(t *testing.T) {
 			extra = []string{"voters", voters}
 		}
 		g, err := parseReplicationGroup(showGroup, fakeserver.ReadOne(t, groupReply(state, extra...)))
-		if err != nil || g.State != state || g.Committed != nil || (state == "bootstrapped" && (len(g.Voters) != 1 || g.Voters[0].PeerUser != "peer" || g.MemberID != "receiver")) {
+		if err != nil || g.State != state || g.Committed != nil || (state == "bootstrapped" && (len(g.Voters) != 1 || g.Voters[0].Identity != g.Identity ||
+			g.MemberID != "receiver" || g.Identity != testPeer.ReceiverIdentity || g.ConfigurationIndex != math.MaxUint64)) {
 			t.Fatal(g, err)
 		}
 	}
@@ -84,25 +96,25 @@ func TestReplicationGroupStates(t *testing.T) {
 
 func TestReplicationGroupElectionFields(t *testing.T) {
 	bulk, number := testfixture.RespBulk, testfixture.RespInt
-	member := func(id string) string {
-		return testfixture.RespMap("member_id", bulk(id), "endpoint", bulk("chunks://"+id+".example:4242/"), "peer_user", bulk("peer_"+id))
-	}
+	member := func(id string) string { return groupVoter(id, id) }
+	replacement := groupVoter("b", "d", "replaces", bulk(strings.Repeat("b", 32)))
 	show := func(writes, elections bool, extra ...string) string {
 		return testfixture.RespMap(append([]string{"state", bulk("bootstrapped"), "writes_fenced", testfixture.RespBool(writes),
 			"elections_fenced", testfixture.RespBool(elections), "group_id", bulk(testPeer.GroupID), "member_id", bulk("a"),
-			"genesis", bulk(testPeer.Genesis), "roster_digest", bulk(testPeer.RosterDigest)}, extra...)...)
+			"identity", bulk(strings.Repeat("a", 32)), "genesis", bulk(testPeer.Genesis), "configuration_index", number(11)}, extra...)...)
 	}
 	election := []string{"term", number(8), "role", bulk("leader"), "leader_id", bulk("a"), "leader_endpoint", bulk("chunks://a.example:4242/")}
-	log := []string{"voted_for", bulk("a"), "last_term", number(8), "last_index", number(12), "applied_index", number(10),
+	log := []string{"voted_for", bulk(strings.Repeat("e", 32)), "last_term", number(8), "last_index", number(12), "applied_index", number(10),
 		"commit_term", number(7), "commit_index", number(11), "voters", testfixture.RespArray(member("a"), member("b")),
-		"incoming_voters", testfixture.RespArray(member("a"), member("b"), member("c")), "learners", testfixture.RespArray(member("d"))}
+		"incoming_voters", testfixture.RespArray(member("a"), replacement), "learners", testfixture.RespArray(member("c"))}
 	parse := func(command, reply string) (ReplicationGroup, error) {
 		return parseReplicationGroup(command, fakeserver.ReadOne(t, reply))
 	}
 	g, err := parse(showGroup, show(false, false, append(election, log...)...))
 	if err != nil || g.Role != "leader" || g.Term != 8 || g.LeaderID != "a" || g.LeaderEndpoint != "chunks://a.example:4242/" ||
-		g.VotedFor != "a" || *g.Last != (ReplicationPosition{8, 12}) || g.AppliedIndex != 10 || *g.Committed != (ReplicationPosition{7, 11}) ||
-		len(g.Voters) != 2 || len(g.IncomingVoters) != 3 || len(g.Learners) != 1 || g.Learners[0].MemberID != "d" {
+		g.VotedFor != strings.Repeat("e", 32) || g.ConfigurationIndex != 11 || g.FailuresTolerated != nil || *g.Last != (ReplicationPosition{8, 12}) || g.AppliedIndex != 10 || *g.Committed != (ReplicationPosition{7, 11}) ||
+		len(g.Voters) != 2 || len(g.IncomingVoters) != 2 || len(g.Learners) != 1 || g.Learners[0].MemberID != "c" ||
+		g.IncomingVoters[1] != (ReplicationVoter{"b", strings.Repeat("d", 32), "chunks://b.example:4242/", g.Voters[1].Identity}) {
 		t.Fatal(g, err)
 	}
 	if g, err = parse("HELLO", show(false, false, election...)); err != nil || g.Term != 8 || g.Voters != nil || g.Last != nil {
@@ -125,6 +137,129 @@ func TestReplicationGroupElectionFields(t *testing.T) {
 			t.Fatal(name, err)
 		}
 	}
+	for name, voters := range map[string]string{
+		"no identity":      testfixture.RespMap("member_id", bulk("a"), "endpoint", bulk("chunks://a.example/")),
+		"short identity":   testfixture.RespMap("member_id", bulk("a"), "identity", bulk("aa"), "endpoint", bulk("chunks://a.example/")),
+		"zero replacement": groupVoter("a", "a", "replaces", bulk(strings.Repeat("0", 32))),
+	} {
+		if _, err := parse(showGroup, show(true, true, "voters", testfixture.RespArray(voters))); !errors.Is(err, ErrProtocol) {
+			t.Fatal(name, err)
+		}
+	}
+}
+
+func TestReplicationGroupProgress(t *testing.T) {
+	bulk, number, flag := testfixture.RespBulk, testfixture.RespInt, testfixture.RespBool
+	entry := []string{"member_id", bulk("db-1"), "identity", bulk(strings.Repeat("d", 32)), "connected", flag(true),
+		"matched_index", number(7), "applied_index", number(6), "needs_snapshot", flag(true)}
+	parse := func(entry []string, extra ...string) (ReplicationGroup, error) {
+		return parseReplicationGroup(showGroup, fakeserver.ReadOne(t, groupReply("bootstrapped", append([]string{
+			"term", number(1), "mode", bulk("synchronous"), "voters", testfixture.RespArray(groupVoter("receiver", "c")),
+			"progress", testfixture.RespArray(testfixture.RespMap(entry...))}, extra...)...)))
+	}
+	g, err := parse(entry, "failures_tolerated", number(0))
+	if err != nil || g.FailuresTolerated == nil || *g.FailuresTolerated != 0 ||
+		!slices.Equal(g.Progress, []ReplicationProgress{{"db-1", strings.Repeat("d", 32), true, 7, 6, true}}) {
+		t.Fatalf("%+v %v", g, err)
+	}
+	for i := 0; i < len(entry); i += 2 {
+		if _, err := parse(slices.Delete(slices.Clone(entry), i, i+2)); !errors.Is(err, ErrProtocol) {
+			t.Fatal("accepted progress without", entry[i], err)
+		}
+	}
+	if _, err := parse(entry, "failures_tolerated", bulk("0")); !errors.Is(err, ErrProtocol) {
+		t.Fatal(err)
+	}
+}
+
+func TestGroupMembersByIdentity(t *testing.T) {
+	voter := func(id, digit, host string) ReplicationVoter {
+		return ReplicationVoter{MemberID: id, Identity: strings.Repeat(digit, 32), Endpoint: "chunks://" + host + ".example/"}
+	}
+	a, b, moved := voter("a", "a", "a"), voter("b", "b", "b"), voter("b", "b", "c")
+	next := voter("b", "d", "b")
+	next.Replaces = b.Identity
+	info := ReplicationGroup{Identity: a.Identity, Role: "leader", Voters: []ReplicationVoter{a, b}, IncomingVoters: []ReplicationVoter{a, next}}
+	members, err := groupMembers(info)
+	if err != nil || !slices.Equal(members, []groupMember{{a.Identity, "a.example:4242"}, {b.Identity, "b.example:4242"}, {next.Identity, "b.example:4242"}}) {
+		t.Fatal(members, err)
+	}
+	g := groupState{known: members}
+	if got := g.addresses([]string{"seed:1"}); !slices.Equal(got, []string{"seed:1", "a.example:4242", "b.example:4242"}) {
+		t.Fatal(got)
+	}
+	many := make([]ReplicationVoter, maxGroupMembers+1)
+	for i := range many {
+		many[i] = voter("a", "a", "a")
+		many[i].Identity = fmt.Sprintf("%032x", i+1)
+	}
+	for name, info := range map[string]ReplicationGroup{
+		"no voters":           {Identity: a.Identity, Role: "follower"},
+		"unordered":           {Identity: a.Identity, Role: "follower", Voters: []ReplicationVoter{b, a}},
+		"duplicate":           {Identity: a.Identity, Role: "follower", Voters: []ReplicationVoter{a, a}},
+		"two endpoints":       {Identity: a.Identity, Role: "follower", Voters: []ReplicationVoter{a, b}, IncomingVoters: []ReplicationVoter{a, moved}},
+		"local member absent": {Identity: next.Identity, Role: "follower", Voters: []ReplicationVoter{a, b}},
+		"leader is learner":   {Identity: b.Identity, Role: "leader", Voters: []ReplicationVoter{a}, Learners: []ReplicationVoter{b}},
+		"too many":            {Identity: many[0].Identity, Role: "follower", Voters: many},
+		"plain endpoint":      {Identity: a.Identity, Role: "follower", Voters: []ReplicationVoter{{MemberID: "a", Identity: a.Identity, Endpoint: "chunk://a/"}}},
+	} {
+		if _, err := groupMembers(info); !errors.Is(err, ErrProtocol) {
+			t.Fatal(name, err)
+		}
+	}
+	info = ReplicationGroup{Identity: b.Identity, Role: "removed", Voters: []ReplicationVoter{a}}
+	if members, err := groupMembers(info); err != nil || len(members) != 1 {
+		t.Fatal(members, err)
+	}
+}
+
+func TestGroupLearnsByConfigurationIndex(t *testing.T) {
+	a, b, c := groupMember{"a", "a:1"}, groupMember{"b", "b:1"}, groupMember{"c", "c:1"}
+	g := &groupState{term: 2}
+	expect := func(want ...string) {
+		t.Helper()
+		if got := g.addresses([]string{"seed:1"}); !slices.Equal(got, append([]string{"seed:1"}, want...)) {
+			t.Fatal(got, want)
+		}
+	}
+	info := func(identity string, configuration, term uint64) *ReplicationGroup {
+		return &ReplicationGroup{Identity: identity, ConfigurationIndex: configuration, Term: term}
+	}
+	// Leader hints add up until the members change or a full list arrives.
+	g.learnLeader("a:1", info("a", 1, 2))
+	g.learnLeader("a:1", info("a", 1, 2))
+	g.learnLeader("b:1", info("b", 1, 2))
+	g.learnLeader("old:1", info("b", 1, 1))
+	expect("a:1", "b:1")
+	if g.leftLocked(info("c", 1, 2)) {
+		t.Fatal("a hint says nothing about the other members")
+	}
+	g.learn([]groupMember{a, b}, 1)
+	g.learn([]groupMember{a, b, c}, 7)
+	expect("a:1", "b:1", "c:1")
+	g.learn([]groupMember{a, c}, 9)
+	g.learn([]groupMember{a, b, c}, 7)
+	g.learn([]groupMember{b}, 9)
+	expect("a:1", "c:1")
+	if !g.leftLocked(info("b", 7, 2)) || g.leftLocked(info("c", 7, 2)) || g.leftLocked(info("d", 12, 2)) {
+		t.Fatal("wrong members left")
+	}
+	g.learnLeader("d:1", info("a", 12, 2))
+	expect("d:1")
+}
+
+func TestReplicationPeerRecord(t *testing.T) {
+	const tail = "00000000000000000000000000000000" + "0464622d31" + "136368756e6b733a2f2f622e6578616d706c652f"
+	for want, change := range map[string]func(*ReplicationPeerOptions){
+		"4300" + "0123456789abcdef0123456789abcdef" + "0100" + "0100000000000000" + tail: func(*ReplicationPeerOptions) {},
+		"4300" + "0123456789abcdef0123456789abcdef" + "0000" + "0203000000000000" + tail: func(o *ReplicationPeerOptions) { o.Learner, o.AdmittedIndex = true, 0x302 },
+	} {
+		opts := testPeer
+		change(&opts)
+		if got := hex.EncodeToString(opts.record()); got != want {
+			t.Fatal(got)
+		}
+	}
 }
 
 func TestReplicationPeerIsSeparateFromPoolLease(t *testing.T) {
@@ -135,28 +270,39 @@ func TestReplicationPeerIsSeparateFromPoolLease(t *testing.T) {
 	var mu sync.Mutex
 	var admitted net.Conn
 	opens := 0
-	server := fakeserver.NewTLS(t, &tls.Config{Certificates: []tls.Certificate{cert}}, login.Handler(func(_ *fakeserver.Server, cn net.Conn, line string) {
+	server := fakeserver.NewTLS(t, &tls.Config{Certificates: []tls.Certificate{cert}}, login.Handler(func(server *fakeserver.Server, cn net.Conn, line string) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch line {
 		case showGroup:
 			fakeserver.WriteRaw(cn, groupReply("bootstrap_required", "voters", testfixture.RespArray()))
-		case "REPLICATION HELLO '" + testPeer.GroupID + "' 'sender' '" + testPeer.Genesis + "' '" + testPeer.RosterDigest + "'":
+		case "REPLICATION HELLO '" + testPeer.GroupID + "' '" + testPeer.Identity + "' '" + testPeer.Genesis + "' $1":
+			if params := server.ParamsOf(cn); len(params) != 1 || !bytes.Equal(params[0], testPeer.record()) {
+				t.Error("member record", params)
+			}
 			if admitted == cn {
 				t.Error("reused admitted socket")
 			}
 			admitted = cn
 			opens++
 			if opens == 1 {
-				fakeserver.WriteRaw(cn, groupReply("bootstrapped", "log_fetch", testfixture.RespBool(true)))
-			} else {
+				// A member without elections sends no more than this.
 				fakeserver.WriteRaw(cn, groupReply("bootstrapped"))
+			} else if opens == 2 {
+				fakeserver.WriteRaw(cn, groupReply("bootstrapped", "term", testfixture.RespInt(1), "role", testfixture.RespBulk("follower"),
+					"leader_id", testfixture.RespBulk(""), "leader_endpoint", testfixture.RespBulk(""), "mode", testfixture.RespBulk("synchronous"),
+					"sync_writes", testfixture.RespBool(true), "instance_id", testfixture.RespBulk(strings.Repeat("e", 32))))
+			} else {
+				fakeserver.WriteServerError(cn, "ERR AUTH_FAILED reason=member_removed this member was removed from the group")
 			}
-		case "REPLICATION FETCH 1 18446744073709551615", "REPLICATION FETCH 1 18446744073709551615 OFFSET 42":
+		case "REPLICATION FETCH SNAPSHOT 1 7", "REPLICATION APPEND 'i' 1 0 0 'p' 0 ENTRIES $1":
 			if admitted != cn {
-				t.Error("fetch left the admitted connection")
+				t.Error("a peer statement left the admitted connection")
 			}
-			fakeserver.WriteRaw(cn, testfixture.RespMap("state", testfixture.RespBulk("entry")))
+			if strings.HasSuffix(line, "$1") && string(server.ParamsOf(cn)[0]) != "batch" {
+				t.Error("lost the parameter")
+			}
+			fakeserver.WriteRaw(cn, testfixture.RespMap("state", testfixture.RespBulk("preparing")))
 		case "PING":
 			if cn == admitted {
 				t.Error("admitted socket returned to pool")
@@ -185,37 +331,54 @@ func TestReplicationPeerIsSeparateFromPoolLease(t *testing.T) {
 		return
 	}
 	peer, err := open(testPeer)
-	if err != nil || !peer.CanFetch() {
+	if err != nil {
 		t.Fatal(err)
 	}
 	defer peer.Close()
 	if err := p.Ping(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, offset := range []uint64{0, 42} {
-		if _, err := peer.Fetch(ctx, ReplicationPosition{Term: 1, Index: math.MaxUint64}, offset); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := peer.Do(ctx, "REPLICATION FETCH SNAPSHOT 1 7"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.Do(ctx, "REPLICATION APPEND 'i' 1 0 0 'p' 0 ENTRIES $1", []byte("batch")); err != nil {
+		t.Fatal(err)
 	}
 	if err := peer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := peer.Fetch(ctx, ReplicationPosition{}, 0); err == nil {
-		t.Fatal("fetch after close")
-	}
-	second, err := open(testPeer)
-	if err != nil || second.CanFetch() {
-		t.Fatal(err)
-	}
-	if _, err := second.Fetch(ctx, ReplicationPosition{}, 0); err == nil {
-		t.Fatal("fetch without log_fetch")
-	}
-	if err := second.Close(); err != nil {
-		t.Fatal(err)
+	if _, err := peer.Do(ctx, "PING"); err == nil {
+		t.Fatal("statement after close")
 	}
 	wrong := testPeer
-	wrong.ReceiverID = "other"
-	if _, err := open(wrong); !errors.Is(err, ErrProtocol) {
+	wrong.ReceiverIdentity = strings.Repeat("d", 32)
+	if _, err := open(wrong); !errors.Is(err, ErrProtocol) || !strings.Contains(err.Error(), "did not match") {
 		t.Fatal(err)
+	}
+	if _, err := open(testPeer); !IsReason(err, "member_removed") {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	before := opens
+	mu.Unlock()
+	for _, change := range []func(*ReplicationPeerOptions){
+		func(o *ReplicationPeerOptions) { o.GroupID = strings.Repeat("0", 32) },
+		func(o *ReplicationPeerOptions) { o.Genesis = "" },
+		func(o *ReplicationPeerOptions) { o.Identity = o.ReceiverIdentity },
+		func(o *ReplicationPeerOptions) { o.ReceiverIdentity = "" },
+		func(o *ReplicationPeerOptions) { o.MemberID = "" },
+		func(o *ReplicationPeerOptions) { o.MemberID = strings.Repeat("a", 65) },
+		func(o *ReplicationPeerOptions) { o.Endpoint = "chunk://b.example/" },
+	} {
+		wrong := testPeer
+		change(&wrong)
+		if _, err := open(wrong); !errors.Is(err, ErrProtocol) {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if opens != before {
+		t.Fatal("invalid options reached the server")
 	}
 }

@@ -2,7 +2,9 @@ package chunkdb_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"net"
 	"slices"
@@ -17,6 +19,12 @@ import (
 	"github.com/chunkdb/chunkdb-go/v2/internal/routing"
 	"github.com/chunkdb/chunkdb-go/v2/internal/testfixture"
 )
+
+// memberIdentity derives a stable identity from a test name.
+func memberIdentity(name string) string {
+	digest := sha256.Sum256([]byte(name))
+	return hex.EncodeToString(digest[:16])
+}
 
 // The first term belongs to a, the second to b. Neither table roles nor
 // commit_term identify the serving leader.
@@ -86,21 +94,26 @@ func (g *testGroup) info(id string, show bool) string {
 	}
 	group := ReplicationGroup{
 		State: "bootstrapped", GroupID: testfixture.WatchEpoch, MemberID: id,
-		Genesis: strings.Repeat("b", 64), RosterDigest: strings.Repeat("a", 64),
+		Identity: memberIdentity(id), Genesis: strings.Repeat("b", 64), ConfigurationIndex: 1,
 		Term: uint64(term), Role: "follower", WritesFenced: id != leader,
 		LeaderID: leader, LeaderEndpoint: "chunks://" + address + "/",
 	}
 	if id == leader {
 		group.Role = "leader"
 	}
+	voter := func(name string, server *fakeserver.Server) ReplicationVoter {
+		return ReplicationVoter{MemberID: name, Identity: memberIdentity(name), Endpoint: "chunks://" + server.Addr() + "/"}
+	}
+	both := []ReplicationVoter{voter("a", g.a), voter("b", g.b)}
+	group.Voters, group.IncomingVoters = both[1:], both
 	if g.view != nil {
 		g.view(id, show, &group)
 	}
 	bulk := testfixture.RespBulk
 	fields := []string{"state", bulk(group.State), "writes_fenced", testfixture.RespBool(group.WritesFenced),
 		"elections_fenced", testfixture.RespBool(group.ElectionsFenced),
-		"group_id", bulk(group.GroupID), "member_id", bulk(group.MemberID),
-		"genesis", bulk(group.Genesis), "roster_digest", bulk(group.RosterDigest)}
+		"group_id", bulk(group.GroupID), "member_id", bulk(group.MemberID), "identity", bulk(group.Identity),
+		"genesis", bulk(group.Genesis), "configuration_index", testfixture.RespInt(int64(group.ConfigurationIndex))}
 	// Without elections only SHOW reports the persisted term.
 	if group.Role != "" || show {
 		fields = append(fields, "term", testfixture.RespInt(int64(group.Term)))
@@ -109,17 +122,23 @@ func (g *testGroup) info(id string, show bool) string {
 		fields = append(fields, "role", bulk(group.Role), "leader_id", bulk(group.LeaderID), "leader_endpoint", bulk(group.LeaderEndpoint))
 	}
 	if show {
-		voter := func(name string, server *fakeserver.Server) string {
-			return testfixture.RespMap("member_id", bulk(name), "endpoint", bulk("chunks://"+server.Addr()+"/"),
-				"peer_user", bulk("peer_"+name))
+		list := func(members []ReplicationVoter) string {
+			entries := make([]string, len(members))
+			for i, m := range members {
+				fields := []string{"member_id", bulk(m.MemberID), "identity", bulk(m.Identity), "endpoint", bulk(m.Endpoint)}
+				if m.Replaces != "" {
+					fields = append(fields, "replaces", bulk(m.Replaces))
+				}
+				entries[i] = testfixture.RespMap(fields...)
+			}
+			return testfixture.RespArray(entries...)
 		}
-		both := testfixture.RespArray(voter("a", g.a), voter("b", g.b))
 		if group.Role == "" {
-			fields = append(fields, "commit_term", testfixture.RespInt(0), "commit_index", testfixture.RespInt(0), "voters", both)
+			fields = append(fields, "commit_term", testfixture.RespInt(0), "commit_index", testfixture.RespInt(0), "voters", list(both))
 		} else {
 			fields = append(fields, "voted_for", bulk(""), "last_term", testfixture.RespInt(0), "last_index", testfixture.RespInt(0),
 				"applied_index", testfixture.RespInt(0), "commit_term", testfixture.RespInt(0), "commit_index", testfixture.RespInt(0),
-				"voters", testfixture.RespArray(voter("b", g.b)), "incoming_voters", both, "learners", testfixture.RespArray())
+				"voters", list(group.Voters), "incoming_voters", list(group.IncomingVoters), "learners", list(group.Learners))
 		}
 	}
 	return testfixture.RespMap(fields...)
@@ -141,7 +160,7 @@ func TestManagedGroupDiscovery(t *testing.T) {
 	for _, monitor := range []bool{true, false} {
 		name := "hint"
 		if monitor {
-			name = "roster"
+			name = "members"
 		}
 		t.Run(name, func(t *testing.T) {
 			g := &testGroup{monitor: monitor}
@@ -471,12 +490,19 @@ func TestManagedRefusesUnsafeRoutes(t *testing.T) {
 		},
 		"other member": func(id string, _ bool, info *ReplicationGroup) {
 			if id == "a" {
-				info.MemberID = "other"
+				info.MemberID, info.Identity = "other", memberIdentity("other")
 			}
 		},
 		"newer candidate": func(id string, _ bool, info *ReplicationGroup) {
 			if id == "b" {
 				info.Term, info.Role = 2, "candidate"
+			}
+		},
+		"conflicting leaders with one name": func(id string, _ bool, info *ReplicationGroup) {
+			info.MemberID, info.Role, info.WritesFenced = "a", "leader", false
+			if id == "b" {
+				info.Voters = []ReplicationVoter{{MemberID: "a", Identity: info.Identity, Endpoint: info.LeaderEndpoint}}
+				info.IncomingVoters = nil
 			}
 		},
 		"conflicting leaders": func(id string, _ bool, info *ReplicationGroup) {
@@ -627,7 +653,7 @@ func TestManagedWatchChecksMetadataLogin(t *testing.T) {
 	}
 	g.view = func(_ string, _ bool, info *ReplicationGroup) {
 		if attached.Load() {
-			info.MemberID = "other"
+			info.MemberID, info.Identity = "other", memberIdentity("other")
 		}
 	}
 	g.start(t)
@@ -844,11 +870,78 @@ func TestManagedDoRejectsSessionStatements(t *testing.T) {
 	}
 	defer pool.Close()
 	for _, do := range []func(context.Context, string, ...[]byte) (Reply, error){client.Do, pool.Do} {
-		for _, statement := range []string{"HELLO 3", "auth $1", "BEGIN", "REPLICATION FETCH 0 0", "REPLICATION VOTE 'i' 1 0 0 'p'"} {
+		for _, statement := range []string{"HELLO 3", "auth $1", "BEGIN", "REPLICATION FETCH SNAPSHOT 1 1", "REPLICATION VOTE 'i' 1 0 0 'p'"} {
 			var failure *Error
 			if _, err := do(t.Context(), statement); !errors.As(err, &failure) || failure.Phase != PhaseRequest {
 				t.Errorf("%s: %v", statement, err)
 			}
 		}
+	}
+}
+
+// The members change under an open client: b leaves the group, and then a new
+// disk joins under its name and address.
+func TestManagedClientFollowsMembers(t *testing.T) {
+	const removed, replaced = 1, 2
+	var phase, logins, refused atomic.Int32
+	g := &testGroup{monitor: true}
+	g.view = func(id string, show bool, info *ReplicationGroup) {
+		if id == "b" && !show {
+			logins.Add(1)
+		}
+		both := info.IncomingVoters
+		switch phase.Load() {
+		case removed:
+			info.ConfigurationIndex, info.Voters, info.IncomingVoters = 5, both[:1], nil
+			if id == "b" {
+				info.Role = "removed"
+			}
+		case replaced:
+			next := both[1]
+			next.Identity = memberIdentity("new disk")
+			info.ConfigurationIndex, info.Voters, info.IncomingVoters, info.Learners = 9, both[:1], nil, []ReplicationVoter{next}
+			if id == "b" {
+				info.Identity, info.Role = next.Identity, "learner"
+			}
+		}
+	}
+	g.handle = func(_ string, conn net.Conn, statement string) bool {
+		if statement != failoverWrite || phase.Load() != replaced || refused.Add(1) != 1 {
+			return false
+		}
+		fakeserver.WriteServerError(conn, "ERR INVALID_ARGUMENT reason=no_quorum refused")
+		return true
+	}
+	g.start(t)
+	g.opts.Addresses = []string{g.a.Addr()}
+	g.opts.Group.ReadPreference = ReadPreferFollower
+	client := g.connect(t)
+	read := func(want *fakeserver.Server) {
+		t.Helper()
+		if _, err := client.GetBlock(t.Context(), "world", 0, 0); err != nil || client.ServerInfo().Address != want.Addr() ||
+			routing.Command(want.LastCommand(t)) != "GET BLOCK" {
+			t.Fatal(err, g.a.Commands(), g.b.Commands())
+		}
+	}
+	write := func() {
+		t.Helper()
+		if _, err := client.Do(t.Context(), failoverWrite); err != nil || client.ServerInfo().Address != g.a.Addr() {
+			t.Fatal(err, g.a.Commands(), g.b.Commands())
+		}
+	}
+	read(g.b)
+	phase.Store(removed)
+	before := logins.Load()
+	// The login of the write learns that b left, so its open session ends.
+	write()
+	read(g.a)
+	if logins.Load() != before {
+		t.Fatal("dialed a member that left")
+	}
+	phase.Store(replaced)
+	write()
+	read(g.b)
+	if info := client.ServerInfo().ReplicationGroup; info.Identity != memberIdentity("new disk") || info.ConfigurationIndex != 9 {
+		t.Fatal(info)
 	}
 }
