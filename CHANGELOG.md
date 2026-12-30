@@ -24,9 +24,11 @@ Version 2 works with chunkdb 2.x servers only. The "Breaking" section lists what
 - Report the tables of such a transaction in `TxnTables` of change, chunks and replication events, and apply it on a follower with `ApplyGroup`.
 - Send schema, collect and compact pushes to a follower with `Apply`. `ReplicationPush` covers every event that has `ApplyBytes`.
 - Restore one table's part of a transaction over several tables with `RestoreOptions.AllowSplit`.
-- Change group voters with `AddReplicationGroupMember` and `RemoveReplicationGroupMember`, and read the group `Mode`, durable positions, member `Progress` and `FailuresTolerated`.
+- Change the members of a group with `AddReplicationGroupMember`, `RemoveReplicationGroupMember` and `ReplaceReplicationGroupMember`, and move the leadership with `TransferReplicationLeadership`. `AtConfiguration` makes a change only for the members that you have read, so it can be repeated after an unknown outcome. A transfer that names no member is never repeated on another leader. The refusals have `Reason` constants (chunkdb/chunkdb#485).
+- Read the leader's view of a group with `LeaderReplicationGroup`: `Progress`, `FailuresTolerated` and the servers in `Joining`. `ShowReplicationGroup` reports a server that still looks for its group with `State`, `Reason` and `Detail`, discovery skips such a server, and unknown states, roles and fields are accepted (chunkdb/chunkdb#485).
+- Let a slot watch follow the leader of a managed group. It goes on from the saved position after a failover, a transfer or a lost connection, returns a `ResumedEvent` because changes can come again, and sends an ACK again that was on its way. A member of a slot group gets a `RebalanceEvent`, and `Rejoin` connects to the next leader (chunkdb/chunkdb#483).
 - Follow the members of a managed group while they change. The client replaces the members it knows when `ConfigurationIndex` rises, stops using a member that has left, and tells members apart by `Identity`. Only the group ID and genesis must stay the same (chunkdb/chunkdb#485).
-- Report the group, member and log position of a backup from a replication group member in `BackupResult.Replication` (chunkdb/chunkdb#485).
+- Report the group, member and log position of a backup from a replication group member in `BackupResult.Replication`, also for `BackupStream`. `BackupStreamWithOptions` stages the backup in the directory that you choose (chunkdb/chunkdb#485).
 - Match structured error reasons with `IsReason` and the `Reason` constants, including `ReasonSlotDropped` for a slot dropped during its watch.
 - Discover managed replication groups with `Options.Group`, route reads by preference and writes to the leader, and reconnect after leadership changes while preserving unknown write outcomes (chunkdb/chunkdb#155).
 - Read optional group membership at login and inspect voters, learners, election state and log positions with `ShowReplicationGroup`. Use `OpenReplicationPeer` for dedicated replication sessions. It logs in as `chunkdb.peer` with the group secret in `ReplicationPeerOptions.Secret`, sends the member record of the sender, and `ReplicationPeer.Do` runs the peer statements.
@@ -70,6 +72,7 @@ Version 2 works with chunkdb 2.x servers only. The "Breaking" section lists what
 - `SlotOptions.Owner` creates a slot for a named user with `CREATE SLOT ... OWNER`, and `Slot.Owner` reports the owner from SHOW SLOTS when the server shows it.
 
 ### Fixed
+- Accept the files of request IDs in a backup stream. `BackupStream` refused every backup that had them.
 - Return the versions of a committed transaction over several tables instead of a protocol error.
 - Accept replication events that carry a write tag or a transaction, and keep both in `ReplicationEvent.ApplyBytes`.
 

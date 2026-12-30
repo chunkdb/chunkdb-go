@@ -95,6 +95,31 @@ type Server struct {
 	Host  string
 	Port  int
 	CAPEM []byte
+	stop  func()
+}
+
+// Stop ends the server before the end of the test.
+func (s *Server) Stop() { s.stop() }
+
+// Accepts reports whether the server binary knows a flag.
+func Accepts(t *testing.T, repoRoot, flag string) bool {
+	t.Helper()
+	help, err := exec.CommandContext(t.Context(), ServerBinary(t, repoRoot), "--help").CombinedOutput()
+	if err != nil {
+		t.Fatalf("server --help: %v\n%s", err, help)
+	}
+	return strings.Contains(string(help), flag)
+}
+
+// FreePort returns a port for a server that has to keep it over a restart.
+func FreePort(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	return listener.Addr().(*net.TCPAddr).Port
 }
 
 // URIAs returns the server URI for the given credentials.
@@ -111,6 +136,10 @@ func (s *Server) URIAs(user, password string) string {
 
 type ServerConfig struct {
 	TLS bool
+	// TLSDir keeps the certificate for a later start. Empty makes a new one.
+	TLSDir string
+	// Port selects the port. Zero takes a free one.
+	Port int
 	// DataDir selects an existing directory, for example a read-only backup.
 	DataDir string
 	// AuthNone starts the server without users (--auth none).
@@ -142,7 +171,7 @@ func StartServer(t *testing.T, repoRoot string, config ServerConfig) *Server {
 		dataDir = t.TempDir()
 	}
 	args := []string{
-		"--listen-uri", base + "0/",
+		"--listen-uri", base + strconv.Itoa(config.Port) + "/",
 		"--data-dir", dataDir,
 		"--durability", "relaxed",
 		"--workers", strconv.Itoa(workers),
@@ -161,7 +190,7 @@ func StartServer(t *testing.T, repoRoot string, config ServerConfig) *Server {
 	}
 	args = append(args, config.Args...)
 	if config.TLS {
-		certPath, keyPath, caPEM := writeTLSFixture(t)
+		certPath, keyPath, caPEM := writeTLSFixture(t, config.TLSDir)
 		args = append(args, "--tls-cert", certPath, "--tls-key", keyPath)
 		server.CAPEM = caPEM
 	}
@@ -180,7 +209,7 @@ func StartServer(t *testing.T, repoRoot string, config ServerConfig) *Server {
 		_ = command.Wait()
 		close(done)
 	}()
-	t.Cleanup(func() {
+	server.stop = sync.OnceFunc(func() {
 		_ = command.Process.Signal(os.Interrupt)
 		select {
 		case <-done:
@@ -189,6 +218,7 @@ func StartServer(t *testing.T, repoRoot string, config ServerConfig) *Server {
 			<-done
 		}
 	})
+	t.Cleanup(server.stop)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -349,10 +379,18 @@ func (s *Server) verifyHello(ctx context.Context, authNone bool) error {
 }
 
 // writeTLSFixture generates a self-signed certificate for 127.0.0.1 and returns
-// the certificate path, key path, and the PEM bytes to trust it.
-func writeTLSFixture(t *testing.T) (certPath, keyPath string, caPEM []byte) {
+// the certificate path, key path, and the PEM bytes to trust it. It uses a
+// certificate that dir has already.
+func writeTLSFixture(t *testing.T, dir string) (certPath, keyPath string, caPEM []byte) {
 	t.Helper()
 
+	if dir == "" {
+		dir = t.TempDir()
+	}
+	certPath, keyPath = filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	if known, err := os.ReadFile(certPath); err == nil {
+		return certPath, keyPath, known
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
@@ -383,9 +421,6 @@ func writeTLSFixture(t *testing.T) (certPath, keyPath string, caPEM []byte) {
 	caPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
-	dir := t.TempDir()
-	certPath = filepath.Join(dir, "cert.pem")
-	keyPath = filepath.Join(dir, "key.pem")
 	if err := os.WriteFile(certPath, caPEM, 0o600); err != nil {
 		t.Fatalf("write cert: %v", err)
 	}

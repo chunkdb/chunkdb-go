@@ -32,8 +32,7 @@ const (
 	ReadFollower ReadPreference = "follower"
 	// ReadPreferFollower falls back to the leader if no follower or learner responds.
 	ReadPreferFollower ReadPreference = "prefer_follower"
-	// ReadAny accepts the first readable member, including a bootstrapped
-	// read-only member on a server without election metadata.
+	// ReadAny accepts the first readable member: a leader, follower or learner.
 	ReadAny ReadPreference = "any"
 )
 
@@ -154,6 +153,14 @@ func (g *groupState) leftLocked(info *ReplicationGroup) bool {
 		!slices.ContainsFunc(g.known, func(m groupMember) bool { return m.identity == info.Identity })
 }
 
+// retire ends every session of the group before its next statement, because
+// another member leads.
+func (g *groupState) retire() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.generation++
+}
+
 func (g *groupState) invalidate(cn *conn) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -232,8 +239,12 @@ func (g *groupState) addresses(seeds []string) []string {
 func (c *Client) probeGroup(ctx context.Context, cn *conn) error {
 	g := c.opts.group
 	hello := cn.info.ReplicationGroup
-	if !cn.info.Supports("quorum_failover") || hello == nil || hello.State != "bootstrapped" {
-		return connectionErrorf("CONNECT", nil, "expected a bootstrapped replication group member")
+	if !cn.info.Supports("quorum_failover") || hello == nil {
+		return connectionErrorf("CONNECT", nil, "expected a replication group member")
+	}
+	if hello.State != "bootstrapped" {
+		// A server that looks for its group must not hide the members.
+		return connectionErrorf("CONNECT", nil, "the server is in no replication group: state %s, reason %q", hello.State, hello.Reason)
 	}
 	generation, err := g.observe(cn.address, *hello)
 	if err != nil {
@@ -269,11 +280,14 @@ func (c *Client) probeGroup(ctx context.Context, cn *conn) error {
 			}
 			return connectionErrorf("CONNECT", nil, "group state changed after login at %s", cn.address)
 		}
-		members, err := groupMembers(status)
-		if err != nil {
-			return err
+		// A joining member does not have the log of the group yet.
+		if status.Role != "joining" {
+			members, err := groupMembers(status)
+			if err != nil {
+				return err
+			}
+			g.learn(members, status.ConfigurationIndex)
 		}
-		g.learn(members, status.ConfigurationIndex)
 	}
 	cn.mu.Lock()
 	cn.groupGeneration = generation
@@ -293,10 +307,6 @@ func (g *ReplicationGroup) rank(preference ReadPreference) int {
 			if preference == ReadPreferFollower {
 				return 2
 			}
-			return 1
-		}
-	case "":
-		if preference == ReadAny {
 			return 1
 		}
 	}
@@ -360,7 +370,7 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 			}
 			info := cn.info.ReplicationGroup
 			rank := info.rank(preference)
-			electing = electing || (!info.ElectionsFenced && info.Role != "removed")
+			electing = electing || (!info.ElectionsFenced && info.Role != "removed" && info.Role != "joining")
 			if rank > 0 && g.current(cn) && (selected == nil || !g.current(selected) ||
 				selected.terminalError() != nil || rank > selected.info.ReplicationGroup.rank(preference)) {
 				cn, selected = selected, cn
@@ -391,7 +401,8 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 	}
 }
 
-// Unknown statements and mixed transactions use the leader.
+// Unknown statements and mixed transactions use the leader. So do all changes
+// of definitions, slots, users, features and members, like writes.
 func groupRead(command string) bool {
 	if command == "SHOW COMMIT" {
 		// A follower can lag behind the commit being looked up.
@@ -413,16 +424,23 @@ func groupRefusal(reason string) bool {
 	return false
 }
 
+// leaderRefusal reports that this member does not take a statement now and
+// that it was not applied, so another member or a later session can.
+func leaderRefusal(err error) bool {
+	var server *Error
+	if !errors.As(err, &server) || server.ServerCode != CodeInvalidArgument ||
+		!groupRefusal(server.Metadata.Reason) || server.Metadata.Reason == "replication_fenced" {
+		return false
+	}
+	applied, ok := server.ServerKeys["applied"]
+	return !ok || applied == "false"
+}
+
 // Only a pre-admission refusal can repeat a standalone operation. A lost
 // response, a general write fence, and a transaction never take this path.
 func (c *Client) followLeader(ctx context.Context, run func() (Reply, error)) (Reply, error) {
 	reply, err := run()
-	var server *Error
-	if !errors.As(err, &server) || server.ServerCode != CodeInvalidArgument ||
-		!groupRefusal(server.Metadata.Reason) || server.Metadata.Reason == "replication_fenced" {
-		return reply, err
-	}
-	if applied, ok := server.ServerKeys["applied"]; ok && applied != "false" {
+	if !leaderRefusal(err) {
 		return reply, err
 	}
 	c.mu.Lock()
@@ -434,7 +452,30 @@ func (c *Client) followLeader(ctx context.Context, run func() (Reply, error)) (R
 	return run()
 }
 
+// leaveLeader sends a transfer of the leadership that names no member. After a
+// refusal it can go again to the same member, but never to the next leader,
+// which would lose the leadership for no reason.
+func (c *Client) leaveLeader(ctx context.Context, send func(*conn) (Reply, error)) (Reply, error) {
+	var first string
+	var refusal error
+	return c.followLeader(ctx, func() (Reply, error) {
+		cn, err := c.connectionFor(ctx, false)
+		if err != nil {
+			return Reply{}, err
+		}
+		identity := cn.info.ReplicationGroup.Identity
+		if first != "" && first != identity {
+			return Reply{}, refusal
+		}
+		first = identity
+		reply, err := send(cn)
+		refusal = err
+		return reply, err
+	})
+}
+
 // Repeat encoding as part of a leader change. The new member may use a
+
 // different schema even if it reports the same numeric schema version.
 func withWriteSchema(ctx context.Context, s session, table string, fn func(context.Context, *Schema) (Reply, error)) (Reply, error) {
 	c, ok := s.(*Client)

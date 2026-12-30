@@ -5,17 +5,27 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/chunkdb/chunkdb-go/v2/internal/routing"
 )
 
 // ReplicationGroup describes the local server's group membership. State is
-// "standalone", "bootstrap_required" or "bootstrapped". The identity fields
-// are populated only after bootstrap.
+// "standalone", "bootstrapped" for a member of a group, "waiting" for a server
+// that looks for its group, or "joining" while a group admits it. Later servers
+// can report other states. The identity fields and the log positions are set
+// only for a member.
 type ReplicationGroup struct {
-	State                         string
+	State string
+	// WritesFenced is false only on a leader that takes writes now.
 	WritesFenced, ElectionsFenced bool
+	// Reason says why a server without a group is still waiting, for example
+	// "peer_unreachable" or "name_in_use". Detail explains it to people and
+	// comes only from SHOW. Endpoint is the address that this server has asked
+	// to join with. All three are empty on a member.
+	Reason, Detail, Endpoint string
 	// GroupID and Genesis are the same on every member.
 	GroupID, Genesis string
 	// MemberID is the name of the local member. Identity belongs to its data
@@ -23,22 +33,28 @@ type ReplicationGroup struct {
 	// under the old name.
 	MemberID, Identity string
 	// ConfigurationIndex is the index of the last committed log entry that
-	// changed the members, and 1 for the members of the bootstrap.
+	// changed the members. Give it to [AtConfiguration].
 	ConfigurationIndex uint64
 	// Term is the local election term. SHOW can report it before the member
 	// takes part in elections. It can be ahead of Committed.
 	Term uint64
-	// Role is "leader", "follower", "candidate", "learner", "removed" or
-	// "fenced". A removed member is out of the group. Role is empty before the
-	// member takes part in elections and is independent of
-	// [ServerInfo.ReplicationRole].
+	// Role is "leader", "follower", "candidate", "learner", "joining",
+	// "removed" or "fenced". A learner has no vote. A joining member is a
+	// learner that still copies its first directory and serves no data. A
+	// removed member is out of the group. Role is empty while the member takes
+	// no part in elections. Later servers can report other roles.
 	Role string
-	// LeaderID and LeaderEndpoint are hints and are empty while unknown.
+	// LeaderID and LeaderEndpoint are hints and are empty while unknown. After
+	// a transfer they can name a member that is not elected yet.
 	LeaderID, LeaderEndpoint string
 	// Voters, IncomingVoters and Learners are the committed members from SHOW.
 	// Login omits them. During a voter change Voters is the old set and
 	// IncomingVoters the new one. A removed member leaves all three.
 	Voters, IncomingVoters, Learners []ReplicationVoter
+	// Joining lists the servers that asked to join under the ID of another
+	// member and wait for [Client.ReplaceReplicationGroupMember]. Only SHOW on
+	// the leader reports them.
+	Joining []ReplicationVoter
 	// VotedFor is the ID of the member chosen in Term, from SHOW with
 	// elections. If that member has left the group, it is the identity.
 	VotedFor string
@@ -50,18 +66,16 @@ type ReplicationGroup struct {
 	// AppliedIndex the last applied entry. SHOW reports both with elections.
 	Last         *ReplicationPosition
 	AppliedIndex uint64
-	// Mode is "synchronous" when the leader also takes writes to tables and
-	// "membership" when it takes only membership changes. It is empty on a
-	// server that does not report it.
+	// Mode is "synchronous": a quorum confirms every write.
 	Mode string
 	// DurableIndex is the end of the synced local log and AppliedDurableIndex
-	// the end of the entries that the tables hold durably. Only SHOW in the
-	// synchronous mode reports them and Progress.
+	// the end of the entries that the tables hold durably. Only SHOW reports
+	// them and Progress.
 	DurableIndex, AppliedDurableIndex uint64
 	// Progress lists the other members on the leader and is empty elsewhere.
 	Progress []ReplicationProgress
 	// FailuresTolerated is the number of voters that can fail now before
-	// writes stop. Only SHOW on a leader in the synchronous mode reports it.
+	// writes stop. Only SHOW on the leader reports it.
 	FailuresTolerated *uint64
 }
 
@@ -90,16 +104,43 @@ type ReplicationPosition struct {
 	Term, Index uint64
 }
 
-const showGroup = "SHOW REPLICATION GROUP"
+const (
+	showGroup  = "SHOW REPLICATION GROUP"
+	alterGroup = "ALTER REPLICATION GROUP"
+)
 
 // ShowReplicationGroup returns this server's membership, election state and
-// log positions. In a managed group the read preference selects the server.
+// log positions. In a managed group the read preference selects the server. A
+// server that looks for its group answers too, with the state "waiting" or
+// "joining". See [Client.LeaderReplicationGroup] for the view of the leader.
 func (c *Client) ShowReplicationGroup(ctx context.Context) (ReplicationGroup, error) {
 	reply, err := c.call(ctx, showGroup, nil)
 	if err != nil {
 		return ReplicationGroup{}, err
 	}
 	return parseReplicationGroup(showGroup, reply)
+}
+
+// LeaderReplicationGroup is [Client.ShowReplicationGroup] on the leader, which
+// alone reports Progress, Joining and FailuresTolerated. A managed client finds
+// the leader whatever its read preference. A direct client gets an error unless
+// its server leads.
+func (c *Client) LeaderReplicationGroup(ctx context.Context) (ReplicationGroup, error) {
+	g := c.opts.group
+	if g != nil {
+		ctx = withRoute(ctx, ReadLeader)
+	}
+	for attempt := 0; ; attempt++ {
+		group, err := c.ShowReplicationGroup(ctx)
+		if err != nil || group.Role == "leader" {
+			return group, err
+		}
+		if g == nil || attempt == 1 {
+			return ReplicationGroup{}, connectionErrorf(showGroup, nil, "this server does not lead its replication group; it reports %q as the leader", group.LeaderID)
+		}
+		// The leadership moved after the login of this session.
+		g.retire()
+	}
 }
 
 // ShowReplicationGroup runs [Client.ShowReplicationGroup] on a leased client.
@@ -109,54 +150,194 @@ func (p *Pool) ShowReplicationGroup(ctx context.Context) (ReplicationGroup, erro
 	})
 }
 
+// LeaderReplicationGroup runs [Client.LeaderReplicationGroup] on a leased client.
+func (p *Pool) LeaderReplicationGroup(ctx context.Context) (ReplicationGroup, error) {
+	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (ReplicationGroup, error) {
+		return c.LeaderReplicationGroup(ctx)
+	})
+}
+
+// MemberChangeOption limits a change of the members of a group.
+type MemberChangeOption func(*memberChange)
+
+type memberChange struct {
+	guarded       bool
+	configuration uint64
+}
+
+// AtConfiguration makes a change only while index is the present
+// [ReplicationGroup.ConfigurationIndex]. Otherwise the leader refuses it with
+// [ReasonConfigurationChanged], so a repeat after an unknown outcome does
+// nothing twice.
+func AtConfiguration(index uint64) MemberChangeOption {
+	return func(change *memberChange) { change.guarded, change.configuration = true, index }
+}
+
 // AddReplicationGroupMember gives a learner of the group a vote (ALTER
-// REPLICATION GROUP ADD MEMBER). It returns once the change is
-// committed. It requires ADMIN on * and the serving leader, which a managed
-// group connection selects.
+// REPLICATION GROUP ADD MEMBER). If the learner replaces a voter, that voter
+// leaves in the same change. It returns once the change is committed. It
+// requires ADMIN on * and the leader, which a managed client finds.
 //
-// OUTCOME_UNKNOWN with stage replication_membership can still take effect:
-// check [Client.ShowReplicationGroup] on the serving leader before another
-// change.
-func (c *Client) AddReplicationGroupMember(ctx context.Context, memberID string) error {
-	return c.alterGroup(ctx, "ADD", memberID)
+// OUTCOME_UNKNOWN with [StageReplicationMembership] can still take effect. Look
+// at [Client.LeaderReplicationGroup] before another change, or repeat a change
+// that has [AtConfiguration].
+func (c *Client) AddReplicationGroupMember(ctx context.Context, memberID string, opts ...MemberChangeOption) error {
+	return c.changeMembers(ctx, "ADD", memberID, "", opts)
 }
 
-// RemoveReplicationGroupMember removes a voter for good (ALTER REPLICATION
-// GROUP REMOVE MEMBER). A later change of that member is refused with the
-// reason unknown_member. See [Client.AddReplicationGroupMember].
-func (c *Client) RemoveReplicationGroupMember(ctx context.Context, memberID string) error {
-	return c.alterGroup(ctx, "REMOVE", memberID)
+// RemoveReplicationGroupMember takes a voter or a learner out of the group for
+// good (ALTER REPLICATION GROUP REMOVE MEMBER). While a learner replaces the
+// voter of that ID, it takes out the learner and keeps the voter. The leader
+// does not remove itself: move the leadership first with
+// [Client.TransferReplicationLeadership]. See [Client.AddReplicationGroupMember].
+func (c *Client) RemoveReplicationGroupMember(ctx context.Context, memberID string, opts ...MemberChangeOption) error {
+	return c.changeMembers(ctx, "REMOVE", memberID, "", opts)
 }
 
-func (c *Client) alterGroup(ctx context.Context, action, memberID string) error {
-	const command = "ALTER REPLICATION GROUP"
-	if !isMemberID(memberID) {
-		return requestErrorf(command, "invalid member ID %q", memberID)
+// ReplaceReplicationGroupMember replaces a voter (ALTER REPLICATION GROUP
+// REPLACE MEMBER). A successor is a learner that has caught up. It takes the
+// vote in one step, and the old member leaves.
+//
+// With an empty successor the leader admits the server that waits under the
+// same ID, which [ReplicationGroup.Joining] lists. That server copies the data
+// first and then takes the vote. The old member must be away. See
+// [Client.AddReplicationGroupMember].
+func (c *Client) ReplaceReplicationGroupMember(ctx context.Context, memberID, successor string, opts ...MemberChangeOption) error {
+	with := ""
+	if successor != "" {
+		if !isMemberID(successor) || successor == memberID {
+			return requestErrorf(alterGroup, "invalid successor %q", successor)
+		}
+		with = " WITH " + literal(successor)
 	}
-	if err := c.requireFeature(ctx, command, "quorum_failover"); err != nil {
+	return c.changeMembers(ctx, "REPLACE", memberID, with, opts)
+}
+
+func (c *Client) changeMembers(ctx context.Context, action, memberID, with string, opts []MemberChangeOption) error {
+	if !isMemberID(memberID) {
+		return requestErrorf(alterGroup, "invalid member ID %q", memberID)
+	}
+	var change memberChange
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&change)
+		}
+	}
+	statement := alterGroup + " " + action + " MEMBER " + literal(memberID) + with
+	if change.guarded {
+		if change.configuration == 0 {
+			return requestErrorf(alterGroup, "AtConfiguration takes the ConfigurationIndex of a member, which is never zero")
+		}
+		statement += " AT CONFIGURATION " + strconv.FormatUint(change.configuration, 10)
+	}
+	if err := c.requireFeature(ctx, alterGroup, "quorum_failover"); err != nil {
 		return err
 	}
-	reply, err := c.call(ctx, command+" "+action+" MEMBER "+literal(memberID), nil)
+	reply, err := c.call(ctx, statement, nil)
 	if err != nil {
 		return err
 	}
-	return expectSimple(reply, command, "OK")
+	return expectSimple(reply, alterGroup, "OK")
+}
+
+// LeadershipTransfer names the leader after a transfer and its term.
+type LeadershipTransfer struct {
+	LeaderID, LeaderEndpoint string
+	Term                     uint64
+}
+
+// transferTimeout covers the handover of a server with the default limits. New
+// writes wait for at most two seconds of it for each member that is tried.
+const transferTimeout = 15 * time.Second
+
+// TransferReplicationLeadership lets another voter lead (ALTER REPLICATION
+// GROUP TRANSFER LEADERSHIP) and returns once it is elected. No acknowledged
+// write is lost. It requires ADMIN on *. The call has at least 15 seconds,
+// also with a lower [Options.CommandTimeout].
+//
+// It is safe to repeat a transfer to a named member, also after a lost reply or
+// OUTCOME_UNKNOWN with [StageReplicationTransfer]: a member that already leads
+// answers with the same result. With an empty memberID the leader chooses the
+// voter that has the most of the log. Do not repeat that blindly, because each
+// repeat moves the leadership again. The client sends it again after a refusal
+// only if the same member still leads.
+//
+// [ReasonTransferFailed] means that nothing changed and the old leader goes on.
+func (c *Client) TransferReplicationLeadership(ctx context.Context, memberID string) (LeadershipTransfer, error) {
+	statement := alterGroup + " TRANSFER LEADERSHIP"
+	if memberID != "" {
+		if !isMemberID(memberID) {
+			return LeadershipTransfer{}, requestErrorf(alterGroup, "invalid member ID %q", memberID)
+		}
+		statement += " TO " + literal(memberID)
+	}
+	if err := c.requireFeature(ctx, alterGroup, "quorum_failover"); err != nil {
+		return LeadershipTransfer{}, err
+	}
+	if timeout := c.opts.commandTimeout; timeout > 0 && timeout < transferTimeout {
+		limited, cancel := context.WithTimeout(ctx, transferTimeout)
+		defer cancel()
+		ctx = context.WithValue(limited, ownDeadline{}, true)
+	}
+	reply, err := c.call(ctx, statement, nil)
+	if err != nil {
+		return LeadershipTransfer{}, err
+	}
+	fields, err := replyFields(alterGroup, reply)
+	if err != nil {
+		return LeadershipTransfer{}, err
+	}
+	var transfer LeadershipTransfer
+	if transfer.LeaderID, err = fieldText(alterGroup, fields, "leader_id"); err != nil {
+		return LeadershipTransfer{}, err
+	}
+	if transfer.LeaderEndpoint, err = fieldText(alterGroup, fields, "leader_endpoint"); err != nil {
+		return LeadershipTransfer{}, err
+	}
+	if transfer.Term, err = fieldUint64(alterGroup, fields, "term"); err != nil {
+		return LeadershipTransfer{}, err
+	}
+	if !isMemberID(transfer.LeaderID) {
+		return LeadershipTransfer{}, protocolErrorf(alterGroup, "invalid leader_id")
+	}
+	if g := c.opts.group; g != nil {
+		// The next write asks the new leader at once instead of being refused.
+		if info := c.ServerInfo(); info != nil && info.ReplicationGroup != nil && info.ReplicationGroup.MemberID != transfer.LeaderID {
+			g.retire()
+		}
+	}
+	return transfer, nil
 }
 
 // AddReplicationGroupMember runs [Client.AddReplicationGroupMember] on a leased client.
-func (p *Pool) AddReplicationGroupMember(ctx context.Context, memberID string) error {
+func (p *Pool) AddReplicationGroupMember(ctx context.Context, memberID string, opts ...MemberChangeOption) error {
 	_, err := withPooledClient(ctx, p, func(ctx context.Context, c *Client) (struct{}, error) {
-		return struct{}{}, c.AddReplicationGroupMember(ctx, memberID)
+		return struct{}{}, c.AddReplicationGroupMember(ctx, memberID, opts...)
 	})
 	return err
 }
 
 // RemoveReplicationGroupMember runs [Client.RemoveReplicationGroupMember] on a leased client.
-func (p *Pool) RemoveReplicationGroupMember(ctx context.Context, memberID string) error {
+func (p *Pool) RemoveReplicationGroupMember(ctx context.Context, memberID string, opts ...MemberChangeOption) error {
 	_, err := withPooledClient(ctx, p, func(ctx context.Context, c *Client) (struct{}, error) {
-		return struct{}{}, c.RemoveReplicationGroupMember(ctx, memberID)
+		return struct{}{}, c.RemoveReplicationGroupMember(ctx, memberID, opts...)
 	})
 	return err
+}
+
+// ReplaceReplicationGroupMember runs [Client.ReplaceReplicationGroupMember] on a leased client.
+func (p *Pool) ReplaceReplicationGroupMember(ctx context.Context, memberID, successor string, opts ...MemberChangeOption) error {
+	_, err := withPooledClient(ctx, p, func(ctx context.Context, c *Client) (struct{}, error) {
+		return struct{}{}, c.ReplaceReplicationGroupMember(ctx, memberID, successor, opts...)
+	})
+	return err
+}
+
+// TransferReplicationLeadership runs [Client.TransferReplicationLeadership] on a leased client.
+func (p *Pool) TransferReplicationLeadership(ctx context.Context, memberID string) (LeadershipTransfer, error) {
+	return withPooledClient(ctx, p, func(ctx context.Context, c *Client) (LeadershipTransfer, error) {
+		return c.TransferReplicationLeadership(ctx, memberID)
+	})
 }
 
 func parseReplicationGroup(command string, reply Reply) (ReplicationGroup, error) {
@@ -175,27 +356,35 @@ func parseReplicationGroup(command string, reply Reply) (ReplicationGroup, error
 	switch g.State {
 	case "standalone":
 		return g, nil
-	case "bootstrap_required", "bootstrapped":
+	case "bootstrapped":
 	default:
-		return g, protocolErrorf(command, "invalid replication group state")
+		// The server is in no group, or its state is newer than this client.
+		// It serves nothing either way.
+		g.WritesFenced, g.ElectionsFenced = true, true
+		for key, dst := range map[string]*string{"member_id": &g.MemberID, "endpoint": &g.Endpoint, "reason": &g.Reason, "detail": &g.Detail} {
+			if _, ok := fields[key]; ok {
+				if *dst, err = fieldText(command, fields, key); err != nil {
+					return g, err
+				}
+			}
+		}
+		return g, nil
 	}
 	if fields["writes_fenced"].Kind != ReplyBoolean || fields["elections_fenced"].Kind != ReplyBoolean {
 		return g, protocolErrorf(command, "invalid replication group fences")
 	}
 	g.WritesFenced = fields["writes_fenced"].Bool
 	g.ElectionsFenced = fields["elections_fenced"].Bool
-	if g.State == "bootstrapped" {
-		for key, dst := range map[string]*string{"group_id": &g.GroupID, "member_id": &g.MemberID, "identity": &g.Identity, "genesis": &g.Genesis} {
-			if *dst, err = fieldText(command, fields, key); err != nil || *dst == "" {
-				return g, protocolErrorf(command, "invalid %s", key)
-			}
+	for key, dst := range map[string]*string{"group_id": &g.GroupID, "member_id": &g.MemberID, "identity": &g.Identity, "genesis": &g.Genesis} {
+		if *dst, err = fieldText(command, fields, key); err != nil || *dst == "" {
+			return g, protocolErrorf(command, "invalid %s", key)
 		}
-		if !validIdentity(g.GroupID) || !isMemberID(g.MemberID) || !validIdentity(g.Identity) || !groupHex(g.Genesis, 64) {
-			return g, protocolErrorf(command, "invalid group identity")
-		}
-		if g.ConfigurationIndex, err = fieldUint64(command, fields, "configuration_index"); err != nil {
-			return g, err
-		}
+	}
+	if !validIdentity(g.GroupID) || !isMemberID(g.MemberID) || !validIdentity(g.Identity) || !groupHex(g.Genesis, 64) {
+		return g, protocolErrorf(command, "invalid group identity")
+	}
+	if g.ConfigurationIndex, err = fieldUint64(command, fields, "configuration_index"); err != nil {
+		return g, err
 	}
 	if _, ok := fields["term"]; ok {
 		if g.Term, err = fieldUint64(command, fields, "term"); err != nil {
@@ -221,7 +410,7 @@ func parseElection(command string, fields map[string]Reply, g *ReplicationGroup)
 		}
 		return nil
 	}
-	if _, ok := fields["term"]; !ok || g.State != "bootstrapped" {
+	if _, ok := fields["term"]; !ok {
 		return protocolErrorf(command, "invalid election term")
 	}
 	for key, dst := range map[string]*string{"role": &g.Role, "leader_id": &g.LeaderID, "leader_endpoint": &g.LeaderEndpoint} {
@@ -237,24 +426,23 @@ func parseElection(command string, fields map[string]Reply, g *ReplicationGroup)
 		}
 	}
 	switch g.Role {
-	case "leader", "follower", "learner", "candidate", "removed", "fenced":
-	default:
-		return protocolErrorf(command, "invalid group role")
+	case "leader", "follower", "learner", "joining", "candidate", "removed", "fenced":
+		if !g.WritesFenced && (g.ElectionsFenced || g.Role != "leader" || g.Term == 0) {
+			return protocolErrorf(command, "inconsistent group write admission")
+		}
 	}
-	if !g.WritesFenced && (g.ElectionsFenced || g.Role != "leader" || g.Term == 0) {
-		return protocolErrorf(command, "inconsistent group write admission")
-	}
+	// No route takes a member with a role that this client does not know.
 	return nil
 }
 
 // parseGroupLog reads the members and log positions that only SHOW reports.
 func parseGroupLog(command string, fields map[string]Reply, g *ReplicationGroup) error {
-	for key, dst := range map[string]*[]ReplicationVoter{"voters": &g.Voters, "incoming_voters": &g.IncomingVoters, "learners": &g.Learners} {
+	for key, dst := range map[string]*[]ReplicationVoter{"voters": &g.Voters, "incoming_voters": &g.IncomingVoters, "learners": &g.Learners, "joining": &g.Joining} {
 		list, ok := fields[key]
 		if !ok && key != "voters" {
 			continue
 		}
-		if list.Kind != ReplyArray || (g.State == "bootstrap_required" && len(list.Array) != 0) {
+		if list.Kind != ReplyArray {
 			return protocolErrorf(command, "invalid %s", key)
 		}
 		*dst = make([]ReplicationVoter, len(list.Array))
@@ -384,7 +572,7 @@ type ReplicationPeerOptions struct {
 	// Learner reports that the sender has no vote.
 	Learner bool
 	// AdmittedIndex is the index of the log entry that added the sender. Zero
-	// selects 1, the index of a bootstrap member.
+	// selects 1, the index of the founder.
 	AdmittedIndex uint64
 	// ReceiverIdentity is the identity expected at the configured endpoint.
 	ReceiverIdentity string

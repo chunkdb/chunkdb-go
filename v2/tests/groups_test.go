@@ -544,8 +544,12 @@ func TestManagedRefusesUnsafeRoutes(t *testing.T) {
 
 func TestManagedFencedReadAndCancellation(t *testing.T) {
 	g := &testGroup{monitor: true, view: func(_ string, _ bool, info *ReplicationGroup) {
-		info.Role, info.WritesFenced, info.ElectionsFenced = "", true, true
+		info.WritesFenced = true
+		if info.Role == "leader" {
+			info.Role = "candidate"
+		}
 	}}
+
 	g.start(t)
 	g.opts.Group.ReadPreference = ReadAny
 	client := g.connect(t)

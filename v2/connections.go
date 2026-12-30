@@ -73,6 +73,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/chunkdb/chunkdb-go/v2/internal/endpoint"
+	"github.com/chunkdb/chunkdb-go/v2/internal/routing"
 	"github.com/chunkdb/chunkdb-go/v2/internal/scram"
 	"github.com/chunkdb/chunkdb-go/v2/internal/wire"
 )
@@ -1059,6 +1060,11 @@ func (c *Client) exec(ctx context.Context, command, statement string, params [][
 		return repeatRead(ctx, c, run)
 	}
 	if c.opts.group != nil && schemaConnection(ctx, c) == nil {
+		if routing.LeavesLeader(statement) {
+			return c.leaveLeader(ctx, func(cn *conn) (Reply, error) {
+				return c.execRead(ctx, cn, command, statement, params, options...)
+			})
+		}
 		return c.followLeader(ctx, func() (Reply, error) { return run(ctx) })
 	}
 	return run(ctx)
@@ -1427,8 +1433,10 @@ func (cn *conn) readLoop() {
 		}
 		if watch != nil && (reply.Kind == ReplyPush || (reply.Kind == ReplyError && !areaControl && !unwatchRefused)) {
 			if reply.Kind == ReplyError {
+				// not_leader ends an open slot watch. No ACK is refused with it.
+				moved := reply.Code == CodeInvalidArgument && reply.Keys["reason"] == ReasonNotLeader
 				ackRefused := reply.Code == CodeInvalidArgument || admissionRefusal
-				if !streaming || watch.slot == "" || !ackRefused || terminalReply("WATCH", reply) {
+				if !streaming || watch.slot == "" || !ackRefused || moved || terminalReply("WATCH", reply) {
 					_ = cn.shutdown(replyError(PhaseResponse, "WATCH", reply))
 					return
 				}

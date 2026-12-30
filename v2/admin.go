@@ -500,8 +500,7 @@ type BackupResult struct {
 	// Skipped lists chunks omitted by BACKUP TO ... SKIP DAMAGED.
 	Skipped []SkippedChunk
 	// Replication is the log position of the backup on a member of a
-	// replication group, and nil elsewhere. [Client.BackupStream] does not
-	// report it.
+	// replication group, and nil elsewhere.
 	Replication *BackupReplication
 }
 
@@ -775,6 +774,20 @@ const (
 // terminator. An error during the final copy can leave dst partially written.
 // The caller owns dst and any final publication, such as an atomic rename.
 func (c *Client) BackupStream(ctx context.Context, dst io.Writer) (BackupResult, error) {
+	return c.BackupStreamWithOptions(ctx, dst, BackupStreamOptions{})
+}
+
+// BackupStreamOptions controls a backup that the client downloads.
+type BackupStreamOptions struct {
+	// StagingDir is an existing directory for the private temporary file, which
+	// is as large as the backup. Empty selects the directory of [os.TempDir].
+	// The client removes the file before it returns.
+	StagingDir string
+}
+
+// BackupStreamWithOptions is [Client.BackupStream] with a choice of the
+// staging directory.
+func (c *Client) BackupStreamWithOptions(ctx context.Context, dst io.Writer, opts BackupStreamOptions) (BackupResult, error) {
 	if dst == nil {
 		return BackupResult{}, requestErrorf(backupStreamCommand, "a destination writer is required")
 	}
@@ -785,9 +798,9 @@ func (c *Client) BackupStream(ctx context.Context, dst io.Writer) (BackupResult,
 		return BackupResult{}, closedError(backupStreamCommand)
 	}
 
-	stage, err := os.CreateTemp("", "chunkdb-backup-*")
+	stage, err := os.CreateTemp(opts.StagingDir, "chunkdb-backup-*")
 	if err != nil {
-		return BackupResult{}, newError(KindConnection, PhaseResponse, backupStreamCommand, "create private backup file", err)
+		return BackupResult{}, newError(KindConnection, PhaseResponse, backupStreamCommand, "create private backup file: "+err.Error(), err)
 	}
 	defer os.Remove(stage.Name())
 	defer stage.Close()
@@ -820,7 +833,10 @@ func (c *Client) BackupStream(ctx context.Context, dst io.Writer) (BackupResult,
 	stopRead := context.AfterFunc(deadline.ctx, func() { _ = cn.netConn.SetReadDeadline(time.Now()) })
 	defer stopRead()
 	frames := &backupFrameReader{r: cn.reader}
-	backup, err := validateBackupStream(io.TeeReader(frames, stage))
+	backup, manifest, err := validateBackupStream(io.TeeReader(frames, stage))
+	if group := cn.info.ReplicationGroup; err == nil && group != nil && group.GroupID != "" {
+		backup.Replication, err = backupOrigin(manifest, group)
+	}
 	if deadline.ctx.Err() != nil {
 		return BackupResult{}, deadline.err()
 	}
@@ -847,6 +863,12 @@ func (c *Client) BackupStream(ctx context.Context, dst io.Writer) (BackupResult,
 
 // BackupStream uses a dedicated connection without consuming a pool lease.
 func (p *Pool) BackupStream(ctx context.Context, dst io.Writer) (BackupResult, error) {
+	return p.BackupStreamWithOptions(ctx, dst, BackupStreamOptions{})
+}
+
+// BackupStreamWithOptions uses a dedicated connection without consuming a pool
+// lease. See [Client.BackupStreamWithOptions].
+func (p *Pool) BackupStreamWithOptions(ctx context.Context, dst io.Writer, opts BackupStreamOptions) (BackupResult, error) {
 	p.mu.Lock()
 	closed := p.closed
 	p.mu.Unlock()
@@ -858,7 +880,7 @@ func (p *Pool) BackupStream(ctx context.Context, dst io.Writer) (BackupResult, e
 		return BackupResult{}, err
 	}
 	defer c.Close()
-	return c.BackupStream(ctx, dst)
+	return c.BackupStreamWithOptions(ctx, dst, opts)
 }
 
 func (cn *conn) handOffBackupStream() {
@@ -946,7 +968,59 @@ func (s *backupFrameReader) endFrame() error {
 	return nil
 }
 
-func validateBackupStream(r io.Reader) (BackupResult, error) {
+const (
+	backupManifest = "chunkdb.manifest"
+	// maxBackupManifest is the bound of the server for this file.
+	maxBackupManifest = 64 << 10
+)
+
+// backupOrigin reads the replication origin that a member of group writes into
+// the directory manifest of a backup: the last log entry that the backup holds.
+func backupOrigin(manifest []byte, group *ReplicationGroup) (*BackupReplication, error) {
+	const fixed, originOption, originBytes = 40, 4, 100
+	bad := func(reason string) (*BackupReplication, error) {
+		return nil, protocolErrorf(backupStreamCommand, "invalid directory manifest in the backup: %s", reason)
+	}
+	end := len(manifest) - 4
+	if end < fixed || string(manifest[:4]) != "CKDM" ||
+		crc32.ChecksumIEEE(manifest[:end]) != binary.LittleEndian.Uint32(manifest[end:]) ||
+		uint64(binary.LittleEndian.Uint32(manifest[fixed-4:])) != uint64(end-fixed) {
+		return bad("damaged record")
+	}
+	for options := manifest[fixed:end]; len(options) != 0; {
+		if len(options) < 4 {
+			return bad("damaged options")
+		}
+		kind, size := binary.LittleEndian.Uint16(options), int(binary.LittleEndian.Uint16(options[2:]))
+		if len(options) < 4+size {
+			return bad("damaged options")
+		}
+		value := options[4 : 4+size]
+		options = options[4+size:]
+		if kind != originOption {
+			continue
+		}
+		if len(value) < originBytes || binary.LittleEndian.Uint16(value) != 1 {
+			return bad("unsupported replication origin")
+		}
+		origin := &BackupReplication{GroupID: hex.EncodeToString(value[4:20]), MemberID: group.MemberID,
+			Position: ReplicationPosition{Term: binary.LittleEndian.Uint64(value[52:]), Index: binary.LittleEndian.Uint64(value[60:])}}
+		if origin.GroupID != group.GroupID {
+			return bad("it names another replication group than the server")
+		}
+		return origin, nil
+	}
+	return bad("a member of a replication group sent no replication origin")
+}
+
+// validateBackupStream also returns the directory manifest of the backup.
+func validateBackupStream(r io.Reader) (BackupResult, []byte, error) {
+	var manifest []byte
+	result, err := readBackupStream(r, &manifest)
+	return result, manifest, err
+}
+
+func readBackupStream(r io.Reader, manifest *[]byte) (BackupResult, error) {
 	invalid := func(reason string) (BackupResult, error) {
 		return BackupResult{}, protocolErrorf(backupStreamCommand, "%s", reason)
 	}
@@ -1036,13 +1110,16 @@ func validateBackupStream(r io.Reader) (BackupResult, error) {
 				return BackupResult{}, err
 			}
 			checksum = crc32.Update(checksum, crc32.IEEETable, part)
+			if path == backupManifest && size <= maxBackupManifest {
+				*manifest = append(*manifest, part...)
+			}
 			remaining -= uint64(len(part))
 		}
 		if checksum != expected {
 			return invalid("backup file checksum mismatch")
 		}
 	}
-	if _, exists := paths["chunkdb.manifest"]; !exists {
+	if _, exists := paths[backupManifest]; !exists {
 		return invalid("backup inventory is missing the directory manifest")
 	}
 	for name := range tables {
@@ -1086,7 +1163,8 @@ func validBackupTableName(name string) bool {
 // Accept the canonical artifact names used by the server's backup stream.
 func backupInventoryPath(path string, tables map[string]struct{}) bool {
 	switch path {
-	case "chunkdb.manifest", "chunkdb.users", "chunkdb.migrations", "chunkdb.groups.owner":
+	case backupManifest, "chunkdb.users", "chunkdb.migrations", "chunkdb.groups.owner",
+		"chunkdb.requests", "chunkdb.transactions", "chunkdb.transactions.owner":
 		return true
 	}
 	parts := strings.Split(path, "/")

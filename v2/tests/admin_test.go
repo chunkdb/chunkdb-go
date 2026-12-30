@@ -1228,36 +1228,36 @@ func TestDeleteReturningRetainsAcknowledgementAfterDisconnect(t *testing.T) {
 	}
 }
 
+type backupFile struct{ name, contents string }
+
 func backupStreamFixture() ([]byte, int) {
-	// One table and two files, encoded as the CKST v1 wire container.
+	container := backupContainer(backupFile{"chunkdb.manifest", "root\x00\r\n"}, backupFile{"tables/world/table.manifest", "table"})
+	return container, bytes.Index(container, []byte("root\x00"))
+}
+
+// backupContainer encodes files and one table as the CKST v1 wire container.
+func backupContainer(files ...backupFile) []byte {
 	le := binary.LittleEndian
 	container := append([]byte("CKST\x01\x00\x00\x00"), make([]byte, 8)...)
 	container = le.AppendUint32(container, 1)
-	container = le.AppendUint32(container, 2)
+	container = le.AppendUint32(container, uint32(len(files)))
 	table := le.AppendUint32(nil, 5)
 	table = append(table, "world"...)
 	table = append(table, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}...)
 	table = le.AppendUint64(table, 27)
 	container = append(container, table...)
 	digest := crc32.ChecksumIEEE(container)
-	firstData := 0
-	for _, file := range []struct{ name, contents string }{
-		{"chunkdb.manifest", "root\x00\r\n"},
-		{"tables/world/table.manifest", "table"},
-	} {
+	for _, file := range files {
 		descriptor := le.AppendUint32(nil, uint32(len(file.name)))
 		descriptor = append(descriptor, file.name...)
 		descriptor = le.AppendUint64(descriptor, uint64(len(file.contents)))
 		descriptor = le.AppendUint32(descriptor, crc32.ChecksumIEEE([]byte(file.contents)))
 		container = append(container, descriptor...)
-		if firstData == 0 {
-			firstData = len(container)
-		}
 		container = append(container, file.contents...)
 		digest = crc32.Update(digest, crc32.IEEETable, descriptor)
 	}
 	container = append(container, "CKBE"...)
-	return le.AppendUint32(container, digest), firstData
+	return le.AppendUint32(container, digest)
 }
 
 func TestBackupStreamValidatesBeforeWriting(t *testing.T) {

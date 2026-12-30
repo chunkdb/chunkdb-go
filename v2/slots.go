@@ -549,6 +549,11 @@ func (w *Watch) MemberAssignment() (SlotAssignment, bool) {
 
 // RebalanceEvent ends a member watch. Position is the lowest saved position
 // among its former partitions. Use [Watch.Rejoin] to receive a new assignment.
+//
+// In a managed group a member watch also ends with this event when its leader
+// changes or its connection is lost. Position is then where the watch started,
+// and [Watch.Rejoin] connects to the leader. In both cases changes that are not
+// saved as acknowledged come again, to this worker or another one.
 type RebalanceEvent struct{ Position Position }
 
 func (e *RebalanceEvent) GetPosition() Position { return e.Position }
@@ -557,6 +562,11 @@ func (e *RebalanceEvent) GetPosition() Position { return e.Position }
 // returns a [RebalanceEvent]. The replacement uses the same member name,
 // timeout and filters and owns the connection after a successful rejoin.
 // Close the returned watch when finished. The old watch's ACK stays closed.
+//
+// In a managed group Rejoin connects again if the leader or the connection is
+// gone. It tries for up to 30 seconds and one AckTimeout, because the server
+// keeps the place of a lost member for that long. It can be called again after
+// an error.
 func (w *Watch) Rejoin(ctx context.Context) (*Watch, error) {
 	const command = "WATCH"
 	if !w.rebalanceSeen.Load() {
@@ -583,16 +593,33 @@ func (w *Watch) Rejoin(ctx context.Context) (*Watch, error) {
 	defer cancel()
 	stopClose := context.AfterFunc(w.ackContext, cancel)
 	defer stopClose()
-	cn := w.conn
 	// Use the returned socket for the next request. The server reads from it
 	// after releasing the old claim, even if the caller has already written.
+	next, err := w.rejoinOn(ctx, w.conn)
+	if w.moves() && leaderLost(err) {
+		err = w.untilMoved(ctx, func() error {
+			cn, err := w.client.connection(ctx)
+			if err == nil {
+				next, err = w.rejoinOn(ctx, cn)
+			}
+			return err
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	w.memberRejoined = true
+	return next, nil
+}
+
+func (w *Watch) rejoinOn(ctx context.Context, cn *conn) (*Watch, error) {
 	schema, err := w.describeOn(ctx, cn)
 	if err != nil {
 		_ = cn.shutdown(err)
 		return nil, err
 	}
 	next := newWatchOn(w.client, w.table, w.slot, "slot_members")
-	next.member = true
+	next.member, next.ackTimeout, next.idleMoves = true, w.ackTimeout, w.idleMoves
 	next.memberStatement = w.memberStatement
 	next.columnNames = slices.Clone(w.columnNames)
 	projected, err := next.seedWatchSchema(schema)
@@ -606,12 +633,15 @@ func (w *Watch) Rejoin(ctx context.Context) (*Watch, error) {
 	}
 	if err != nil {
 		next.ackCancel()
+		if lost := cn.terminalError(); lost != nil && w.moves() {
+			err = lost
+		}
 		_ = cn.shutdown(err)
 		return nil, err
 	}
 	next.useSubscription(cn, subscription)
-	next.start, next.delivered = start, start
-	w.memberRejoined = true
+	next.start = start
+	next.attachedTo(start)
 	return next, nil
 }
 

@@ -169,6 +169,14 @@ type Watch struct {
 	delivered       Position
 	resume          *watchResume
 
+	// The fields below serve a slot watch that moves to the next leader of a
+	// managed group. ackMu protects acked and sentAck, nextGate the others.
+	acked, sentAck uint64
+	moved          bool
+	idleMoves      int
+	attachedAt     time.Time
+	ackTimeout     time.Duration
+
 	member          bool
 	assignment      SlotAssignment
 	rebalanced      atomic.Bool
@@ -189,11 +197,18 @@ type areaCutEvent struct{ position Position }
 func (e *areaCutEvent) GetPosition() Position { return e.position }
 
 // Watch opens a stream with the client's endpoints, TLS options and login.
-// It uses a dedicated connection. Managed watches open on the leader and
-// can reconnect only to the same member. After a leader change reopen the
-// watch with the last processed position.
+// It uses a dedicated connection. Managed watches open on the leader. A slot
+// watch moves to the next leader by itself: see [ResumedEvent], and
+// [RebalanceEvent] for a member. Any other managed watch can reconnect only to
+// the same member. After a leader change reopen it with the last processed
+// position.
 func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*Watch, error) {
-	return c.openWatch(ctx, table, opts, nil, false)
+	watch, err := c.openWatch(ctx, table, opts, nil, false)
+	if opts.Slot != "" && c.opts.group != nil && leaderRefusal(err) {
+		// Only the leader delivers a slot. Look for it once more, as for a write.
+		return c.openWatch(ctx, table, opts, nil, false)
+	}
+	return watch, err
 }
 
 // watchProjection holds the column IDs of an earlier watch. They name the
@@ -286,6 +301,7 @@ func (c *Client) openWatch(ctx context.Context, table string, opts WatchOptions,
 	w := c.newWatch(name, opts.Slot, feature)
 	w.partitions = append([]int(nil), opts.Partitions...)
 	w.member = opts.Member != ""
+	w.ackTimeout = opts.AckTimeout
 	w.areaCuts = areaCuts
 	w.columnNames = append([]string(nil), opts.Columns...)
 	opened := false
@@ -351,7 +367,8 @@ func (c *Client) openWatch(ctx context.Context, table string, opts WatchOptions,
 		}
 	}
 	w.useSubscription(cn, subscription)
-	w.start, w.delivered = start, start
+	w.start = start
+	w.attachedTo(start)
 	if !w.member {
 		w.enableResume(statement, areas, filters+ackTimeout, "", opts.After)
 	}
@@ -422,8 +439,11 @@ func (w *Watch) Start() Position { return w.start }
 // Next waits for an event. Cancellation while waiting leaves the stream open,
 // and a schema lookup for an event runs to its end whatever ctx does;
 // lookup or decoding failures end it. Multi-address watches can resume after
-// a lost connection. After a [RebalanceEvent], use [Watch.Rejoin] to open a
-// replacement member watch on the same socket. Idle watches have no command timeout.
+// a lost connection. A slot watch in a managed group also moves to the next
+// leader and then returns a [ResumedEvent]. It looks for that leader for up to
+// 30 seconds in each call, and a later call goes on after an error. After a
+// [RebalanceEvent], use [Watch.Rejoin] to open a replacement member watch.
+// Idle watches have no command timeout.
 func (w *Watch) Next(ctx context.Context) (Event, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, timeoutErrorf("WATCH", err, "%s", err)
@@ -471,10 +491,19 @@ func (w *Watch) Next(ctx context.Context) (Event, error) {
 			default:
 			}
 			if err != nil {
+				if w.moves() && leaderLost(err) {
+					// The lookup of a schema failed with the leader. The
+					// slot has this event again at the next one.
+					_ = w.conn.shutdown(err)
+					continue
+				}
 				w.stopResume()
 				_ = w.conn.shutdown(err)
 			} else {
 				w.recordWatchPosition(event)
+				if w.moves() && !w.member && w.repeatAck(ctx, event) {
+					continue
+				}
 				if _, ok := event.(*RebalanceEvent); ok {
 					w.rebalanceSeen.Store(true)
 				}
@@ -489,6 +518,9 @@ func (w *Watch) Next(ctx context.Context) (Event, error) {
 				return nil, closedError("WATCH")
 			}
 			terminal := w.conn.terminalError()
+			if w.moves() {
+				return w.move(ctx, terminal)
+			}
 			if resumed || !w.canResume(terminal) {
 				return nil, terminal
 			}
@@ -539,6 +571,9 @@ func (w *Watch) Close() error {
 				reply, err := w.client.execOn(ctx, w.conn, "UNWATCH", "UNWATCH", nil)
 				if err == nil && (reply.Kind != ReplySimple || reply.Text != "OK") {
 					err = protocolErrorf("UNWATCH", "expected +OK")
+				}
+				if held, waits := w.heldAck(); err == nil && waits {
+					err = connectionErrorf("UNWATCH", nil, "the acknowledgement of revision %d did not reach the new leader; the slot delivers its changes again", held)
 				}
 				w.closeErr = err
 			}
@@ -638,7 +673,7 @@ func watchMetadata[T any](ctx context.Context, w *Watch, cn *conn, read func(con
 			return zero, err
 		}
 		if !source.info.Supports("quorum_failover") || !source.info.ReplicationGroup.sameSession(cn.info.ReplicationGroup) {
-			return zero, protocolErrorf("WATCH", "group member or term changed during schema lookup")
+			return zero, newError(KindProtocol, PhaseProtocol, "WATCH", "group member or term changed during schema lookup", errMemberChanged)
 		}
 		metadata.mu.Lock()
 		metadata.lease = source
@@ -798,6 +833,10 @@ func (w *Watch) timeAreaReply(timeout time.Duration, done <-chan struct{}, expir
 // Schema and resync events do not advance that bound.
 // The server validates decreasing revisions because writing does not confirm acceptance.
 //
+// If a slot watch in a managed group has lost its leader, Ack keeps the revision and returns nil.
+// The watch acknowledges it on the next leader once that leader has sent the changes up to it again.
+// A member watch returns [ErrClosed] instead, as after a rebalance, because its partitions can go to another worker.
+//
 // [Watch.Close] persists accepted acknowledgements unless it interrupts an in-flight write.
 // See Close for cancellation and error handling.
 func (w *Watch) Ack(ctx context.Context, revision uint64) error {
@@ -823,12 +862,26 @@ func (w *Watch) Ack(ctx context.Context, revision uint64) error {
 	if w.slot == "" {
 		return requestErrorf("ACK", "ACK requires a slot watch")
 	}
-	w.ackMu.Lock()
-	valid := revision <= w.delivered.Revision
-	w.ackMu.Unlock()
+	valid, held := w.takeAck(revision)
 	if !valid {
 		return requestErrorf("ACK", "revision must not exceed the last returned change, chunks, progress or start position")
 	}
+	if held {
+		return nil
+	}
+	err := w.sendAck(ctx, revision)
+	if err != nil && w.moves() && ctx.Err() == nil && leaderLost(err) {
+		if w.member {
+			return closedError("ACK")
+		}
+		return nil
+	}
+	return err
+}
+
+// sendAck writes one ACK on the present connection. The caller holds
+// controlGate.
+func (w *Watch) sendAck(ctx context.Context, revision uint64) error {
 	statement := "ACK " + strconv.FormatUint(revision, 10)
 	if w.member {
 		statement += " GENERATION " + literal(w.assignment.Generation)
@@ -892,6 +945,9 @@ func (w *Watch) Ack(ctx context.Context, revision uint64) error {
 		_ = cn.shutdown(wrapped)
 		return wrapped
 	}
+	w.ackMu.Lock()
+	w.sentAck = max(w.sentAck, revision)
+	w.ackMu.Unlock()
 	return nil
 }
 
@@ -1973,6 +2029,10 @@ func (w *Watch) recordWatchPosition(event Event) {
 	switch event.(type) {
 	case *ChangeEvent, *ProgressEvent, *ChunksEvent:
 		w.ackMu.Lock()
+		if w.resume == nil || position.Epoch != w.resume.position.Epoch || position.Revision > w.resume.position.Revision {
+			w.idleMoves = 0 // This connection delivers something new.
+		}
+
 		if position.Epoch == w.delivered.Epoch && position.Revision > w.delivered.Revision {
 			w.delivered = position
 		}
@@ -1989,6 +2049,16 @@ func (w *Watch) recordWatchPosition(event Event) {
 			w.ackMu.Unlock()
 		}
 	case *ResyncEvent:
+		if w.moves() {
+			// The slot repeats the resync until a later revision is acknowledged.
+			w.ackMu.Lock()
+			w.acked = 0
+			if w.resume != nil {
+				w.resume.advance(position)
+			}
+			w.ackMu.Unlock()
+			return
+		}
 		w.stopResume()
 	}
 }
@@ -2048,7 +2118,13 @@ func (w *Watch) resumeWatch(ctx context.Context) error {
 		w.stopResume()
 		return connectionErrorf("WATCH", w.conn.terminalError(), "watch disconnected before reaching its area change at revision %d; resume or rebuild state", cut.Revision)
 	}
-	err := w.reattach(resumeCtx, position)
+	attach := func() error { return w.reattach(resumeCtx, position) }
+	var err error
+	if w.moves() {
+		err = w.untilMoved(resumeCtx, attach)
+	} else {
+		err = attach()
+	}
 	if err == nil {
 		w.resume.areaCut = Position{}
 	}
@@ -2065,7 +2141,7 @@ func (w *Watch) reattach(ctx context.Context, position Position) (err error) {
 	if err != nil {
 		return err
 	}
-	if w.client.opts.group != nil && cn.info.ReplicationGroup.Identity != w.conn.info.ReplicationGroup.Identity {
+	if w.client.opts.group != nil && !w.moves() && cn.info.ReplicationGroup.Identity != w.conn.info.ReplicationGroup.Identity {
 		_ = cn.shutdown(closedError("WATCH"))
 		w.resume.failure = connectionErrorf("WATCH", nil, "group leader changed from %s (%s) to %s (%s); reopen the watch from the last processed position",
 			w.conn.info.ReplicationGroup.MemberID, w.conn.info.ReplicationGroup.Identity, cn.info.ReplicationGroup.MemberID, cn.info.ReplicationGroup.Identity)
@@ -2073,8 +2149,12 @@ func (w *Watch) reattach(ctx context.Context, position Position) (err error) {
 	}
 	defer func() {
 		if err != nil {
+			if lost := cn.terminalError(); lost != nil && w.moves() {
+				// A check fails for no other reason if the leader has gone.
+				err = lost
+			}
 			_ = cn.shutdown(err)
-			if errors.Is(err, ErrProtocol) {
+			if errors.Is(err, ErrProtocol) && !(w.moves() && leaderLost(err)) {
 				w.resume.failure = err
 			}
 		}
@@ -2084,11 +2164,20 @@ func (w *Watch) reattach(ctx context.Context, position Position) (err error) {
 		return err
 	}
 	statement := w.resume.prefix + w.resume.areas + columns + w.resume.suffix
-	start, subscription, err := w.attach(ctx, cn, watchAfter(statement, &position), w.resume.feature)
+	after := position
+	if w.moves() {
+		// The new leader knows what was acknowledged. An ACK on its way to the
+		// old one can be lost, so the changes after that come again.
+		after = Position{}
+	}
+	start, subscription, err := w.attach(ctx, cn, watchAfter(statement, &after), w.resume.feature)
 	if err != nil {
 		return err
 	}
 	if w.slot != "" {
+		if w.moves() && position.Epoch != "" && start.Epoch != position.Epoch {
+			return protocolErrorf("WATCH", "slot %s belongs to another table now, epoch %s instead of %s; rebuild state and open a new watch", w.slot, start.Epoch, position.Epoch)
+		}
 		if position.Epoch == "" {
 			// Reattach without AFTER so the server still reports a pending
 			// slot restore resync. The original start bounds this attach.
@@ -2117,7 +2206,10 @@ func (w *Watch) reattach(ctx context.Context, position Position) (err error) {
 		w.resume.awaitingCatalog = true
 		w.resume.refreshCatalog = false
 	}
-	if w.slot != "" {
+	if w.moves() {
+		w.moved = true
+		w.attachedTo(start)
+	} else if w.slot != "" {
 		w.ackMu.Lock()
 		if start.Epoch != w.delivered.Epoch {
 			w.delivered = Position{Epoch: start.Epoch}
