@@ -2591,7 +2591,7 @@ func schemaConnection(ctx context.Context, c *Client) *conn {
 }
 
 func pinSession(ctx context.Context, s session) (context.Context, error) {
-	if c, ok := s.(*Client); ok {
+	if c, ok := connectedSession(s).(*Client); ok {
 		return c.pinSchemaConnection(ctx)
 	}
 	return ctx, nil // Transactions already pin their connection.

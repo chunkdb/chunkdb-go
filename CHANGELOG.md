@@ -11,6 +11,7 @@ uses protocol 3 (CQL); see the engine's
 Version 2 works with chunkdb 2.x servers only. The "Breaking" section lists what to change in an application that used 1.x, and [Upgrade to chunkdb 2.0](https://github.com/chunkdb/chunkdb/blob/main/docs/UPGRADING.md) describes the server side.
 
 ### Added
+- Report how a read by value, range or area, a scan or an aggregate will find its blocks with `Explain` on Client, Pool and Tx. It returns a typed `ReadPlan` and needs a server with `explain` (chunkdb/chunkdb#493).
 - Update and delete blocks over an area, a ball of chunks or a block range with `SetArea` and `DeleteArea`, and replace several chunks together with `SetChunks`, each with its own version guard. All three also run in transactions.
 - Give a write or a transaction an ID with `WithID` and `TxID`, look up its result with `ShowCommit`, and let the client settle an unknown outcome with `WithIDRetries` and `TxIDRetries`. The client never repeats such a write by default.
 - Write several tables in one transaction. `TransactionWithResult` returns the revision of each table.
