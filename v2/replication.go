@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -84,11 +85,35 @@ type ReplicationGroup struct {
 	// LogEntryVersion and its KnownFeatures have every bit of LogFeatures.
 	// Only SHOW reports them. They are nil on an earlier server.
 	EntryVersion, KnownFeatures, LogEntryVersion, LogFeatures *uint64
+	// Copy is how far this member is with a copy of the leader's directory, from
+	// SHOW. It is nil if the member takes none. CopyReported is false on an
+	// earlier server, which does not tell.
+	Copy         *ReplicationCopy
+	CopyReported bool
 	// PeerSecretDigests has a digest of each peer secret that this member
 	// accepts, first the one that it sends. Only SHOW with ADMIN on * reports
 	// them. It is empty but not nil if the member cannot read its file, and nil
 	// without that right, on a joining member or on an earlier server.
 	PeerSecretDigests []string
+}
+
+// ReplicationCopy is how far a member is with its copy of the leader's
+// directory. The numbers are those of the present try, or of the last one while
+// none runs.
+type ReplicationCopy struct {
+	// State is "waiting" if no try runs, "preparing" while the leader makes its
+	// own copy first, "copying", or "installing" while the member switches to
+	// the copy. Later servers can report other states.
+	State string
+	// Bytes and Files are here already. The totals are nil until the leader has
+	// told them.
+	Bytes, Files           uint64
+	TotalBytes, TotalFiles *uint64
+	// FailedTries counts the tries that failed since the member needs the copy.
+	FailedTries uint64
+	// Idle is the time since the copy last got further than any try before. It
+	// comes from the server, so the clock of this client does not matter.
+	Idle time.Duration
 }
 
 // ReplicationChange is a change of the members that is not complete.
@@ -128,6 +153,11 @@ type ReplicationProgress struct {
 	// last reported them to this leader. They are nil if it has not, and on an
 	// earlier server, where [ReplicationGroup.EntryVersion] is nil too.
 	EntryVersion, KnownFeatures *uint64
+	// Copy is how far the member is with its copy, as it last told this leader.
+	// It is nil if the member takes none or has not told. CopyReported is false
+	// on an earlier server.
+	Copy         *ReplicationCopy
+	CopyReported bool
 }
 
 // ReplicationVoter is a member of the group. Use Identity as the key: a member
@@ -556,6 +586,9 @@ func parseGroupLog(command string, fields map[string]Reply, g *ReplicationGroup)
 			return err
 		}
 	}
+	if g.Copy, g.CopyReported, err = parseCopy(command, fields); err != nil {
+		return err
+	}
 	if err := parsePendingChanges(command, fields, g); err != nil {
 		return err
 	}
@@ -609,6 +642,9 @@ func parseGroupLog(command string, fields map[string]Reply, g *ReplicationGroup)
 		if p.KnownFeatures, err = optionalUint64(command, member, "known_features"); err != nil {
 			return err
 		}
+		if p.Copy, p.CopyReported, err = parseCopy(command, member); err != nil {
+			return err
+		}
 		g.Progress = append(g.Progress, p)
 	}
 	return nil
@@ -624,6 +660,35 @@ func optionalUint64(command string, fields map[string]Reply, key string) (*uint6
 		return nil, err
 	}
 	return &n, nil
+}
+
+// parseCopy also tells whether the server reports the field at all.
+func parseCopy(command string, fields map[string]Reply) (*ReplicationCopy, bool, error) {
+	value, ok := fields["copy"]
+	if !ok || value.Kind == ReplyNull {
+		return nil, ok, nil
+	}
+	entry, err := replyFields(command, value)
+	if err != nil {
+		return nil, true, err
+	}
+	var c ReplicationCopy
+	if c.State, err = fieldText(command, entry, "state"); err != nil {
+		return nil, true, err
+	}
+	var idle uint64
+	for key, dst := range map[string]*uint64{"bytes": &c.Bytes, "files": &c.Files, "failed_tries": &c.FailedTries, "idle_ms": &idle} {
+		if *dst, err = fieldUint64(command, entry, key); err != nil {
+			return nil, true, err
+		}
+	}
+	for key, dst := range map[string]**uint64{"total_bytes": &c.TotalBytes, "total_files": &c.TotalFiles} {
+		if *dst, err = optionalUint64(command, entry, key); err != nil {
+			return nil, true, err
+		}
+	}
+	c.Idle = time.Duration(min(idle, math.MaxInt64/uint64(time.Millisecond))) * time.Millisecond
+	return &c, true, nil
 }
 
 func parsePendingChanges(command string, fields map[string]Reply, g *ReplicationGroup) error {
