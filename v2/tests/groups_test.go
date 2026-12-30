@@ -47,6 +47,7 @@ type testGroup struct {
 	loginMu sync.Mutex
 	logins  map[string]loginMode
 	asked   map[string]int
+	users   []*fakeserver.Login
 }
 
 type loginMode int
@@ -128,6 +129,7 @@ func (g *testGroup) start(t *testing.T) {
 						"read_only", testfixture.RespBool(true), "group", g.info(id, false))))
 			},
 		}
+		g.users = append(g.users, login)
 		serve := login.Handler(func(server *fakeserver.Server, conn net.Conn, statement string) {
 			if statement == "SHOW REPLICATION GROUP" {
 				if !g.monitor {
@@ -427,6 +429,46 @@ func TestManagedPasswordChangedWhileAMemberIsDown(t *testing.T) {
 	// The watch and the client discover the group each for themselves.
 	if asked := g.askedLogins(); asked["a"] == 0 || asked["a"] > 2 {
 		t.Fatal(asked)
+	}
+}
+
+// A client that changes the password and a watch with the old one share the
+// group. The refusals of the old password say nothing about the new one.
+func TestManagedRefusalsBelongToOnePassword(t *testing.T) {
+	t.Parallel()
+	g := &slotGroup{other: func(_ string, conn net.Conn, statement string) bool {
+		if !strings.HasPrefix(statement, "ALTER USER") {
+			return false
+		}
+		fakeserver.WriteSimple(conn, "OK")
+		return true
+	}}
+	client := g.begin(t)
+	w, err := client.Watch(t.Context(), "world", WatchOptions{Slot: "consumer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := client.RotatePassword(t.Context(), "new-password"); err != nil {
+		t.Fatal(err)
+	}
+	for _, user := range g.users {
+		user.SetPassword("new-password") // The old one is dropped.
+	}
+	g.setLogin(loginServed)
+	g.a.DropConnections()
+	g.b.DropConnections()
+	if event, err := w.Next(t.Context()); event != nil || !IsCode(err, CodeAuthFailed) {
+		t.Fatal(event, err)
+	}
+	refused := g.askedLogins()["a"]
+	_, _ = client.Do(t.Context(), "PING") // It can find out that its connection is lost.
+	if _, err := client.Do(t.Context(), failoverWrite); err != nil || g.a.LastCommand(t) != failoverWrite {
+		t.Fatal(err, g.askedLogins())
+	}
+	// The old password stays remembered.
+	if event, err := w.Next(t.Context()); event != nil || !IsCode(err, CodeAuthFailed) || refused != 1 {
+		t.Fatal(event, err, refused)
 	}
 }
 
