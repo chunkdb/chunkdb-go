@@ -64,7 +64,7 @@ A `CachedChunk` has its `Version`, its encoded `Form` and `Decode`, which return
 A reader that falls behind can receive several commits as one change event with the newest state of each chunk. A commit with a tag, and one that wrote several tables, has its own event.
 Messages from `WithPublish` are not part of a subscription. Use a [watch](CHANGE_FEED.md) for them.
 
-`Position` is the table epoch and the last revision that the feed passed. `Consistent` is true when the cached chunks equal the area on the server at `Position`. After a load it can be false until the feed passes the loaded chunks, about a second at the default server settings.
+`Position` is the table epoch and the last revision that the feed passed. `Consistent` is true when the cached chunks equal the area on the server at `Position`. After a load it can be false until the feed passes the loaded chunks, about a second at the default server settings. It is also false while a move waits for the server.
 
 ## Move the area
 

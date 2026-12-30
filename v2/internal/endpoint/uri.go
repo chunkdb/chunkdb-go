@@ -31,10 +31,16 @@ type Parsed struct {
 	OtherAddresses string
 }
 
-// Parse validates a chunkdb URI and decodes its components.
+// Parse validates a chunkdb URI and decodes its components. Its errors never
+// repeat a part of the URI: with a reserved character in the password or
+// without the host, any component can hold a part of the password.
 func Parse(raw string) (Parsed, error) {
 	if !strings.Contains(raw, "://") {
-		return Parsed{}, fmt.Errorf("invalid chunk URI: %s has no scheme; add chunk:// (or chunks:// for TLS), for example %s", Redact(raw), uriForm)
+		return Parsed{}, fmt.Errorf("invalid chunk URI: it has no scheme; add chunk:// (or chunks:// for TLS), for example %s", uriForm)
+	}
+	if _, rest, _ := strings.Cut(raw, "://"); strings.Contains(rest[authorityEnd(rest):], "@") {
+		// A password such as 12/x would otherwise become a port and a path.
+		return Parsed{}, invalidURI()
 	}
 	first, addresses, err := splitURIAddresses(raw)
 	if err != nil {
@@ -43,12 +49,12 @@ func Parse(raw string) (Parsed, error) {
 	parsed, err := neturl.Parse(first)
 	if err != nil {
 		// The parse error repeats the raw URI, so it is not kept as the cause.
-		return Parsed{}, fmt.Errorf("invalid chunk URI: %s; use the form %s and percent-encode reserved characters in the user and password", Redact(raw), uriForm)
+		return Parsed{}, invalidURI()
 	}
 
 	scheme := parsed.Scheme
 	if scheme != "chunk" && scheme != "chunks" {
-		return Parsed{}, fmt.Errorf("unsupported chunk URI scheme: %s; use chunk:// for a plain listener or chunks:// for TLS", scheme)
+		return Parsed{}, fmt.Errorf("unsupported chunk URI scheme; use chunk:// for a plain listener or chunks:// for TLS")
 	}
 
 	host := parsed.Hostname()
@@ -60,7 +66,7 @@ func Parse(raw string) (Parsed, error) {
 	if text := parsed.Port(); text != "" {
 		port, err = strconv.Atoi(text)
 		if err != nil || port <= 0 || port > 65535 {
-			return Parsed{}, fmt.Errorf("invalid chunk URI port: %s; use a port from 1 to 65535, for example %s", text, uriForm)
+			return Parsed{}, fmt.Errorf("invalid chunk URI port; use a port from 1 to 65535, for example %s", uriForm)
 		}
 	}
 
@@ -90,14 +96,23 @@ func Parse(raw string) (Parsed, error) {
 	}, nil
 }
 
+func invalidURI() error {
+	return fmt.Errorf("invalid chunk URI; use the form %s and percent-encode reserved characters in the user and password", uriForm)
+}
+
+// authorityEnd returns where the path, query or fragment starts.
+func authorityEnd(rest string) int {
+	if end := strings.IndexAny(rest, "/?#"); end >= 0 {
+		return end
+	}
+	return len(rest)
+}
+
 // splitURIAddresses isolates the authority, leaving commas in userinfo and
 // the path alone. The normal URI parser still handles credentials and path.
 func splitURIAddresses(raw string) (string, []string, error) {
 	scheme, rest, _ := strings.Cut(raw, "://")
-	end := strings.IndexAny(rest, "/?#")
-	if end < 0 {
-		end = len(rest)
-	}
+	end := authorityEnd(rest)
 	authority := rest[:end]
 	at := strings.LastIndexByte(authority, '@') + 1
 	hosts := authority[at:]
@@ -150,22 +165,4 @@ func NormalizeAddresses(addresses []string) ([]string, error) {
 		normalized = append(normalized, target)
 	}
 	return normalized, nil
-}
-
-// redactURI replaces the password in raw with xxxxx, so that an error can
-// show the URI. Everything before the last '@' is taken as the userinfo.
-func Redact(raw string) string {
-	prefix, rest := "", raw
-	if i := strings.Index(raw, "://"); i >= 0 {
-		prefix, rest = raw[:i+3], raw[i+3:]
-	}
-	at := strings.LastIndex(rest, "@")
-	if at < 0 {
-		return raw
-	}
-	user, _, hasPassword := strings.Cut(rest[:at], ":")
-	if !hasPassword {
-		return raw
-	}
-	return prefix + user + ":xxxxx" + rest[at:]
 }

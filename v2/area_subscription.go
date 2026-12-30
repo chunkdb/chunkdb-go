@@ -502,7 +502,8 @@ func (s *AreaSubscription) Complete() bool {
 
 // Consistent reports whether the cached chunks equal the area on the server
 // at Position. Loaded chunks can be newer than the feed. The result is then
-// false until the feed passes them, which a [ProgressEvent] reports.
+// false until the feed passes them, which a [ProgressEvent] reports. It is
+// also false between a Move and its event.
 func (s *AreaSubscription) Consistent() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -528,7 +529,11 @@ func (s *AreaSubscription) position() Position {
 	return Position{Epoch: s.epoch, Revision: s.state.Revision()}
 }
 
-func (s *AreaSubscription) consistent() bool { return s.watch != nil && s.state.Consistent() }
+// While WATCH AREA is on its way, the server can already follow the new areas
+// only. The feed then passes changes to chunks that are still cached.
+func (s *AreaSubscription) consistent() bool {
+	return s.watch != nil && !s.moving && s.state.Consistent()
+}
 
 // step starts what can run and handles one result, so that the caller sees
 // every state between two events. A final error ends the subscription, and

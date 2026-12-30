@@ -3,8 +3,8 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log"
 	"os"
 	"time"
 
@@ -19,7 +19,8 @@ const (
 
 func main() {
 	if err := run(); err != nil {
-		log.Fatal(err)
+		fmt.Fprintln(os.Stderr, "player:", err)
+		os.Exit(1)
 	}
 }
 
@@ -38,7 +39,8 @@ func run() error {
 	}
 	client, err := chunkdb.ConnectURI(ctx, uri)
 	if err != nil {
-		return err
+		// The URI holds the password, so this program repeats nothing about it.
+		return errors.New("cannot connect: check CHUNKDB_URI, the login and that the server runs")
 	}
 	defer client.Close()
 	if _, err := client.Migrate(ctx, []chunkdb.Migration{{

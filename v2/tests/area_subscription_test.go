@@ -301,15 +301,17 @@ func (w *areaWorld) row(point areaPoint, row areaRow, withData bool, column stri
 	return testfixture.RespArray(fields...)
 }
 
+func (w *areaWorld) progressFrame(revision int64) string {
+	return testfixture.Push(testfixture.RespBulk("progress"), testfixture.RespBulk(w.epoch), testfixture.RespInt(revision))
+}
+
 func (w *areaWorld) progress(revision int64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if revision == 0 {
 		revision = w.revision
 	}
-	w.send(func(*areaWatcher) string {
-		return testfixture.Push(testfixture.RespBulk("progress"), testfixture.RespBulk(w.epoch), testfixture.RespInt(revision))
-	})
+	w.send(func(*areaWatcher) string { return w.progressFrame(revision) })
 }
 
 func (w *areaWorld) resync(epoch string) {
@@ -355,6 +357,12 @@ func (w *areaWorld) alter(name string) {
 		push := testfixture.WatchSchemaPush(w.epoch, w.revision, w.version, w.columns(watcher.column)...)
 		return strings.Replace(push, testfixture.RespBulk("dims")+":2", testfixture.RespBulk("dims")+":"+strconv.Itoa(w.dims), 1)
 	})
+}
+
+func (w *areaWorld) altered() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.version != 1
 }
 
 func (w *areaWorld) disconnect() {
@@ -499,6 +507,17 @@ func cachedArea(t *testing.T, s *AreaSubscription) map[string]uint64 {
 		}
 	}
 	return out
+}
+
+// waitUntil waits for a state that the test can observe.
+func waitUntil(t *testing.T, reached func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(20 * time.Second); !reached(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Error("the expected state did not come")
+			return
+		}
+	}
 }
 
 func wantArea(t *testing.T, s *AreaSubscription, want map[string]uint64) {
@@ -796,6 +815,39 @@ func TestAreaSubscriptionMovesDuringALoad(t *testing.T) {
 	}
 }
 
+func TestAreaSubscriptionIsNotConsistentDuringAMove(t *testing.T) {
+	// The client reads the reply and the push in two goroutines.
+	for range 20 {
+		w := startAreaWorld(t, 2)
+		w.commit(edit{0, 0, 0, 1}, edit{3, 0, 0, 4})
+		s := subscribeArea(t, w, AreaOptions{})
+		// The server follows the new areas from its reply on. The change of
+		// chunk 0 is outside them, and the progress past it comes in the same read.
+		w.hooks(func(line string, conn net.Conn) string {
+			if !strings.HasPrefix(line, "WATCH AREA") {
+				return ""
+			}
+			reply := w.reply(conn, line)
+			return reply + w.progressFrame(w.commit(edit{0, 0, 0, 9}))
+		}, nil)
+		if err := s.Move(areaRowOf(3, 5)); err != nil {
+			t.Fatal(err)
+		}
+		for moved := false; !moved; {
+			event, err := s.Next(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, moved = event.(*AreaMoveEvent); !moved && s.Consistent() {
+				wantArea(t, s, w.area(0, 3))
+			}
+		}
+		settleArea(t, s, w)
+		wantArea(t, s, map[string]uint64{"[3 0]": 4})
+		_ = s.Close()
+	}
+}
+
 func TestAreaSubscriptionResets(t *testing.T) {
 	w := startAreaWorld(t, 2)
 	w.commit(edit{0, 0, 0, 1}, edit{1, 0, 0, 2})
@@ -818,6 +870,8 @@ func TestAreaSubscriptionResets(t *testing.T) {
 	w.hooks(once("SCAN CHUNKS FROM t "+areaText(0, 3)+" AFTER 0 0 LIMIT", func(string) string {
 		w.set(30, map[areaPoint]int64{{0}: 88})
 		w.resync(next)
+		// The page waits until the client has seen the new epoch in the feed.
+		waitUntil(t, func() bool { return s.Position().Epoch == next })
 		return ""
 	}), nil)
 	w.resync("")
@@ -853,16 +907,20 @@ func TestAreaSubscriptionSchemaChangeDuringALoad(t *testing.T) {
 				t.Run(fmt.Sprint(start, hold, columns), func(t *testing.T) {
 					w := startAreaWorld(t, 2)
 					w.commit(edit{0, 0, 0, 1}, edit{1, 0, 0, 2})
-					w.hooks(once(start, func(string) string {
+					rename := once(start, func(string) string {
 						w.setHold(hold)
 						w.alter("height")
 						w.commit(edit{1, 0, 0, 9})
-						if hold {
-							time.AfterFunc(5*time.Millisecond, w.flush)
-						}
 						return ""
-					}), nil)
-					s := subscribeArea(t, w, AreaOptions{PageSize: 1, Columns: columns, ReconnectDelay: time.Millisecond, MaxReconnectDelay: 20 * time.Millisecond})
+					})
+					w.hooks(func(line string, conn net.Conn) string {
+						// The late push follows once the client reads the new schema.
+						if line == "DESCRIBE t" && w.altered() {
+							w.flush()
+						}
+						return rename(line, conn)
+					}, nil)
+					s := subscribeArea(t, w, AreaOptions{PageSize: 1, Columns: columns, ReconnectAttempts: 1000})
 					settleArea(t, s, w)
 					wantArea(t, s, map[string]uint64{"[0 0]": 1, "[1 0]": 9})
 					for _, cached := range s.Chunks() {
@@ -1040,15 +1098,23 @@ func TestAreaSubscriptionCacheBound(t *testing.T) {
 
 	// Three chunks change while a page is read, which is above the bound.
 	// They are empty again before the next page.
+	s = subscribeArea(t, w, AreaOptions{Area: ptr(areaRowOf(20, 20)), MaxCacheBytes: 2*size + 100})
 	scan := "SCAN CHUNKS FROM t " + areaText(4, 9) + " LIMIT"
 	hook := once(scan, func(string) string {
-		w.commit(edit{4, 0, 0, 3}, edit{5, 0, 0, 4}, edit{6, 0, 0, 5})
-		time.Sleep(20 * time.Millisecond)
+		w.commit(edit{4, 0, 0, 3})
+		waitUntil(t, func() bool { return s.CacheBytes() == size })
+		w.commit(edit{5, 0, 0, 4}, edit{6, 0, 0, 5})
+		// The client gives the page up and drops what waited for it.
+		waitUntil(t, func() bool { return s.CacheBytes() == 0 })
 		w.commit(edit{4, 0, 0, -1}, edit{5, 0, 0, -1}, edit{6, 0, 0, -1})
 		return ""
 	})
 	w.hooks(nil, func(line string) { hook(line, nil) })
-	s = subscribeArea(t, w, AreaOptions{Area: ptr(areaRowOf(4, 9)), MaxCacheBytes: 2*size + 100})
+	if err := s.Move(areaRowOf(4, 9)); err != nil {
+		t.Fatal(err)
+	}
+	nextArea[*AreaMoveEvent](t, s)
+	settleArea(t, s, w)
 	w.commit(edit{7, 0, 0, 1})
 	settleArea(t, s, w)
 	wantArea(t, s, map[string]uint64{"[7 0]": 1})
@@ -1108,7 +1174,7 @@ func TestAreaSubscriptionCloseInterrupts(t *testing.T) {
 	lost := subscribeArea(t, w, AreaOptions{ReconnectDelay: time.Hour, MaxReconnectDelay: time.Hour})
 	w.disconnect()
 	done = wait(lost)
-	time.Sleep(20 * time.Millisecond)
+	waitUntil(t, func() bool { return !lost.Complete() })
 	_ = lost.Close()
 	if err := <-done; !errors.Is(err, ErrClosed) {
 		t.Fatal(err)

@@ -159,7 +159,7 @@ func (u URI) Table() (string, error) {
 func TableFromPath(path string) (string, error) {
 	name := strings.TrimPrefix(path, "/")
 	if strings.Contains(name, "/") {
-		return "", connectionErrorf("", nil, "chunk URI path must name one table: %s", path)
+		return "", connectionErrorf("", nil, "the chunk URI path must name one table")
 	}
 	return name, nil
 }
@@ -401,10 +401,10 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 		return resolvedOptions{}, connectionErrorf("", nil, "a password needs a user")
 	}
 	if user != "" && !isName(user) {
-		return resolvedOptions{}, connectionErrorf("", nil, "invalid user name %q: names are [a-z_][a-z0-9_]*", user)
+		return resolvedOptions{}, connectionErrorf("", nil, "invalid user name: names are [a-z_][a-z0-9_]*")
 	}
 	if user != "" && password == "" {
-		return resolvedOptions{}, connectionErrorf("", nil, "user %s has no password; put it in the URI, %s://%s:PASSWORD@host:4242/, or set Options.Password", user, scheme, user)
+		return resolvedOptions{}, connectionErrorf("", nil, "the user has no password; put it in the URI, %s://USER:PASSWORD@host:4242/, or set Options.Password", scheme)
 	}
 
 	iterations := cmp.Or(opts.VerifierIterations, DefaultVerifierIterations)
@@ -421,7 +421,7 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 		}
 	}
 	if table != "" && !isName(table) {
-		return resolvedOptions{}, connectionErrorf("", nil, "invalid table name %q: names are [a-z_][a-z0-9_]*", table)
+		return resolvedOptions{}, connectionErrorf("", nil, "invalid table name: names are [a-z_][a-z0-9_]*")
 	}
 	if opts.Group == nil && len(addresses) != 0 && table == "" {
 		return resolvedOptions{}, connectionErrorf("", nil, "address discovery requires a table in Options.Table or the URI path")
