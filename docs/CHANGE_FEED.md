@@ -7,6 +7,8 @@ Use `ctx` and a connected `client` from [Connections](CONNECTIONS.md).
 Run the [world example](../v2/examples/world/main.go) first to create `world_go`.
 Imports are in the [checked examples](../v2/example_test.go).
 
+To keep a copy of an area, use [`SubscribeArea`](AREA_SUBSCRIPTIONS.md): it loads the present chunks and follows them.
+
 ## Live changes
 
 <!-- go-example: ExampleClient_Watch -->

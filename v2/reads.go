@@ -1790,7 +1790,7 @@ func scanChunks2DAs[T any](ctx context.Context, s session, table string, opts Sc
 	if opts.After != nil {
 		after = []int64{opts.After.CX, opts.After.CY}
 	}
-	return scanChunksChecked(ctx, s, table, 2, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector, project)
+	return scanChunksChecked(ctx, s, table, 2, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector, scanDecoded(project))
 }
 
 // ScanChunks3DWithOptions reads a three-dimensional page with retained versions.
@@ -1810,7 +1810,7 @@ func scanChunks3DAs[T any](ctx context.Context, s session, table string, opts Sc
 	if opts.After != nil {
 		after = []int64{opts.After.CX, opts.After.CY, opts.After.CZ}
 	}
-	return scanChunksChecked(ctx, s, table, 3, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector, project)
+	return scanChunksChecked(ctx, s, table, 3, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector, scanDecoded(project))
 }
 
 // ScanChunksWithOptions reads one page from a read-only transaction's
@@ -1837,7 +1837,30 @@ func (c *Client) ScanChunks3D(ctx context.Context, table string, after *ChunkCoo
 	return ScanPage3D{More: page.More, Chunks: page.Chunks}, err
 }
 
-func scanChunksChecked[T any](ctx context.Context, s session, table string, dims int, after []int64, limit int, since *uint64, data bool, columns []string, expectedEpoch string, where *Condition, selector *ChunkSelector, project func(ScannedChunk3D) T) (scanPage[T], error) {
+// scanEntry turns a scanned chunk into the result of the caller. The form is
+// nil without WITH DATA and for a tombstone.
+type scanEntry[T any] func(schema *Schema, columns []string, chunk ScannedChunk3D, form []byte) (T, error)
+
+// scanDecoded decodes each form before it projects the chunk.
+func scanDecoded[T any](project func(ScannedChunk3D) T) scanEntry[T] {
+	return func(schema *Schema, columns []string, chunk ScannedChunk3D, form []byte) (T, error) {
+		if chunk.Deleted != nil && !*chunk.Deleted {
+			var err error
+			chunk.Chunk, err = decodeSectionedChunk(schema, form, columns...)
+			if err != nil {
+				var zero T
+				return zero, &staleSchemaError{err: err}
+			}
+			if chunk.Chunk.Version != chunk.Version {
+				var zero T
+				return zero, protocolErrorf("SCAN CHUNKS", "chunk form and scan version differ")
+			}
+		}
+		return project(chunk), nil
+	}
+}
+
+func scanChunksChecked[T any](ctx context.Context, s session, table string, dims int, after []int64, limit int, since *uint64, data bool, columns []string, expectedEpoch string, where *Condition, selector *ChunkSelector, entry scanEntry[T]) (scanPage[T], error) {
 	const command = "SCAN CHUNKS"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -1915,12 +1938,12 @@ func scanChunksChecked[T any](ctx context.Context, s session, table string, dims
 		if err != nil {
 			return scanPage[T]{}, err
 		}
-		return decodeScanPage(schema, reply, dims, after, limit, since, data, columns, expectedEpoch, filtered, project)
+		return decodeScanPage(schema, reply, dims, after, limit, since, data, columns, expectedEpoch, filtered, entry)
 	})
 	return page, annotate(command, err)
 }
 
-func decodeScanPage[T any](schema *Schema, reply Reply, dims int, after []int64, limit int, since *uint64, data bool, columns []string, expectedEpoch string, filtered bool, project func(ScannedChunk3D) T) (scanPage[T], error) {
+func decodeScanPage[T any](schema *Schema, reply Reply, dims int, after []int64, limit int, since *uint64, data bool, columns []string, expectedEpoch string, filtered bool, convert scanEntry[T]) (scanPage[T], error) {
 	bad := func(what string) (scanPage[T], error) {
 		return scanPage[T]{}, protocolErrorf("SCAN CHUNKS", "%s", what)
 	}
@@ -1993,6 +2016,7 @@ func decodeScanPage[T any](schema *Schema, reply Reply, dims int, after []int64,
 		if dims == 3 {
 			entry.CZ = point[2]
 		}
+		var form []byte
 		if data {
 			deleted := item.Array[dims+1].Kind == ReplyNull
 			entry.Deleted = &deleted
@@ -2001,20 +2025,18 @@ func decodeScanPage[T any](schema *Schema, reply Reply, dims int, after []int64,
 					return bad("ordinary scan contains a tombstone")
 				}
 			} else {
-				form, err := expectBulk(item.Array[dims+1], "SCAN CHUNKS")
+				var err error
+				form, err = expectBulk(item.Array[dims+1], "SCAN CHUNKS")
 				if err != nil {
 					return scanPage[T]{}, err
 				}
-				entry.Chunk, err = decodeSectionedChunk(schema, form, columns...)
-				if err != nil {
-					return scanPage[T]{}, &staleSchemaError{err: err}
-				}
-				if entry.Chunk.Version != version {
-					return bad("chunk form and scan version differ")
-				}
 			}
 		}
-		page.Chunks = append(page.Chunks, project(entry))
+		converted, err := convert(schema, columns, entry, form)
+		if err != nil {
+			return scanPage[T]{}, err
+		}
+		page.Chunks = append(page.Chunks, converted)
 	}
 	if filtered {
 		next, ok := reply.Lookup("after")

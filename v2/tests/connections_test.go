@@ -1321,7 +1321,7 @@ func TestConnectionGuidancePlainHelloClosed(t *testing.T) {
 func TestConnectionGuidanceUserWithoutPassword(t *testing.T) {
 	for _, opts := range []Options{{URI: "chunk://admin@127.0.0.1:4242/"}, {User: "admin"}} {
 		_, err := NewClient(opts)
-		if !errors.Is(err, ErrConnection) || !strings.Contains(err.Error(), "user admin has no password") || !strings.Contains(err.Error(), "chunk://admin:PASSWORD@host:4242/") {
+		if !errors.Is(err, ErrConnection) || !strings.Contains(err.Error(), "the user has no password") || !strings.Contains(err.Error(), "chunk://USER:PASSWORD@host:4242/") {
 			t.Errorf("NewClient(%+v) = %v", opts, err)
 		}
 	}
@@ -1347,7 +1347,7 @@ func TestUnknownColumnGuidance(t *testing.T) {
 func TestConnectionGuidanceUserWithoutPasswordKeepsTLS(t *testing.T) {
 	for _, opts := range []Options{{URI: "chunks://admin@127.0.0.1:4242/"}, {User: "admin", TLS: true}} {
 		_, err := NewClient(opts)
-		if !errors.Is(err, ErrConnection) || !strings.Contains(err.Error(), "chunks://admin:PASSWORD@host:4242/") {
+		if !errors.Is(err, ErrConnection) || !strings.Contains(err.Error(), "chunks://USER:PASSWORD@host:4242/") {
 			t.Errorf("NewClient(%+v) = %v", opts, err)
 		}
 	}

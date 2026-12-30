@@ -187,6 +187,7 @@ Idle connections do not reserve server workers.
 | `ErrConnection`, `ErrTimeout`, `ErrTLS` | Transport, deadline, or TLS failure. |
 | `ErrAuth`, `ErrPermissionDenied` | Login or required rights failed; these also match `ErrServer`. |
 | `ErrVersionMismatch`, `ErrSchemaMismatch`, `ErrConflict` | Conditional write, encoded schema, or transaction conflict. |
+| `ErrAreaCacheLimit` | The chunks of an [area subscription](AREA_SUBSCRIPTIONS.md#memory) exceed `MaxCacheBytes`. |
 | `ErrProtocol` | Invalid client input or malformed server reply. |
 | `ErrServer`, `ErrClosed` | Server rejection or a closed client. |
 
