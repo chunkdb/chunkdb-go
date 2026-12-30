@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	areaCommand            = "SUBSCRIBE AREA"
+	subscribeAreaCommand   = "SUBSCRIBE AREA"
 	defaultAreaCacheBytes  = 256 << 20
 	defaultAreaPageSize    = 256
 	maxAreaPageSize        = 1024
@@ -266,9 +266,9 @@ func (c *Client) SubscribeArea(ctx context.Context, table string, opts AreaOptio
 	closed := c.closed
 	c.mu.Unlock()
 	if closed {
-		return nil, closedError(areaCommand)
+		return nil, closedError(subscribeAreaCommand)
 	}
-	name, err := resolveTableName(areaCommand, table, c.opts.table)
+	name, err := resolveTableName(subscribeAreaCommand, table, c.opts.table)
 	if err != nil {
 		return nil, err
 	}
@@ -300,7 +300,7 @@ func (c *Client) SubscribeArea(ctx context.Context, table string, opts AreaOptio
 		s.maxDelay = max(defaultAreaMaxDelay, s.delay)
 	}
 	if s.maxBytes < 0 || s.pageSize < 0 || s.pageSize > maxAreaPageSize || s.delay < 0 || s.maxDelay < s.delay {
-		return nil, requestErrorf(areaCommand, "use a positive MaxCacheBytes, a PageSize from 1 to %d and positive ordered delays", maxAreaPageSize)
+		return nil, requestErrorf(subscribeAreaCommand, "use a positive MaxCacheBytes, a PageSize from 1 to %d and positive ordered delays", maxAreaPageSize)
 	}
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.newSession()
@@ -308,7 +308,7 @@ func (c *Client) SubscribeArea(ctx context.Context, table string, opts AreaOptio
 		// The call must not wait for the reply to UNWATCH.
 		s.mu.Lock()
 		if s.watch != nil {
-			_ = s.watch.conn.shutdown(closedError(areaCommand))
+			_ = s.watch.conn.shutdown(closedError(subscribeAreaCommand))
 		}
 		s.mu.Unlock()
 		_ = s.Close()
@@ -324,7 +324,7 @@ func (p *Pool) SubscribeArea(ctx context.Context, table string, opts AreaOptions
 	closed := p.closed
 	p.mu.Unlock()
 	if closed {
-		return nil, closedError(areaCommand)
+		return nil, closedError(subscribeAreaCommand)
 	}
 	c, err := p.dedicatedClient()
 	if err != nil {
@@ -335,12 +335,12 @@ func (p *Pool) SubscribeArea(ctx context.Context, table string, opts AreaOptions
 }
 
 func newAreaTarget(areas []Area, areas3D []Area3D) (*areaTarget, int, error) {
-	clause, err := feedFilterClause(areaCommand, areas, areas3D, nil, false, false, nil)
+	clause, err := feedFilterClause(subscribeAreaCommand, areas, areas3D, nil, false, false, nil)
 	if err != nil {
 		return nil, 0, err
 	}
 	if clause == "" {
-		return nil, 0, requestErrorf(areaCommand, "a subscription needs an area")
+		return nil, 0, requestErrorf(subscribeAreaCommand, "a subscription needs an area")
 	}
 	dims := 2
 	var boxes []areastate.Box
@@ -368,7 +368,7 @@ func (s *AreaSubscription) load(ctx context.Context) error {
 	}
 	for _, feature := range []string{"scan_area", "watch_area_replace", "feed_progress"} {
 		if !w.conn.info.Supports(feature) {
-			return requestErrorf(areaCommand, "the server does not support %s", feature)
+			return requestErrorf(subscribeAreaCommand, "the server does not support %s", feature)
 		}
 	}
 	for !s.Complete() {
@@ -385,19 +385,19 @@ func (s *AreaSubscription) load(ctx context.Context) error {
 // subscription open. Next calls are serialized. Any other error is final.
 func (s *AreaSubscription) Next(ctx context.Context) (Event, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, timeoutErrorf(areaCommand, err, "%s", err)
+		return nil, timeoutErrorf(subscribeAreaCommand, err, "%s", err)
 	}
 	select {
 	case s.nextGate <- struct{}{}:
 	case <-ctx.Done():
-		return nil, timeoutErrorf(areaCommand, ctx.Err(), "%s", ctx.Err())
+		return nil, timeoutErrorf(subscribeAreaCommand, ctx.Err(), "%s", ctx.Err())
 	case <-s.ctx.Done():
-		return nil, closedError(areaCommand)
+		return nil, closedError(subscribeAreaCommand)
 	}
 	defer func() { <-s.nextGate }()
 	for {
 		if s.ctx.Err() != nil {
-			return nil, closedError(areaCommand)
+			return nil, closedError(subscribeAreaCommand)
 		}
 		s.mu.Lock()
 		failure := s.failure
@@ -437,10 +437,10 @@ func (s *AreaSubscription) move(areas []Area, areas3D []Area3D) error {
 		return err
 	}
 	if dims != s.dims {
-		return requestErrorf(areaCommand, "this subscription takes areas of %d dimensions", s.dims)
+		return requestErrorf(subscribeAreaCommand, "this subscription takes areas of %d dimensions", s.dims)
 	}
 	if s.ctx.Err() != nil {
-		return closedError(areaCommand)
+		return closedError(subscribeAreaCommand)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -576,9 +576,9 @@ func (s *AreaSubscription) step(ctx context.Context) (event Event, final bool, e
 	case <-s.wake:
 		return nil, false, nil
 	case <-ctx.Done():
-		return nil, false, timeoutErrorf(areaCommand, ctx.Err(), "%s", ctx.Err())
+		return nil, false, timeoutErrorf(subscribeAreaCommand, ctx.Err(), "%s", ctx.Err())
 	case <-s.ctx.Done():
-		return nil, false, closedError(areaCommand)
+		return nil, false, closedError(subscribeAreaCommand)
 	}
 }
 
