@@ -3,6 +3,9 @@ package chunkdb
 import (
 	"cmp"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -51,7 +54,11 @@ func newGroupState(opts GroupOptions, resolved resolvedOptions) (*groupState, er
 	default:
 		return nil, connectionErrorf("", nil, "invalid group read preference %q", preference)
 	}
-	return &groupState{id: opts.ID, preference: preference, generation: 1}, nil
+	g := &groupState{id: opts.ID, preference: preference, generation: 1}
+	if _, err := rand.Read(g.secret[:]); err != nil {
+		return nil, connectionErrorf("", err, "read random bytes: %s", err)
+	}
+	return g, nil
 }
 
 // A login without MONITOR learns only the leader's address, without identity.
@@ -137,6 +144,195 @@ type groupState struct {
 	serving          bool
 	conflicted       bool
 	retryAt          time.Time
+	// leaderAddress is where the members say that the leader of term is.
+	leaderAddress string
+	// logins has the answers to each user and password that the clients of the
+	// group log in with. The key is a digest under a random secret.
+	secret [32]byte
+	logins map[[sha256.Size]byte]*groupLogins
+}
+
+// groupLogins remembers by address how the servers answer one user and
+// password. RotatePassword changes that of one client only. A server bans an address that fails too often, so nobody asks one
+// again soon that has refused.
+type groupLogins struct {
+	// accepted holds the addresses of members that took the login.
+	accepted map[string]bool
+	refused  map[string]loginRefusal
+	// asking holds the login on its way to each address. Another caller waits
+	// for its answer first.
+	asking map[string]*pendingLogin
+}
+
+type pendingLogin struct {
+	done chan struct{}
+	away error // Set before done closes if the server could not be reached.
+}
+
+type loginRefusal struct {
+	at   time.Time
+	term uint64 // The highest term known then.
+	err  error
+}
+
+// refusalMemory is how long a refused login does not go to the same address
+// again. A member that has joined meanwhile and leads is asked before that.
+const refusalMemory = 10 * time.Second
+
+// loginRefused reports that this server does not take the user and password. A
+// member that joins knows no users yet. Some builds of the server answer the
+// same there as for a wrong password. A stale login is no verdict: the user
+// changed during the login.
+func loginRefused(err error) bool {
+	return IsCode(err, CodeAuthFailed) && !IsReason(err, "stale_login") && !withoutUsers(err)
+}
+
+// withoutUsers reports that this server knows no users of the group and has not
+// checked the password.
+func withoutUsers(err error) bool {
+	var server *Error
+	return errors.As(err, &server) && server.ServerCode == CodeAuthFailed &&
+		(server.Metadata.Reason == ReasonNoGroupUsers || server.Metadata.LoginReason == ReasonNoGroupUsers)
+}
+
+// knowsUsers reports a member that has the users of the group. A server that
+// waits or joins can only take a user of its own.
+func knowsUsers(info *ServerInfo) bool {
+	group := info.ReplicationGroup
+	return group != nil && group.State == "bootstrapped" && group.Role != "joining"
+}
+
+// loginsOf returns the answers to the present user and password of a client.
+func (g *groupState) loginsOf(c *Client) *groupLogins {
+	c.loginMu.Lock()
+	user, password := c.opts.uri.User, c.opts.uri.Password
+	c.loginMu.Unlock()
+	digest := hmac.New(sha256.New, g.secret[:])
+	fmt.Fprintf(digest, "%d %s%s", len(user), user, password)
+	key := [sha256.Size]byte(digest.Sum(nil))
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.logins[key] == nil {
+		if g.logins == nil {
+			g.logins = make(map[[sha256.Size]byte]*groupLogins)
+		}
+		g.logins[key] = &groupLogins{}
+	}
+	return g.logins[key]
+}
+
+func (g *groupState) loginProven(l *groupLogins) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(l.accepted) != 0
+}
+
+// refusal returns the remembered refusal of an address that must not be asked
+// again now.
+func (g *groupState) refusal(l *groupLogins, address string) (loginRefusal, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.refusalLocked(l, address)
+}
+
+func (g *groupState) refusalLocked(l *groupLogins, address string) (loginRefusal, bool) {
+	refusal, ok := l.refused[address]
+	promoted := address == g.leaderAddress && g.term > refusal.term
+	return refusal, ok && !promoted && time.Since(refusal.at) < refusalMemory
+}
+
+// refusals returns what the addresses that must not be asked now have said.
+// wrong is the error of a member that took the login before and refuses it now,
+// so the user or the password has changed. refused is one of another server.
+func (g *groupState) refusals(l *groupLogins, addresses []string) (all []error, wrong, refused error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, address := range addresses {
+		refusal, ok := g.refusalLocked(l, address)
+		if !ok {
+			continue
+		}
+		all = append(all, fmt.Errorf("%s: %w", address, refusal.err))
+		if !loginRefused(refusal.err) {
+			continue
+		}
+		if refused == nil {
+			refused = refusal.err
+		}
+		if wrong == nil && l.accepted[address] {
+			wrong = refusal.err
+		}
+	}
+	return all, wrong, refused
+}
+
+// noteLogin remembers the answer to a login.
+func (g *groupState) noteLogin(l *groupLogins, address string, cn *conn, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	switch {
+	case err == nil:
+		delete(l.refused, address)
+		if knowsUsers(cn.info) {
+			if l.accepted == nil {
+				l.accepted = make(map[string]bool)
+			}
+			l.accepted[address] = true
+		}
+	case loginRefused(err) || withoutUsers(err):
+		if l.refused == nil {
+			l.refused = make(map[string]loginRefusal)
+		}
+		l.refused[address] = loginRefusal{time.Now(), g.term, err}
+		if withoutUsers(err) {
+			delete(l.accepted, address) // It has a new directory.
+		}
+	}
+}
+
+// login dials for c, unless another caller learns meanwhile that the address
+// refuses the login.
+func (g *groupState) login(ctx context.Context, c *Client, l *groupLogins, address string, backup bool) (*conn, error) {
+	dial := func() (*conn, error) {
+		cn, err := c.dialAddress(ctx, backup, address)
+		// If the password has changed meanwhile, nobody knows which one was sent.
+		if g.loginsOf(c) == l {
+			g.noteLogin(l, address, cn, err)
+		}
+		return cn, err
+	}
+	g.mu.Lock()
+	asking := l.asking[address]
+	if asking == nil {
+		if l.asking == nil {
+			l.asking = make(map[string]*pendingLogin)
+		}
+		own := &pendingLogin{done: make(chan struct{})}
+		l.asking[address] = own
+		g.mu.Unlock()
+		cn, err := dial()
+		if ctx.Err() == nil && isTransportFailure(err) {
+			own.away = err
+		}
+		g.mu.Lock()
+		delete(l.asking, address)
+		g.mu.Unlock()
+		close(own.done)
+		return cn, err
+	}
+	g.mu.Unlock()
+	select {
+	case <-asking.done:
+	case <-ctx.Done():
+		return nil, timeoutErrorf("CONNECT", ctx.Err(), "%s", ctx.Err())
+	}
+	if refusal, ok := g.refusal(l, address); ok {
+		return nil, refusal.err
+	}
+	if asking.away != nil {
+		return nil, asking.away
+	}
+	return dial()
 }
 
 func (g *groupState) current(cn *conn) bool {
@@ -178,8 +374,13 @@ func (g *groupState) observe(address string, info ReplicationGroup) (uint64, err
 	}
 	g.id, g.genesis = info.GroupID, info.Genesis
 	if info.Term > g.term {
-		g.term, g.leader, g.conflicted, g.serving = info.Term, "", false, false
+		g.term, g.leader, g.leaderAddress, g.conflicted, g.serving = info.Term, "", "", false, false
 		g.generation++
+	}
+	if info.Term == g.term && info.LeaderEndpoint != "" {
+		if leader, err := groupAddress(info.LeaderEndpoint); err == nil {
+			g.leaderAddress = leader
+		}
 	}
 	if info.Term == g.term && info.Role == "leader" {
 		if g.leader != "" && g.leader != info.Identity {
@@ -343,26 +544,43 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 			return nil, err
 		}
 	}
+	// If every server that can be reached refuses the login, the user or the
+	// password is wrong. A login that worked before can still work on a member
+	// that is away now, unless one that took it refuses it now.
+	known := false // Some member accepted the login.
 	for pass := 0; ; pass++ {
+		logins := g.loginsOf(c)
+		proven := g.loginProven(logins)
 		var selected *conn
 		var failures []error
-		electing := false
+		var banned error
+		electing, undecided := false, false
 		tried := make(map[string]bool)
 		for ctx.Err() == nil {
 			// A login can replace the known members during the pass.
 			addresses := g.addresses(c.opts.addresses)
-			next := slices.IndexFunc(addresses, func(address string) bool { return !tried[address] })
+			next := slices.IndexFunc(addresses, func(address string) bool {
+				_, refused := g.refusal(logins, address)
+				return !tried[address] && !refused
+			})
 			if next < 0 {
 				break
 			}
 			address := addresses[next]
 			tried[address] = true
-			cn, err := c.dialAddress(ctx, backup, address)
+			cn, err := g.login(ctx, c, logins, address, backup)
 			if err == nil {
+				known = known || knowsUsers(cn.info)
 				err = c.probeGroup(ctx, cn)
 				if err != nil {
 					_ = cn.shutdown(err)
 				}
+			} else if loginRefused(err) || withoutUsers(err) {
+				continue
+			} else if IsReason(err, "auth_ban") {
+				banned = cmp.Or(banned, err)
+			} else if proven || !isTransportFailure(err) {
+				undecided = true
 			}
 			if err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", address, err))
@@ -392,7 +610,20 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 		if err := ctx.Err(); err != nil {
 			return nil, timeoutErrorf("CONNECT", err, "%s", err)
 		}
-		if pass+1 >= electionPasses || (pass+1 >= discoveryPasses && !electing) {
+		refusals, wrong, refused := g.refusals(logins, g.addresses(c.opts.addresses))
+		failures = append(refusals, failures...)
+		last := pass+1 >= electionPasses || (pass+1 >= discoveryPasses && !electing)
+		if !known {
+			switch {
+			case wrong != nil:
+				return nil, wrong
+			case refused != nil && !proven && (last || !undecided):
+				return nil, refused
+			case banned != nil && (last || !undecided):
+				return nil, banned
+			}
+		}
+		if last {
 			cause := errors.Join(failures...)
 			if cause != nil {
 				return nil, connectionErrorf("CONNECT", cause, "no eligible group member for %s: %s", preference, cause)

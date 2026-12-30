@@ -238,6 +238,10 @@ const (
 	ReasonPositionVersion = "position_version"
 	// ReasonPositionUnknown: the group never committed the position.
 	ReasonPositionUnknown = "position_unknown"
+	// ReasonNoGroupUsers: the server that refused the login still looks for its
+	// group or joins it, and does not know its users. It has not checked the
+	// password. Use another member. A managed client does so by itself.
+	ReasonNoGroupUsers = "no_group_users"
 	// ReasonNotLeader: another member leads. [ErrorMetadata.LeaderID] and
 	// [ErrorMetadata.LeaderEndpoint] name it if the server knows it. Nothing
 	// was applied. A managed client finds the leader by itself.

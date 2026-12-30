@@ -66,6 +66,8 @@ Writes, read-write transactions and watches require a leader in the highest obse
 
 After a disconnect the next operation rediscovers the route. Reconnect waits 50 ms after a dropped connection or leadership refusal. Discovery makes up to three passes with 50 ms and 100 ms between them. While a member that can take part in an election still answers, it makes up to eight passes with doubling waits of at most 800 ms, about three seconds of waiting. Use a context deadline to bound the entire operation.
 
+A member that joins with an empty directory knows no users yet and refuses the login with the reason `ReasonNoGroupUsers`. Discovery asks the other members, and remembers the refusal for ten seconds, for all connections of a pool. It asks the server before that if the server leads the group meanwhile. If every server that it can reach refuses the login, the call fails at once with `ErrAuth`, and each server was asked once. A member that took the login before and refuses it now also ends the call with `ErrAuth`, because the password has changed. If such a member is only away, discovery goes on looking for it. If every server bans the address, the call fails with `CodeRateLimited`. If the only servers that answer know no users yet, the error has their answer.
+
 | Reply to a write or a change | Client |
 |---|---|
 | `INVALID_ARGUMENT` with `not_leader`, `stale_term` or `no_quorum` | The write was not applied. The client finds the leader again and repeats a standalone statement once. A second refusal is returned. |
@@ -180,9 +182,22 @@ this server is in no group
 | `waiting`, `joining` | It looks for its group, or a group admits it. `Reason` and `Detail` say what it waits for. It refuses other statements, and discovery skips it. |
 | `bootstrapped` | It is a member. |
 
-In a managed group the read preference selects the server. `LeaderReplicationGroup(ctx)` always asks the leader, which alone reports `Progress`, `Joining` and `FailuresTolerated`.
+In a managed group the read preference selects the server. `LeaderReplicationGroup(ctx)` always asks the leader, which alone reports `Progress`, `Joining`, `FailuresTolerated` and `PendingChanges`.
 
-- `Voters`, `IncomingVoters` and `Learners` are the committed members. A removed member leaves all three lists.
+```go
+group, err := client.LeaderReplicationGroup(ctx)
+if err != nil {
+	log.Fatal(err)
+}
+for _, change := range group.PendingChanges {
+	fmt.Println(change.Kind, change.MemberID, change.State)
+}
+```
+
+- `PendingChanges` lists the changes of the members that are not complete. Stop no member while one of them has another state than `waiting`. The list is empty if there is none, and nil on another member or an earlier server. Later servers can report other kinds and states. `FromConfiguration` is the `ConfigurationIndex` before the change, so you can recognize your own `AtConfiguration`.
+- `EntryVersion` and `KnownFeatures` say what the program of a member knows, `LogEntryVersion` and `LogFeatures` what its log and directory need. Compare them on every member before you go back to an old program. `Progress` has the first two of each other member, nil if it has not told this leader. All four are nil on an earlier server. [Meaning of the numbers](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#versions-of-the-members)
+- `PeerSecretDigests` has a digest of each peer secret that this member accepts, first the one that it sends. Members with the same secret show the same digest. Only a user with ADMIN on `*` gets it, otherwise it is nil. An empty list means that the member cannot read its file.
+- `Voters`, `IncomingVoters` and `Learners` are the committed members. A removed member leaves all three lists. `WantsVote` of a learner tells whether it gets a vote by itself once it has caught up. It is nil on an earlier server.
 - `Role` is `leader`, `follower`, `candidate`, `learner`, `joining`, `removed` or `fenced`. A `joining` member still copies its first directory and serves no data.
 - `Joining` lists the servers that wait to replace the member with the same ID.
 - `FailuresTolerated` is the number of voters that can fail now before writes stop.

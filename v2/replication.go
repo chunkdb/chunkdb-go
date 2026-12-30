@@ -73,6 +73,46 @@ type ReplicationGroup struct {
 	// FailuresTolerated is the number of voters that can fail now before
 	// writes stop. Only SHOW on the leader reports it.
 	FailuresTolerated *uint64
+	// PendingChanges lists the changes of the members that are not complete.
+	// Only SHOW on the leader reports it. It is empty but not nil if there is
+	// none, and nil on another member or an earlier server.
+	PendingChanges []ReplicationChange
+	// EntryVersion is the newest kind of log entry that the program of this
+	// member can store, and KnownFeatures the feature bits that it can open.
+	// LogEntryVersion and LogFeatures are what its log and directory need. A
+	// program can take over the directory if its EntryVersion is not below
+	// LogEntryVersion and its KnownFeatures have every bit of LogFeatures.
+	// Only SHOW reports them. They are nil on an earlier server.
+	EntryVersion, KnownFeatures, LogEntryVersion, LogFeatures *uint64
+	// PeerSecretDigests has a digest of each peer secret that this member
+	// accepts, first the one that it sends. Only SHOW with ADMIN on * reports
+	// them. It is empty but not nil if the member cannot read its file, and nil
+	// without that right, on a joining member or on an earlier server.
+	PeerSecretDigests []string
+}
+
+// ReplicationChange is a change of the members that is not complete.
+type ReplicationChange struct {
+	// Kind is "join" for a server that becomes a learner, "add" for a learner
+	// that gets a vote, "remove", or "replace" for a vote that moves to another
+	// member. Later servers can report other kinds.
+	Kind string
+	// State is "proposed" before the first log entry of the change is
+	// committed, "joint" while a write needs a majority of Voters and one of
+	// IncomingVoters, or "waiting" while the successor still catches up. Later
+	// servers can report other states.
+	State string
+	// MemberID and Identity name the member that the change is about, for
+	// "replace" the one that loses its vote. They can be empty for a kind that
+	// this client does not know.
+	MemberID, Identity string
+	// SuccessorID and SuccessorIdentity name the member that gets the vote of a
+	// replaced one. Otherwise they are empty.
+	SuccessorID, SuccessorIdentity string
+	// FromConfiguration is the ConfigurationIndex before the change. Compare it
+	// with the one that you gave to [AtConfiguration]. It is nil if the leader
+	// does not know it any more.
+	FromConfiguration *uint64
 }
 
 // ReplicationProgress is the leader's view of another member. AppliedIndex is
@@ -84,6 +124,10 @@ type ReplicationProgress struct {
 	Connected                  bool
 	MatchedIndex, AppliedIndex uint64
 	NeedsSnapshot              bool
+	// EntryVersion and KnownFeatures are those of the member's program, as it
+	// last reported them to this leader. They are nil if it has not, and on an
+	// earlier server, where [ReplicationGroup.EntryVersion] is nil too.
+	EntryVersion, KnownFeatures *uint64
 }
 
 // ReplicationVoter is a member of the group. Use Identity as the key: a member
@@ -93,6 +137,10 @@ type ReplicationVoter struct {
 	// Replaces is the identity of the voter whose vote this member takes, or
 	// empty.
 	Replaces string
+	// WantsVote tells of an entry in Learners whether this member gets a vote
+	// by itself once it has caught up. It is nil in the other lists and on an
+	// earlier server.
+	WantsVote *bool
 }
 
 // ReplicationPosition identifies a log entry. The zero value denotes genesis.
@@ -454,6 +502,12 @@ func parseGroupLog(command string, fields map[string]Reply, g *ReplicationGroup)
 					return err
 				}
 			}
+			if wants, ok := voter["wants_vote"]; ok {
+				if wants.Kind != ReplyBoolean {
+					return protocolErrorf(command, "invalid wants_vote in %s", key)
+				}
+				v.WantsVote = &wants.Bool
+			}
 			if !isMemberID(v.MemberID) || !validIdentity(v.Identity) || (v.Replaces != "" && !validIdentity(v.Replaces)) {
 				return protocolErrorf(command, "invalid member in %s", key)
 			}
@@ -496,6 +550,27 @@ func parseGroupLog(command string, fields map[string]Reply, g *ReplicationGroup)
 		}
 		g.FailuresTolerated = &tolerated
 	}
+	for key, dst := range map[string]**uint64{"entry_version": &g.EntryVersion, "known_features": &g.KnownFeatures,
+		"log_entry_version": &g.LogEntryVersion, "log_features": &g.LogFeatures} {
+		if *dst, err = optionalUint64(command, fields, key); err != nil {
+			return err
+		}
+	}
+	if err := parsePendingChanges(command, fields, g); err != nil {
+		return err
+	}
+	if digests, ok := fields["peer_secret_digests"]; ok {
+		if digests.Kind != ReplyArray {
+			return protocolErrorf(command, "invalid peer_secret_digests")
+		}
+		g.PeerSecretDigests = make([]string, len(digests.Array))
+		for i, digest := range digests.Array {
+			if digest.Kind != ReplyBulk {
+				return protocolErrorf(command, "invalid peer_secret_digests")
+			}
+			g.PeerSecretDigests[i] = string(digest.Bulk)
+		}
+	}
 	progress, ok := fields["progress"]
 	if !ok {
 		return nil
@@ -528,7 +603,80 @@ func parseGroupLog(command string, fields map[string]Reply, g *ReplicationGroup)
 			return protocolErrorf(command, "invalid progress flags")
 		}
 		p.Connected, p.NeedsSnapshot = member["connected"].Bool, member["needs_snapshot"].Bool
+		if p.EntryVersion, err = optionalUint64(command, member, "entry_version"); err != nil {
+			return err
+		}
+		if p.KnownFeatures, err = optionalUint64(command, member, "known_features"); err != nil {
+			return err
+		}
 		g.Progress = append(g.Progress, p)
+	}
+	return nil
+}
+
+// optionalUint64 returns nil for a field that is missing or NULL.
+func optionalUint64(command string, fields map[string]Reply, key string) (*uint64, error) {
+	if value, ok := fields[key]; !ok || value.Kind == ReplyNull {
+		return nil, nil
+	}
+	n, err := fieldUint64(command, fields, key)
+	if err != nil {
+		return nil, err
+	}
+	return &n, nil
+}
+
+func parsePendingChanges(command string, fields map[string]Reply, g *ReplicationGroup) error {
+	list, ok := fields["pending_changes"]
+	if !ok {
+		return nil
+	}
+	if list.Kind != ReplyArray {
+		return protocolErrorf(command, "invalid pending_changes")
+	}
+	g.PendingChanges = make([]ReplicationChange, len(list.Array))
+	for i, entry := range list.Array {
+		change, err := replyFields(command, entry)
+		if err != nil {
+			return err
+		}
+		c := &g.PendingChanges[i]
+		if c.Kind, err = fieldText(command, change, "kind"); err != nil {
+			return err
+		}
+		if c.State, err = fieldText(command, change, "state"); err != nil {
+			return err
+		}
+		known := c.Kind == "join" || c.Kind == "add" || c.Kind == "remove" || c.Kind == "replace"
+		if !known {
+			// It can have other fields, or these ones with another meaning.
+			for key, dst := range map[string]*string{"member_id": &c.MemberID, "identity": &c.Identity,
+				"successor_id": &c.SuccessorID, "successor_identity": &c.SuccessorIdentity} {
+				if change[key].Kind == ReplyBulk {
+					*dst = string(change[key].Bulk)
+				}
+			}
+			if n, ok := change["from_configuration"].Uint64(); ok {
+				c.FromConfiguration = &n
+			}
+			continue
+		}
+		members := map[string]*string{"member_id": &c.MemberID, "identity": &c.Identity}
+		if c.Kind == "replace" {
+			members["successor_id"], members["successor_identity"] = &c.SuccessorID, &c.SuccessorIdentity
+		}
+		for key, dst := range members {
+			if *dst, err = fieldText(command, change, key); err != nil {
+				return err
+			}
+		}
+		if !isMemberID(c.MemberID) || !validIdentity(c.Identity) ||
+			c.Kind == "replace" && (!isMemberID(c.SuccessorID) || !validIdentity(c.SuccessorIdentity)) {
+			return protocolErrorf(command, "invalid member in pending_changes")
+		}
+		if c.FromConfiguration, err = optionalUint64(command, change, "from_configuration"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
