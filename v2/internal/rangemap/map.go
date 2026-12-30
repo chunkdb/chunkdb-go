@@ -240,10 +240,10 @@ type Move struct {
 	At    int64
 }
 
-// replace returns the map after a move, with the same version, because the
+// Replace returns the map after a move, with the same version, because the
 // published map with this move has a higher one. It returns nil if the map does
 // not have the range.
-func (m *Map) replace(move Move) (*Map, error) {
+func (m *Map) Replace(move Move) (*Map, error) {
 	at := slices.IndexFunc(m.nodes, func(n node) bool { return n.axis == leafAxis && n.rng == move.Range })
 	if at < 0 {
 		return nil, nil

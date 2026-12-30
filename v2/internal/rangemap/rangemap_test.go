@@ -309,7 +309,7 @@ func TestLargestMapHasNoLimitOfDepth(t *testing.T) {
 	if pieces, err := m.Cover(BoxArea(2, Point{math.MinInt64}, Point{math.MaxInt64})); err != nil || len(pieces) != maxRanges {
 		t.Fatal(len(pieces), err)
 	}
-	_, err := m.replace(Move{Range: 4096, Axis: 1, Next: []Successor{{Range: 5000, Group: group}, {Range: 5001, Group: group}}})
+	_, err := m.Replace(Move{Range: 4096, Axis: 1, Next: []Successor{{Range: 5000, Group: group}, {Range: 5001, Group: group}}})
 	wantError(t, err, "at most 4096")
 	_, err = Decode(v.reply(changes{"nodes": slices.Concat(nodes, nodes)}))
 	wantError(t, err, "nodes needs an array")
@@ -370,7 +370,7 @@ func (v testVectors) randomMap(t *testing.T, random *rand.Rand, w world, dims in
 			last++
 			move.Next = append(move.Next, Successor{Range: last, Group: v.group(random.IntN(3))})
 		}
-		next, err := m.replace(move)
+		next, err := m.Replace(move)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -585,7 +585,7 @@ func TestTransactionUsesOneRange(t *testing.T) {
 	}
 	// A newer map does not turn the statements of an open transaction away from its owner.
 	old := v.decode(t, nil)
-	next, err := old.replace(Move{Range: 1, Next: []Successor{{Range: 2, Group: v.group(0)}}})
+	next, err := old.Replace(Move{Range: 1, Next: []Successor{{Range: 2, Group: v.group(0)}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -674,6 +674,9 @@ func TestPagesOfSeveralOwnersBecomeOnePage(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantError(t, merge.Add(0, Page[string]{}), "did not ask")
+	wantError(t, merge.Divide(0, nil), "did not ask")
+	merge.Next()
+	wantError(t, merge.Divide(0, []Area{{Dims: 4}}), "two or three dimensions")
 }
 
 func TestRandomPagesGiveEachChunkOnceAndInOrder(t *testing.T) {
@@ -729,6 +732,7 @@ func TestRandomPagesGiveEachChunkOnceAndInOrder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			parts := slices.Clone(areas)
 			for parallel := 1 + random.IntN(3); ; {
 				var asked []int
 				for range parallel {
@@ -740,7 +744,17 @@ func TestRandomPagesGiveEachChunkOnceAndInOrder(t *testing.T) {
 					break
 				}
 				for _, i := range slices.Backward(asked) {
-					if err := merge.Add(i, read(areas[i], after)); err != nil {
+					// The owner refuses, because its range was divided.
+					if low, high := parts[i], parts[i]; random.IntN(4) == 0 && low.Box.First[1] < low.Box.Last[1] {
+						low.Box.Last[1] = low.Box.First[1]
+						high.Box.First[1]++
+						if err := merge.Divide(i, []Area{low, high}); err != nil {
+							t.Fatal(err)
+						}
+						parts = append(parts, low, high)
+						continue
+					}
+					if err := merge.Add(i, read(parts[i], after)); err != nil {
 						t.Fatal(err)
 					}
 				}

@@ -3,7 +3,10 @@ package chunkdb
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,6 +47,33 @@ func (c *Client) ReadPosition() ReadPosition { return c.positions.position() }
 // seen. See [Client.ReadPosition].
 func (p *Pool) ReadPosition() ReadPosition { return p.positions.position() }
 
+// ReadPositions returns the highest position of each replication group that the
+// client has used, that of its own group first. With sharded tables give the
+// Text of all of them to [AfterPosition].
+func (c *Client) ReadPositions() []ReadPosition { return readPositions(c.positions, c.cluster) }
+
+// ReadPositions returns the positions that the clients of the pool have seen.
+// See [Client.ReadPositions].
+func (p *Pool) ReadPositions() []ReadPosition { return readPositions(p.positions, p.cluster) }
+
+func readPositions(own *positionState, cluster *clusterState) []ReadPosition {
+	states := []*positionState{own}
+	if cluster != nil {
+		cluster.mu.Lock()
+		for _, id := range slices.Sorted(maps.Keys(cluster.groups)) {
+			states = append(states, cluster.groups[id].positions)
+		}
+		cluster.mu.Unlock()
+	}
+	var positions []ReadPosition
+	for _, state := range states {
+		if position := state.position(); position.Text != "" {
+			positions = append(positions, position)
+		}
+	}
+	return positions
+}
+
 type requirementKey struct{}
 
 // routeKey holds the [ReadPreference] chosen for one read. The state of the
@@ -57,7 +87,10 @@ func withRoute(ctx context.Context, route ReadPreference) context.Context {
 // readRequirement is what a member must have before it runs a statement.
 type readRequirement struct {
 	position string
-	latest   bool
+	// positions holds what the caller asked for, at most one for each group.
+	// [Client.requirement] chooses position from them.
+	positions []string
+	latest    bool
 	// raw is an AFTER prefix that the caller wrote before the statement.
 	raw string
 	// session marks the position that the client keeps by itself.
@@ -71,8 +104,14 @@ type readRequirement struct {
 // The position replaces the one that a client with [Options.ReadOwnWrites]
 // keeps. Writes ignore it, because the leader that runs them has every write
 // of the group. The server must report read_positions.
-func AfterPosition(ctx context.Context, position string) context.Context {
-	return context.WithValue(ctx, requirementKey{}, readRequirement{position: position})
+//
+// For sharded tables give one position for each group, as
+// [Client.ReadPositions] returns them. A read in a group of the cluster without
+// a position here runs as with [AfterLatest], because a chunk can have moved
+// there since.
+func AfterPosition(ctx context.Context, position string, others ...string) context.Context {
+	positions := slices.DeleteFunc(append([]string{position}, others...), func(text string) bool { return text == "" })
+	return context.WithValue(ctx, requirementKey{}, readRequirement{positions: positions})
 }
 
 // AfterLatest makes the reads and transactions of ctx see every write that was
@@ -207,10 +246,50 @@ func resolvePositionWait(wait, commandTimeout time.Duration) (time.Duration, err
 // requirement returns what the reads of ctx need: what the caller asked for,
 // or else the position that the client keeps.
 func (c *Client) requirement(ctx context.Context) readRequirement {
-	if asked, _ := ctx.Value(requirementKey{}).(readRequirement); asked != (readRequirement{}) {
+	asked, _ := ctx.Value(requirementKey{}).(readRequirement)
+	if len(asked.positions) != 0 {
+		return c.requiredPosition(asked.positions)
+	}
+	if !asked.empty() {
 		return asked
 	}
 	return c.positions.requirement()
+}
+
+func (r readRequirement) empty() bool {
+	return r.position == "" && len(r.positions) == 0 && !r.latest && r.raw == ""
+}
+
+// requiredPosition returns the position of the client's group. The server
+// refuses one of a foreign group.
+func (c *Client) requiredPosition(positions []string) readRequirement {
+	need := readRequirement{position: positions[0]}
+	if c.opts.group == nil {
+		return need
+	}
+	cluster := c.cluster
+	if c.root != nil {
+		cluster = c.root.cluster
+	}
+	own := c.opts.group.groupID()
+	for _, position := range positions {
+		if group := positionGroup(position); group != "" && group == own {
+			return readRequirement{position: position}
+		} else if group != "" && cluster != nil && own != "" && cluster.knows(group) {
+			need = readRequirement{latest: true}
+		}
+	}
+	return need
+}
+
+// positionGroup returns the group that a position names, or nothing if this
+// client does not know its form.
+func positionGroup(position string) string {
+	fields := strings.Split(position, ":")
+	if len(fields) < 2 || fields[0] != "1" || !validIdentity(fields[1]) {
+		return ""
+	}
+	return fields[1]
 }
 
 // takesRequirement reports the statements that wait for a position. A probe of
@@ -307,7 +386,7 @@ func repeatRead[T any](ctx context.Context, s session, fn func(context.Context) 
 		return fn(ctx)
 	}
 	route, routed := c.readRoute(ctx), ctx
-	if c.requirement(ctx) != (readRequirement{}) {
+	if !c.requirement(ctx).empty() {
 		routed = withRoute(ctx, route)
 	}
 	value, err := fn(routed)

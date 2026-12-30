@@ -375,6 +375,43 @@ func ExampleConnect_managedGroup() {
 	fmt.Println(group.MemberID, group.Role, group.Term, block)
 }
 
+// The table is divided between the groups of a cluster.
+func ExampleClient_RangeMap() {
+	ctx, client, close := documentationClient()
+	defer close()
+	ranges, err := client.RangeMap(ctx, "world_go")
+	if err != nil || ranges == nil {
+		log.Fatal("not sharded: ", err)
+	}
+	for _, r := range ranges.Ranges {
+		page, err := client.ScanChunksWithOptions(ctx, "world_go", chunkdb.ScanOptions{Range: r.ID, Limit: 100})
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("range", r.ID, "epoch", page.Epoch, "chunks", len(page.Chunks))
+	}
+}
+
+// Without AllowSplit the client refuses a write over several ranges.
+func ExampleClient_DeleteArea_split() {
+	ctx, client, close := documentationClient()
+	defer close()
+	// The client divides the area between the groups and merges their replies.
+	chunks, err := client.GetArea(ctx, "world_go", -8, -8, 7, 7)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("chunks:", len(chunks))
+
+	// One write over several ranges is one commit for each of them.
+	selector := chunkdb.ChunkSelector{Area: &chunkdb.Area{CX0: -8, CY0: -8, CX1: 7, CY1: 7}}
+	result, err := client.DeleteArea(ctx, "world_go", selector, chunkdb.AreaWriteOptions{AllowSplit: true})
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("deleted blocks:", result.Blocks)
+}
+
 // ExampleConnectPool is checked against docs/CONNECTIONS.md by the integration runner.
 func ExampleConnectPool() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

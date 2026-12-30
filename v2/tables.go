@@ -42,7 +42,8 @@ func isStaleInvalidArgument(err error) bool {
 	switch reason {
 	case followerReason, "no_index", "index_unavailable", "index_candidate_limit",
 		"feature_disabled", ReasonIDReused, ReasonIDResultTooLarge, ReasonIncompatibleColumns,
-		ReasonPositionGroup, ReasonPositionVersion, ReasonPositionUnknown, "position_invalid":
+		ReasonPositionGroup, ReasonPositionVersion, ReasonPositionUnknown, "position_invalid",
+		ReasonRangeMoved, ReasonRangeNotHere, ReasonCrossRange, ReasonRangeRequired:
 		return false
 	default:
 		return !terminalErrorReply(typed.Command, typed.ServerCode, reason, keyed)
@@ -218,7 +219,7 @@ func withMemberSchema[T any](ctx context.Context, s session, table string, fn fu
 		return value, err
 	}
 	// The same schema again would fail the same way.
-	if schema.Epoch == used.Epoch && schema.Version == used.Version {
+	if schema.Epoch == used.Epoch && schema.Version == used.Version && schema.ID == used.ID && schema.DefinitionKey == used.DefinitionKey {
 		return value, stale.err
 	}
 	value, err = fn(ctx, schema)
@@ -354,6 +355,9 @@ func (c *Client) keepSchema(table string, generation uint64, reply Reply, err er
 	var schema *Schema
 	if err == nil {
 		schema, err = parseSchema(reply)
+	}
+	if err == nil && c.cluster != nil {
+		c.cluster.describe(table, schema)
 	}
 	c.schemaMu.Lock()
 	state := c.schemaFetches[table]
@@ -816,8 +820,18 @@ type Schema struct {
 	Table string
 	// Epoch identifies the table lifetime. Revision is its completed commit
 	// frontier, or nil when a read-only open cannot establish that frontier.
+	// A sharded table has both for each range only, so here they are empty.
 	Epoch    string
 	Revision *uint64
+	// Map is the range map of a sharded table, see [Client.RangeMap]. It is
+	// empty for every other table, as the next three fields are.
+	Map string
+	// ID identifies a sharded table in all groups of the cluster.
+	ID string
+	// Definition counts the changes of its definition, and DefinitionKey is
+	// equal in groups that have the same one.
+	Definition    uint64
+	DefinitionKey string
 	// Dims is the number of coordinate axes.
 	Dims int
 	// ChunkColumns describe rows attached to chunks.
@@ -964,17 +978,38 @@ func parseSchema(reply Reply) (*Schema, error) {
 		return bad("version")
 	}
 
-	for _, key := range []string{"epoch", "revision", "dims", "chunk_columns", "checks", "indexes", "fenced"} {
+	for _, key := range []string{"epoch", "revision", "map", "id", "definition", "definition_key", "dims", "chunk_columns", "checks", "indexes", "fenced"} {
 		value, exists := reply.Lookup(key)
 		if !exists {
 			continue
 		}
 		switch key {
 		case "epoch":
+			// A sharded table has one for each range.
+			if rangeMap, _ := reply.Lookup("map"); value.Kind == ReplyNull && rangeMap.Kind == ReplyBulk {
+				break
+			}
 			if value.Kind != ReplyBulk || !wire.ValidEpoch(string(value.Bulk)) {
 				return bad(key)
 			}
 			schema.Epoch = string(value.Bulk)
+		case "map", "id", "definition_key":
+			if value.Kind == ReplyNull {
+				break
+			}
+			if value.Kind != ReplyBulk {
+				return bad(key)
+			}
+			*map[string]*string{"map": &schema.Map, "id": &schema.ID, "definition_key": &schema.DefinitionKey}[key] = string(value.Bulk)
+		case "definition":
+			if value.Kind == ReplyNull {
+				break
+			}
+			n, valid := value.Uint64()
+			if !valid {
+				return bad(key)
+			}
+			schema.Definition = n
 		case "revision":
 			if value.Kind == ReplyNull {
 				break

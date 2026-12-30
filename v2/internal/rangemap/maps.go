@@ -3,6 +3,7 @@ package rangemap
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -72,7 +73,7 @@ func (s *Maps) Moved(name string, move Move) (Change, error) {
 	if known == nil {
 		return Change{}, nil
 	}
-	next, err := known.replace(move)
+	next, err := known.Replace(move)
 	if next == nil || err != nil {
 		return Change{}, err
 	}
@@ -96,6 +97,20 @@ func (s *Maps) Table(table string) *Map {
 		}
 	}
 	return found
+}
+
+// Named returns the known map with this name, or nil.
+func (s *Maps) Named(name string) *Map {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maps[name]
+}
+
+// All returns the known maps.
+func (s *Maps) All() []*Map {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Collect(maps.Values(s.maps))
 }
 
 func difference(old, m *Map) (Change, error) {

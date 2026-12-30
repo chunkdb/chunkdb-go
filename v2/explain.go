@@ -182,7 +182,8 @@ func ReadAggregateByChunk(table string, selector ChunkSelector, where *Condition
 // its access path is not an error: see [ReadPlan.Refused].
 //
 // The plan describes the moment of the call. An index can appear, disappear
-// or lag behind before the read runs.
+// or lag behind before the read runs. For a read over several ranges of a
+// sharded table it describes the first one, and the others can differ.
 func (c *Client) Explain(ctx context.Context, read ReadSpec) (ReadPlan, error) {
 	return explain(ctx, c, read)
 }
@@ -210,7 +211,7 @@ var errExplained = errors.New("the read was explained")
 // sends them behind EXPLAIN.
 type explainSession struct {
 	session
-	plan ReadPlan
+	plan *ReadPlan
 }
 
 func (e *explainSession) call(ctx context.Context, statement string, params [][]byte, _ ...areaReplyOptions) (Reply, error) {
@@ -218,7 +219,7 @@ func (e *explainSession) call(ctx context.Context, statement string, params [][]
 	if err != nil {
 		return Reply{}, err
 	}
-	if e.plan, err = decodeReadPlan(reply); err != nil {
+	if *e.plan, err = decodeReadPlan(reply); err != nil {
 		return Reply{}, err
 	}
 	return Reply{}, errExplained
@@ -247,11 +248,11 @@ func explain(ctx context.Context, s session, read ReadSpec) (ReadPlan, error) {
 	if err := requireFeature(info, explainCommand, featureExplain); err != nil {
 		return ReadPlan{}, err
 	}
-	e := &explainSession{session: s}
+	e := &explainSession{session: s, plan: new(ReadPlan)}
 	if err := read.run(ctx, e); !errors.Is(err, errExplained) {
 		return ReadPlan{}, err
 	}
-	return e.plan, nil
+	return *e.plan, nil
 }
 
 func decodeReadPlan(reply Reply) (ReadPlan, error) {
