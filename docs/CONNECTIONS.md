@@ -86,9 +86,11 @@ With MONITOR or ADMIN on `*`, call `client.ShowReplicationGroup(ctx)` or its poo
 
 With ADMIN on `*`, `AddReplicationGroupMember(ctx, id)` and `RemoveReplicationGroupMember(ctx, id)` give a learner a vote and remove a voter on the leader. After `OUTCOME_UNKNOWN`, check the committed members on the serving leader before another change. A removed member cannot return, and a later change of it is refused with the reason `unknown_member`.
 
-For peer access, configure a direct client with verified TLS, a peer user and channel binding. Set `ReplicationPeerOptions` to the group ID, the genesis, the member ID, identity and endpoint of the sender, and the identity of the receiver, all as `ShowReplicationGroup` reports them. Set `AdmittedIndex` for a sender that joined after the bootstrap, and `Learner` for one without a vote. `client.OpenReplicationPeer` verifies the receiver and opens a separate session that you must close. A sender that the group has removed gets `AUTH_FAILED` with the reason `member_removed`.
+For peer access, configure a direct client with verified TLS and channel binding. `client.OpenReplicationPeer` opens a separate session that you must close. It does not use the user of the client: the members of a group log in as `chunkdb.peer`, a reserved name that is no user, with one secret for the whole group. Set `Secret` in `ReplicationPeerOptions` to the first line of the file that `--replication-peer-secret-file` names on the server. The secret gives access to all data of the group, so keep it as safe as the data.
 
-`peer.Do(ctx, statement, params...)` sends one [peer statement](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#peer-sessions) on that session and returns the raw reply. Read all fragments of a snapshot on one session. After a disconnect, open a new peer.
+Also set the group ID, the genesis, the member ID, identity and endpoint of the sender, and the identity of the receiver, all as `ShowReplicationGroup` reports them. Set `AdmittedIndex` for a sender that joined after the bootstrap, and `Learner` for one without a vote. The client verifies the receiver. A sender that the group has removed gets `AUTH_FAILED` with the reason `member_removed`.
+
+`peer.Do(ctx, statement, params...)` sends one [peer statement](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#peer-sessions) on that session and returns the raw reply. The session has no rights and runs only these statements and `PING`. Read all fragments of a snapshot on one session. After a disconnect, open a new peer.
 
 ## Connect to several addresses
 

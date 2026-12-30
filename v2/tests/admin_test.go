@@ -675,7 +675,7 @@ func TestShowStatusArchiveWire(t *testing.T) {
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			archive := testfixture.RespMap("mode", testfixture.RespBulk(tc.mode),
-				"last_seal_ms", testfixture.RespInt(123), "error", tc.errorWire,
+				"last_seal_ms", testfixture.RespInt(123), "last_txn", "(18446744073709551614\r\n", "error", tc.errorWire,
 				"staged_bytes", "(18446744073709551615\r\n",
 				"tables", testfixture.RespArray(testfixture.RespMap("name", testfixture.RespBulk("world"), "revision", testfixture.RespInt(9), "time_bound_ms", ":120\r\n")))
 			status := testfixture.RespMap("version", testfixture.RespBulk("2.0.0"), "uptime_ms", testfixture.RespInt(200),
@@ -690,7 +690,7 @@ func TestShowStatusArchiveWire(t *testing.T) {
 			if tc.passError != "" {
 				passError = &tc.passError
 			}
-			want := &ArchiveStatus{Mode: tc.mode, LastSealMS: 123, Error: passError, StagedBytes: math.MaxUint64,
+			want := &ArchiveStatus{Mode: tc.mode, LastSealMS: 123, LastTxn: math.MaxUint64 - 1, Error: passError, StagedBytes: math.MaxUint64,
 				Tables: []ArchiveTableStatus{{Name: "world", Revision: 9, TimeBoundMS: 120}}}
 			if err != nil || !reflect.DeepEqual(got.Archive, want) {
 				t.Fatal(got.Archive, err)

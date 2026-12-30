@@ -41,7 +41,7 @@ func isStaleInvalidArgument(err error) bool {
 	}
 	switch reason {
 	case followerReason, "no_index", "index_unavailable", "index_candidate_limit",
-		"feature_disabled", "archive_enabled", ReasonIDReused, ReasonIDResultTooLarge:
+		"feature_disabled", ReasonIDReused, ReasonIDResultTooLarge:
 		return false
 	default:
 		return !terminalErrorReply(typed.Command, typed.ServerCode, reason, keyed)
