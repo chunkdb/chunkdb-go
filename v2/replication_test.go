@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/chunkdb/chunkdb-go/v2/internal/fakeserver"
 	"github.com/chunkdb/chunkdb-go/v2/internal/testfixture"
@@ -273,6 +274,61 @@ func TestReplicationGroupReport(t *testing.T) {
 	} {
 		if _, err := parse(bad...); !errors.Is(err, ErrProtocol) {
 			t.Fatal(name, err)
+		}
+	}
+}
+
+// The replies have the form that a server of this version sends.
+func TestReplicationCopy(t *testing.T) {
+	bulk, number, list, null := testfixture.RespBulk, testfixture.RespInt, testfixture.RespArray, testfixture.RespNull
+	copied := func(extra ...string) string {
+		return testfixture.RespMap(append([]string{"state", bulk("copying"), "bytes", number(734003200), "total_bytes", number(2147483648),
+			"files", number(812), "total_files", number(2400), "failed_tries", number(1), "idle_ms", number(140)}, extra...)...)
+	}
+	const waiting = "%7\r\n$5\r\nstate\r\n$7\r\nwaiting\r\n$5\r\nbytes\r\n:0\r\n$11\r\ntotal_bytes\r\n_\r\n$5\r\nfiles\r\n:0\r\n" +
+		"$11\r\ntotal_files\r\n_\r\n$12\r\nfailed_tries\r\n:0\r\n$7\r\nidle_ms\r\n:0\r\n"
+	parse := func(own, member []string) (ReplicationGroup, error) {
+		entry := testfixture.RespMap(append([]string{"member_id", bulk("db-1"), "identity", bulk(strings.Repeat("d", 32)), "connected", testfixture.RespBool(true),
+			"matched_index", number(0), "applied_index", number(0), "needs_snapshot", testfixture.RespBool(true)}, member...)...)
+		return parseReplicationGroup(showGroup, fakeserver.ReadOne(t, groupReply("bootstrapped",
+			append([]string{"term", number(1), "voters", list(groupVoter("receiver", "c")), "progress", list(entry)}, own...)...)))
+	}
+	bytes, files := uint64(2147483648), uint64(2400)
+	running := &ReplicationCopy{State: "copying", Bytes: 734003200, TotalBytes: &bytes, Files: 812, TotalFiles: &files, FailedTries: 1, Idle: 140 * time.Millisecond}
+	for name, test := range map[string]struct {
+		field    []string
+		copy     *ReplicationCopy
+		reported bool
+	}{
+		"earlier server": {},
+		"no copy":        {[]string{"copy", null}, nil, true},
+		"waiting":        {[]string{"copy", waiting}, &ReplicationCopy{State: "waiting"}, true},
+		"running":        {[]string{"copy", copied("later", list())}, running, true},
+		"later state": {[]string{"copy", strings.Replace(copied(), "copying", "resting", 1)},
+			&ReplicationCopy{State: "resting", Bytes: 734003200, TotalBytes: &bytes, Files: 812, TotalFiles: &files, FailedTries: 1, Idle: 140 * time.Millisecond}, true},
+	} {
+		g, err := parse(test.field, nil)
+		if err != nil || !reflect.DeepEqual(g.Copy, test.copy) || g.CopyReported != test.reported || g.Progress[0].Copy != nil || g.Progress[0].CopyReported {
+			t.Errorf("%s: %+v %v", name, g, err)
+		}
+		g, err = parse(nil, test.field)
+		if err != nil || !reflect.DeepEqual(g.Progress[0].Copy, test.copy) || g.Progress[0].CopyReported != test.reported || g.Copy != nil || g.CopyReported {
+			t.Errorf("%s in progress: %+v %v", name, g, err)
+		}
+	}
+	g, err := parse([]string{"copy", strings.Replace(copied(), ":140\r\n", "(18446744073709551615\r\n", 1)}, nil)
+	if err != nil || g.Copy.Idle < 200*365*24*time.Hour {
+		t.Error(g.Copy, err)
+	}
+	for name, bad := range map[string]string{
+		"text": bulk("copying"), "list": list(), "no state": strings.Replace(copied(), "state", "stage", 1),
+		"negative bytes": strings.Replace(copied(), ":734003200", ":-1", 1), "no idle time": strings.Replace(copied(), "idle_ms", "idle_us", 1),
+		"total as text": strings.Replace(copied(), number(2400), bulk("2400"), 1),
+	} {
+		for _, fields := range [][2][]string{{{"copy", bad}, nil}, {nil, {"copy", bad}}} {
+			if _, err := parse(fields[0], fields[1]); !errors.Is(err, ErrProtocol) {
+				t.Error(name, err)
+			}
 		}
 	}
 }
