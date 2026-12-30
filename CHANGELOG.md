@@ -15,6 +15,8 @@ Version 2 works with chunkdb 2.x servers only. The "Breaking" section lists what
 
 ### Added
 - `SubscribeArea` on clients and pools loads the chunks of an area and returns the later changes, without a gap or a repeated change. The area can move, the cache has a memory bound, and the subscription loads the area again after a resync, a new epoch or schema, or a connection to another server (chunkdb/chunkdb#491).
+- Keep only the chunks of a round area inside a box with `Within` in `Around`, `Around3D`, `AreaPageOptions` and `AreaPageOptions3D`. It works in area pages, scans, aggregates, area writes, copies, `CheckTable` and `Explain`. The server must report `area_within` (chunkdb/chunkdb#490).
+- Continue an area page or a block page after a cursor outside the selection, so that one cursor can continue several areas. The client refused such a cursor before. The server must report `area_within` (chunkdb/chunkdb#490).
 - Report how a read by value, range or area, a scan or an aggregate will find its blocks with `Explain` on Client, Pool and Tx. It returns a typed `ReadPlan` and needs a server with `explain` (chunkdb/chunkdb#493).
 - Update and delete blocks over an area, a ball of chunks or a block range with `SetArea` and `DeleteArea`, and replace several chunks together with `SetChunks`, each with its own version guard. All three also run in transactions.
 - Copy the blocks of an area to another position or table with `CopyArea`, and move them inside a table with `MoveArea`, on clients, pools and transactions. The server must report `area_copy`. `ReasonIncompatibleColumns` names a copy between tables whose columns do not pair (chunkdb/chunkdb#492).

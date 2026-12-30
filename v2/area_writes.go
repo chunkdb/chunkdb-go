@@ -136,6 +136,9 @@ func writeArea(ctx context.Context, s session, verb, table string, selector Chun
 		if err := requireFeature(info, command, featureAreaWrites); err != nil {
 			return Reply{}, err
 		}
+		if err := selector.supported(ctx, s, command); err != nil {
+			return Reply{}, err
+		}
 		var params [][]byte
 		if len(args) != 0 {
 			if params, err = encodeArgs(command, schema, args); err != nil {

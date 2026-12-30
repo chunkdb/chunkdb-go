@@ -38,6 +38,7 @@ var documentationExampleNames = map[string]bool{
 	"ExampleClient_SetBlock_requestID": true,
 	"ExampleClient_GetBlocksWhere":     true,
 	"ExampleClient_GetChunk":           true,
+	"ExampleClient_GetAreaAroundPage":  true,
 	"ExampleClient_Transaction":        true,
 	"ExampleClient_Watch":              true,
 	"ExampleClient_SubscribeArea":      true,
@@ -132,6 +133,9 @@ func TestIntegrationDocumentationExamples(t *testing.T) {
 				t.Logf("server: %s; protocol: %d", client.ServerInfo().ServerVersion, client.ServerInfo().Protocol)
 				if name == "ExampleClient_SetBlock_requestID" && !client.ServerInfo().Supports("request_ids") {
 					t.Skip("the server has no request IDs")
+				}
+				if name == "ExampleClient_GetAreaAroundPage" && !client.ServerInfo().Supports("area_within") {
+					t.Skip("the server does not report area_within")
 				}
 				if err := client.CreateTable(ctx, "world_go", chunkdb.TableSpec{
 					Columns:    []chunkdb.ColumnDef{{Name: "tile", Type: chunkdb.TypeUint(8)}, {Name: "label", Type: chunkdb.TypeText(16)}},
