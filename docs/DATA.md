@@ -303,6 +303,31 @@ fmt.Println(result.Chunks, result.Blocks, len(result.Rows))
 
 See the server's [area writes](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/area-writes.md) for expressions and limits.
 
+## Copy or move an area
+
+`CopyArea` places the blocks of a selection at another position, in the same table or in another one. `MoveArea` does the same inside one table and removes the blocks from their old place. Each call is one commit.
+
+```go
+result, err := client.CopyArea(ctx, "plans", "world_go",
+	chunkdb.ChunkSelector{Blocks: &chunkdb.BlockRange{X0: 0, Y0: 0, X1: 9, Y1: 4}},
+	chunkdb.BlockPoint3D{X: -5, Y: 30},
+	chunkdb.AreaCopyOptions{Where: chunkdb.Where("tile > $1", chunkdb.Arg{Column: "tile", Value: 0})})
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println(result.Chunks, result.Blocks)
+```
+
+- The position is the block that receives the lowest corner of the selection. Leave `Z` zero with a two-dimensional selection.
+- An absent block of the selection leaves its target position alone. Set `ClearAbsent` to delete the block there.
+- `Where` reads the source table, and its parameters take the types of the source columns. A block that it refuses is not copied, and `MoveArea` leaves it in place.
+- Columns pair by name. If the target lacks a column of the source or has it with another type, `chunkdb.IsReason(err, chunkdb.ReasonIncompatibleColumns)` is true.
+- The counts, `Versions` and `Rows` describe the target table.
+- These calls need the `area_copy` capability. The selection must fit `Limits.MaxAreaChunks`, and the changed chunks of the target `Limits.TxnMaxWrittenChunks`.
+- If a table is dropped or replaced meanwhile, you get a `ConflictError` and nothing changes. Run the call again.
+
+See the server's [copy and move areas](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/chunks/copy-area.md) for the rules and limits.
+
 ## Aggregates
 
 ```go

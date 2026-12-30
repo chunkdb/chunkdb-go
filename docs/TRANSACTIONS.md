@@ -115,6 +115,7 @@ Stop using `Tx` when its callback returns.
 `Pool` also provides the 2D and 3D `RETURNING` methods.
 `Tx.ScanChunksWithOptions` and `Tx.ScanChunks3DWithOptions` page through a `TxReadOnly()` snapshot. Leave `Since` unset. For a filtered scan, pass the returned `After` while `More` is true, including when the page is empty.
 `Tx.SetArea`, `Tx.DeleteArea` and `Tx.SetChunks` stage [writes over many chunks](DATA.md#write-an-area). Their counts and rows describe the staged change.
+`Tx.CopyArea` and `Tx.MoveArea` stage [copies and moves of areas](DATA.md#copy-or-move-an-area). COMMIT depends on every chunk that they read or could write.
 `Tx` omits `IfVersion`. COMMIT performs the dependency checks.
 Server limits bound duration, write size, and retained history.
 See [Transactions](https://github.com/chunkdb/chunkdb/blob/main/docs/TRANSACTIONS.md) for those limits and guarantees.

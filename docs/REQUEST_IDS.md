@@ -52,7 +52,7 @@ Repeats need a direct address or a [managed group](CONNECTIONS.md#managed-replic
 
 Pass `TxID` to `Transaction` to give the whole transaction one ID. Writes inside it take none. To repeat it, call `Transaction` again with the same ID and a function that sends the same statements in the same order.
 With `TxIDRetries(n)` the client looks up a COMMIT with an unknown outcome. If the transaction applied, you get its result. Otherwise the function runs again under the same ID and reads current data, so keep external effects outside it.
-`SetArea`, `DeleteArea` and `SetChunks` take no ID of their own. Run them in a transaction with `TxID`.
+`SetArea`, `DeleteArea`, `CopyArea`, `MoveArea` and `SetChunks` take no ID of their own. Run them in a transaction with `TxID`.
 
 ## If it fails
 
