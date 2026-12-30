@@ -705,38 +705,51 @@ func txBackoff(ctx context.Context, attempt int) error {
 	}
 }
 
-// runTransaction runs fn once, from BEGIN to COMMIT or ROLLBACK. A returned
-// [*ConflictError] means the transaction ended with CONFLICT and may run again.
-// The boolean reports that the error is the answer to COMMIT.
-func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, options txOptions) (CommitResult, bool, error) {
-	none := CommitResult{}
+// begin opens a transaction and returns its connection.
+func (c *Client) begin(ctx context.Context, options txOptions) (*conn, error) {
+	const command = "BEGIN"
 	established, err := c.connectionFor(ctx, options.readOnly)
 	if err != nil {
-		return none, false, err
+		return nil, err
 	}
 	if options.id != nil {
-		if err := requireFeature(established.info, "BEGIN", featureRequestIDs); err != nil {
-			return none, false, err
+		if err := requireFeature(established.info, command, featureRequestIDs); err != nil {
+			return nil, err
 		}
 	}
-	begin := "BEGIN"
+	begin := command
 	if options.readOnly {
 		begin = "BEGIN READ ONLY"
 	}
 	var params [][]byte
 	begin, params = appendTag(begin, params, options.tag)
 	begin, params = appendID(begin, params, options.id)
-	if err := checkLimits(established.info, "BEGIN", begin, params); err != nil {
-		return none, false, err
-	}
-	reply, err := c.execOn(ctx, established, "BEGIN", begin, params)
+	reply, err := c.execRead(ctx, established, command, begin, params)
 	if err == nil {
-		err = expectSimple(reply, "BEGIN", "OK")
+		err = expectSimple(reply, command, "OK")
+	} else if notStarted(err) {
+		return nil, err
 	}
 	if err != nil {
 		// The server may or may not have a transaction open now; dropping the
 		// connection makes sure no later request of the client runs in one.
-		_ = established.shutdown(connectionErrorf("BEGIN", err, "BEGIN failed: %s", err))
+		_ = established.shutdown(connectionErrorf(command, err, "BEGIN failed: %s", err))
+		return nil, err
+	}
+	return established, nil
+}
+
+// runTransaction runs fn once, from BEGIN to COMMIT or ROLLBACK. A returned
+// [*ConflictError] means the transaction ended with CONFLICT and may run again.
+// The boolean reports that the error is the answer to COMMIT.
+func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, options txOptions) (CommitResult, bool, error) {
+	none := CommitResult{}
+	opening := ctx
+	if !options.readOnly {
+		opening = withRoute(ctx, ReadLeader)
+	}
+	established, err := repeatRead(opening, c, func(ctx context.Context) (*conn, error) { return c.begin(ctx, options) })
+	if err != nil {
 		return none, false, err
 	}
 

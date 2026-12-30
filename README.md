@@ -62,7 +62,7 @@ if err != nil {
 defer client.Close()
 ```
 
-Writes go to the serving leader. Reads default to the leader. `ReadPreferFollower` allows potentially stale reads from a follower or learner and falls back to the leader. Servers with elections disabled can serve `ReadAny` reads. A server can still fence application writes.
+Writes go to the serving leader. Reads default to the leader. `ReadPreferFollower` allows potentially stale reads from a follower or learner and falls back to the leader. Add `ReadOwnWrites: true` to [see your own writes there](docs/CONNECTIONS.md#read-your-own-writes). Servers with elections disabled can serve `ReadAny` reads. A server can still fence application writes.
 
 The client repeats a write once if the server refused it because the leader changed. It repeats a write with an unknown outcome only if the write has [an ID](docs/REQUEST_IDS.md) and you allow it. Otherwise check the data before retrying. See [ExampleConnect_managedGroup](v2/example_test.go) and [discovery and reconnect rules](docs/CONNECTIONS.md#managed-replication-groups).
 

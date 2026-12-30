@@ -148,3 +148,45 @@ func Command(statement string) string {
 	}
 	return fields[0]
 }
+
+// CutAfter splits an AFTER clause, which requires a read position, from the
+// statement behind it. The prefix is empty without such a clause. It reports
+// false for a clause that it cannot split.
+func CutAfter(statement string) (prefix string, latest bool, rest string, ok bool) {
+	rest = strings.TrimLeft(statement, " \t")
+	line := rest
+	word := func(name string) bool {
+		found, tail := takeCQLWord(strings.TrimLeft(rest, " \t"))
+		if !strings.EqualFold(found, name) {
+			return false
+		}
+		rest = tail
+		return true
+	}
+	if !word("AFTER") {
+		return "", false, statement, true
+	}
+	if latest = word("LATEST"); !latest {
+		if !word("POSITION") {
+			return "", false, "", false
+		}
+		if text := TakeToken(&rest); len(text) < 2 || text[0] != '\'' || text[len(text)-1] != '\'' {
+			return "", false, "", false
+		}
+	}
+	if word("WITHIN") {
+		rest = strings.TrimLeft(rest, " \t")
+		tail := strings.TrimLeft(rest, "0123456789")
+		if len(tail) == len(rest) {
+			return "", false, "", false
+		}
+		rest = tail
+	}
+	prefix = line[:len(line)-len(rest)]
+	rest = strings.TrimLeft(rest, " \t")
+	next, _ := takeCQLWord(rest)
+	if next == "" || strings.EqualFold(next, "AFTER") {
+		return "", false, "", false
+	}
+	return prefix, latest, rest, true
+}

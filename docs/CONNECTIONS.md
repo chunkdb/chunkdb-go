@@ -72,11 +72,81 @@ After a disconnect the next operation rediscovers the route. Reconnect waits 50 
 | Other `INVALID_ARGUMENT` reasons, including `replication_fenced` and `membership_pending` | Returned without another attempt. |
 | `OUTCOME_UNKNOWN`, or a lost connection or deadline after sending | Returned with `RetryClass` `unknown_outcome` and never repeated, unless the write has [an ID and allows repeats](REQUEST_IDS.md). The write may have applied or may still apply. |
 
+To see your own writes on a follower, [require their position](#read-your-own-writes).
+
 For `not_leader`, `Error.Metadata.LeaderID` and `LeaderEndpoint` hold the leader named by the server, or are empty. After an unknown outcome, check the data on the leader with a read-write `Transaction` or a client using `ReadLeader`. A follower can lag. `Metadata.Stage` and `Metadata.Reason` tell which step was not confirmed. While the outcome is pending, an absent write can still appear later, so repeat only a write that is safe to apply twice.
 
 `Pool.WithClient` pins reads and writes to one leader session for the callback. Transactions stay on their original socket. There a leadership refusal ends the session and returns the error to the caller. Use the transaction and watch methods for connection-bound operations. Numeric version guards, connection controls and manual promotion require a direct client.
 
 A managed watch can reconnect to the same member, recognized by its identity, using the resume rules below. If discovery selects another member, or the same name with a new disk, `Next` returns `ErrConnection` before subscribing there. Close the old watch and reopen from the last processed position. Handle a resync by rebuilding the baseline.
+
+## Read your own writes
+
+A read on a follower can be older than a write that the client has just confirmed. Set `Options.ReadOwnWrites` to exclude that. Each reply then carries a position in the log of the group. The client keeps the highest one and requires it for every read, on any member and after a change of the leader. The server must report `read_positions`.
+
+<!-- go-example: ExampleConnect_readOwnWrites -->
+```go
+client, err := chunkdb.Connect(ctx, chunkdb.Options{URI: os.Getenv("CHUNKDB_URI"), ReadOwnWrites: true})
+if err != nil {
+	log.Fatal(err)
+}
+defer client.Close()
+if _, err := client.SetBlock(ctx, "world_go", 0, 0, chunkdb.Record{"tile": 3}); err != nil {
+	log.Fatal(err)
+}
+block, err := client.GetBlock(ctx, "world_go", 0, 0)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println("own write:", block["tile"])
+
+// Give the position to another client or process.
+position := client.ReadPosition().Text
+other, err := chunkdb.ConnectURI(ctx, os.Getenv("CHUNKDB_URI"))
+if err != nil {
+	log.Fatal(err)
+}
+defer other.Close()
+block, err = other.GetBlock(chunkdb.AfterPosition(ctx, position), "world_go", 0, 0)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println("other client:", block["tile"])
+
+// Ask the leader for everything acknowledged so far.
+block, err = other.GetBlock(chunkdb.AfterLatest(ctx), "world_go", 0, 0)
+if err != nil {
+	log.Fatal(err)
+}
+fmt.Println("latest:", block["tile"])
+```
+
+```output
+own write: 3
+other client: 3
+latest: 3
+```
+
+`AfterPosition` and `AfterLatest` work with every read and transaction of a `Client` or `Pool`, also without `ReadOwnWrites`. An explicit position replaces the one that the client keeps. To take over a position for all later reads, call `client.Ping(chunkdb.AfterPosition(ctx, position))` once on a client with `ReadOwnWrites`. To report positions without requiring them, set the session option `"positions": true` instead. With a pool for many users this lets you keep one position for each user. `Do` also takes an `AFTER` clause before the statement. Give it a `WITHIN` below `CommandTimeout`.
+
+The member waits for up to `Options.PositionWait`, one second by default. A change of a whole table, such as `ALTER TABLE`, holds up the reads of all tables on that member until it ends.
+
+| Case | What the client does |
+|---|---|
+| Another member is behind (`ReasonPositionTimeout`), has too many waiting reads (`ReasonReadWaitBudget`), is older or fenced | With `ReadPreferFollower` and `ReadAny` it runs the read once more on the leader. After a timeout, reads stay on the leader for five seconds. With `ReadFollower` you get the error. |
+| The leader itself is behind | You get the error. The read did not run and the connection stays open. |
+| `AfterLatest` | Always goes to the leader, whatever the read preference. If that member no longer leads, the client finds the leader and tries once more. |
+| Pool | All clients of a pool share one position. A read sees the confirmed writes of every one of them. `WithClient` stays on its session and returns the errors of that member. |
+| Transaction | The requirement goes before `BEGIN`. Statements inside read the snapshot. A `BEGIN` that a follower refuses moves to the leader before the function runs. |
+| Scan of several pages | With `ReadOwnWrites` a page is never older than the one before it. With only `AfterPosition` each page has at least that position, but a page from another member can be older than the page before. |
+| Watch, slot, area subscription, backup | They carry no position. A watch delivers every later change in order, so a write appears when that member applies it. |
+| `Ping`, `Status`, `ShowReplicationGroup` and `Metrics` | They ask about one server and wait only for an explicit requirement. |
+| Lost reply or `OUTCOME_UNKNOWN` of a write | The position of that write is unknown. The next read goes to the leader and asks for the latest state. It shows the write if it was applied by then. A pending write can still appear later. |
+| Standalone server | It reports no position, and each read sees every write before it. An explicit position gets `ReasonPositionGroup`. |
+| Server without `read_positions` | `Connect` with `ReadOwnWrites` refuses it. Discovery skips such a member. |
+| Another group, for example after a restore | Reads fail with `ReasonPositionGroup` or an identity error, because the restored data can lack your writes. Open a new client to go on with that group. |
+
+Positions are for groups with [synchronous writes](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/read-positions.md). They give no guarantee for the follower tables of a table-primary address list.
 
 ### Inspect membership and open peer sessions
 

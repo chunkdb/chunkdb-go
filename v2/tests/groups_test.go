@@ -66,6 +66,7 @@ func (g *testGroup) start(t *testing.T) {
 			if g.handle != nil && g.handle(id, conn, statement) {
 				return
 			}
+			_, _, statement, _ = routing.CutAfter(statement)
 			switch routing.Command(statement) {
 			case "DESCRIBE":
 				typ, epoch := "u8", testfixture.WatchEpoch
@@ -73,6 +74,8 @@ func (g *testGroup) start(t *testing.T) {
 					typ, epoch = "u16", promotedEpoch
 				}
 				fakeserver.WriteRaw(conn, fakeserver.FailoverSchema(epoch, typ, false, false))
+			case "SHOW COMMIT":
+				fakeserver.WriteRaw(conn, testfixture.RespNull)
 			case "BEGIN", "ROLLBACK", "UNWATCH":
 				fakeserver.WriteSimple(conn, "OK")
 			case "COMMIT":

@@ -33,6 +33,7 @@
 // Network methods take a context; an interrupted in-flight request closes its connection.
 // After a lost reply the next ordinary request reconnects without replaying the failed request.
 // Managed clients can retry a statement once after a definitive leadership refusal.
+// Set [Options.ReadOwnWrites] to see your own writes on every member of a group; [AfterPosition] and [AfterLatest] require a state for single reads.
 //
 // [Client.Transaction] reads several tables at one snapshot and publishes writes to one table together.
 // Conflict retries can repeat its callback; keep external effects outside it.
@@ -270,6 +271,18 @@ type Options struct {
 	// Zero and one both mean sequential request/reply.
 	PipelineDepth int
 
+	// ReadOwnWrites makes every read and transaction of the client see all
+	// writes that it has confirmed before, on any member of a replication group
+	// and after a change of the leader. The client keeps the highest position
+	// of its replies and requires it for each read. A pool keeps one position
+	// for all its clients. A server without read_positions is refused.
+	ReadOwnWrites bool
+	// PositionWait bounds how long a member can wait for the position that a
+	// read requires, or for the quorum that [AfterLatest] asks. Zero means one
+	// second, but at most half of CommandTimeout. It must be below
+	// CommandTimeout. With a negative value the member does not wait.
+	PositionWait time.Duration
+
 	// Table is the client's default table: the one a method uses when its
 	// table argument is "". Empty means the URI path
 	// (chunk://host:4242/terrain). Without either, table methods require
@@ -338,6 +351,7 @@ type resolvedOptions struct {
 	// channelBinding is never empty: "" resolves to ChannelBindingAuto.
 	channelBinding ChannelBinding
 	pipelineDepth  int
+	positionWait   time.Duration
 	table          string
 	// verifierIterations is the PBKDF2 iteration count of new verifiers.
 	verifierIterations int
@@ -445,6 +459,17 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 	if err != nil {
 		return resolvedOptions{}, err
 	}
+	if opts.ReadOwnWrites {
+		if value, set := session[positionsOption]; set && value != true {
+			return resolvedOptions{}, connectionErrorf("", nil, "ReadOwnWrites needs the session option positions")
+		}
+		session[positionsOption] = true
+	}
+	commandTimeout := resolveTimeout(opts.CommandTimeout)
+	positionWait, err := resolvePositionWait(opts.PositionWait, commandTimeout)
+	if err != nil {
+		return resolvedOptions{}, err
+	}
 	resolved := resolvedOptions{
 		sessionOptions: session,
 		addresses:      addresses,
@@ -459,7 +484,8 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 			otherAddresses: parsed.otherAddresses,
 		},
 		connectTimeout:     resolveTimeout(opts.ConnectTimeout),
-		commandTimeout:     resolveTimeout(opts.CommandTimeout),
+		commandTimeout:     commandTimeout,
+		positionWait:       positionWait,
 		tls:                secure,
 		tlsInsecure:        opts.TLSInsecure,
 		tlsServerName:      opts.TLSServerName,
@@ -515,6 +541,8 @@ type Client struct {
 	helloMu sync.Mutex
 	hello   *ServerInfo
 
+	positions *positionState // shared by the clients of a pool
+
 	// schemas caches DESCRIBE replies by table name.
 	schemaOps     schemaGate
 	schemaMu      sync.Mutex
@@ -534,11 +562,12 @@ func NewClient(opts Options) (*Client, error) {
 		return nil, err
 	}
 	return &Client{
-		opts:     resolved,
-		slots:    make(chan struct{}, resolved.pipelineDepth),
-		dialGate: make(chan struct{}, 1),
-		txGate:   make(chan struct{}, 1),
-		schemas:  make(map[string]*Schema),
+		opts:      resolved,
+		positions: &positionState{carry: opts.ReadOwnWrites},
+		slots:     make(chan struct{}, resolved.pipelineDepth),
+		dialGate:  make(chan struct{}, 1),
+		txGate:    make(chan struct{}, 1),
+		schemas:   make(map[string]*Schema),
 	}, nil
 }
 
@@ -719,7 +748,7 @@ func (c *Client) connectionFor(ctx context.Context, read bool) (*conn, error) {
 	target, other := &c.active, &c.reader
 	preference := ReadLeader
 	if read && c.opts.group != nil {
-		preference = c.opts.group.preference
+		preference = c.readRoute(ctx)
 		if preference != ReadLeader {
 			target, other = other, target
 		}
@@ -865,6 +894,9 @@ func (c *Client) helloOn(ctx context.Context, established *conn) error {
 	}
 	info, err := parseServerInfo(reply)
 	if err != nil {
+		return err
+	}
+	if err := c.checkPositions(info); err != nil {
 		return err
 	}
 	info.Address = established.address
@@ -1016,20 +1048,38 @@ func (d callDeadline) err() *Error {
 // hold a pipeline slot.
 func (c *Client) exec(ctx context.Context, command, statement string, params [][]byte, options ...areaReplyOptions) (Reply, error) {
 	read := c.opts.group != nil && groupRead(command)
-	run := func() (Reply, error) {
+	run := func(ctx context.Context) (Reply, error) {
 		established, err := c.connectionFor(ctx, read)
 		if err != nil {
 			return Reply{}, err
 		}
-		if err := checkLimits(established.info, command, statement, params); err != nil {
-			return Reply{}, err
-		}
-		return c.execOn(ctx, established, command, statement, params, options...)
+		return c.execRead(ctx, established, command, statement, params, options...)
+	}
+	if read {
+		return repeatRead(ctx, c, run)
 	}
 	if c.opts.group != nil && schemaConnection(ctx, c) == nil {
-		return c.followLeader(ctx, run)
+		return c.followLeader(ctx, func() (Reply, error) { return run(ctx) })
 	}
-	return run()
+	return run(ctx)
+}
+
+// execRead runs a statement behind the position that ctx or the client
+// requires. Writes and statements of a transaction require none.
+func (c *Client) execRead(ctx context.Context, established *conn, command, statement string, params [][]byte, options ...areaReplyOptions) (Reply, error) {
+	prefix, latest, err := c.afterPrefix(ctx, established, command)
+	if err != nil {
+		return Reply{}, err
+	}
+	if err := checkLimits(established.info, command, prefix+statement, params); err != nil {
+		return Reply{}, err
+	}
+	mark := c.positions.mark()
+	reply, err := c.execAfter(ctx, established, prefix, command, statement, params, options...)
+	if err == nil && latest {
+		c.positions.settle(mark)
+	}
+	return reply, err
 }
 
 // checkLimits refuses a statement the server's HELLO limits do not admit.
@@ -1048,13 +1098,17 @@ func checkLimits(info *ServerInfo, command, statement string, params [][]byte) e
 }
 
 func (c *Client) execOn(ctx context.Context, established *conn, command, statement string, params [][]byte, options ...areaReplyOptions) (Reply, error) {
+	return c.execAfter(ctx, established, "", command, statement, params, options...)
+}
+
+func (c *Client) execAfter(ctx context.Context, established *conn, prefix, command, statement string, params [][]byte, options ...areaReplyOptions) (Reply, error) {
 	if command == "BACKUP" {
 		fields := strings.Fields(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(statement), ";")))
 		if len(fields) > 1 && strings.EqualFold(fields[1], "STREAM") {
 			return Reply{}, requestErrorf(command, "use BackupStream for streaming replies")
 		}
 	}
-	frame, err := wire.EncodeRequest(command, statement, params)
+	frame, err := wire.EncodeRequest(command, prefix+statement, params)
 	if err != nil {
 		return Reply{}, frameError(err)
 	}
@@ -1079,9 +1133,17 @@ func (c *Client) execOn(ctx context.Context, established *conn, command, stateme
 		}
 	}()
 
+	write := mayApply(command, established.inTransaction.Load()) && !groupRead(command)
+	mark := c.positions.mark()
 	reply, err := established.roundTrip(deadline, frame, limits)
+	if write && (outcomeUnknown(err) || (reply.Kind == ReplyError && reply.Code == CodeOutcomeUnknown)) {
+		c.positions.lose()
+	}
 	if err != nil {
 		return Reply{}, err
+	}
+	if write && reply.Kind != ReplyError {
+		c.positions.settle(mark)
 	}
 
 	if reply.Kind == ReplyError {
@@ -1110,8 +1172,9 @@ type pending struct {
 const selfKillCommand = "KILL CONNECTION"
 
 type result struct {
-	reply Reply
-	err   error
+	reply    Reply
+	position ReadPosition
+	err      error
 }
 
 // conn is one established socket plus the goroutine reading its responses.
@@ -1223,6 +1286,7 @@ func (cn *conn) roundTrip(deadline callDeadline, wire []byte, limits ...*wire.Ar
 			wrapped = newError(KindConnection, PhaseRequest, deadline.command, "write request: "+err.Error(), err)
 		}
 		res := cn.abandon(waiter, wrapped)
+		cn.observe(res.position)
 		return res.reply, written(res.err)
 	}
 
@@ -1231,12 +1295,14 @@ func (cn *conn) roundTrip(deadline callDeadline, wire []byte, limits ...*wire.Ar
 		if res.err != nil {
 			return Reply{}, written(res.err)
 		}
+		cn.observe(res.position)
 		return res.reply, nil
 	case <-deadline.ctx.Done():
 		// The response for this request may still arrive, and without request
 		// identifiers it cannot be skipped without desynchronizing every later
 		// response. Dropping the connection is the only safe recovery.
 		res := cn.abandon(waiter, deadline.err())
+		cn.observe(res.position)
 		return res.reply, written(res.err)
 	}
 }
@@ -1299,7 +1365,11 @@ func (cn *conn) readLoop() {
 			cn.handOffBackupStream()
 			return
 		}
-		reply, err := wire.ReadReplyLimited(cn.reader, limits)
+		attribute, reply, err := wire.ReadMessage(cn.reader, limits)
+		var position ReadPosition
+		if err == nil && attribute != nil {
+			position, err = positionOf(attribute)
+		}
 		if err != nil {
 			_ = cn.shutdown(cn.readError(frameError(err)))
 			return
@@ -1368,7 +1438,7 @@ func (cn *conn) readLoop() {
 			}
 			continue
 		}
-		if !cn.deliverReply(reply) {
+		if !cn.deliverReply(reply, position) {
 			return
 		}
 		// The reply goes into the stream too, after the pushes of the old areas.
@@ -1432,7 +1502,7 @@ func (cn *conn) terminalError() error {
 
 // deliverReply commits the head reply and any known unexecuted outcomes
 // under the same lock used by write failure and cancellation.
-func (cn *conn) deliverReply(reply Reply) bool {
+func (cn *conn) deliverReply(reply Reply, position ReadPosition) bool {
 	cn.mu.Lock()
 	if cn.failed {
 		cn.mu.Unlock()
@@ -1466,7 +1536,7 @@ func (cn *conn) deliverReply(reply Reply) bool {
 	} else if waiter.command == "WATCH" && reply.Kind == ReplyMap {
 		cn.watchStarted = true
 	}
-	waiter.ch <- result{reply: reply}
+	waiter.ch <- result{reply: reply, position: position}
 	cn.mu.Unlock()
 	if closes || refused {
 		_ = cn.closeSocket()
@@ -1760,6 +1830,10 @@ func sessionOptions(options map[string]any) (map[string]any, error) {
 			if !ok || len(data) > maxWriteTagBytes {
 				return nil, requestErrorf("HELLO", "default_tag requires at most %d bytes", maxWriteTagBytes)
 			}
+		case positionsOption:
+			if err := checkPositionsOption(value); err != nil {
+				return nil, err
+			}
 		case "block_value_lookup":
 			if _, ok := value.(bool); !ok {
 				if data, ok := value.([]byte); !ok || len(data) != 1 || data[0] > 1 {
@@ -1896,7 +1970,7 @@ func parseHelloExtensions(reply Reply, info *ServerInfo) error {
 				if pair.Value.Kind != ReplyBulk || len(pair.Value.Bulk) > maxWriteTagBytes {
 					return bad(name)
 				}
-			case "block_value_lookup":
+			case "block_value_lookup", positionsOption:
 				if pair.Value.Kind != ReplyBoolean {
 					return bad(name)
 				}
@@ -2025,6 +2099,7 @@ type Pool struct {
 	clientOpts     Options
 	routed         bool
 	group          *groupState
+	positions      *positionState
 	maxConnections int
 	acquireTimeout time.Duration
 
@@ -2074,6 +2149,7 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 		clientOpts:     opts.Options,
 		routed:         len(resolved.addresses) != 0,
 		group:          resolved.group,
+		positions:      &positionState{carry: opts.ReadOwnWrites},
 		maxConnections: opts.MaxConnections,
 		acquireTimeout: resolveTimeout(acquireTimeout),
 		idle:           make(chan *Client, opts.MaxConnections),
@@ -2297,6 +2373,7 @@ func (p *Pool) dedicatedClient() (*Client, error) {
 		return nil, err
 	}
 	client.opts.group = p.group
+	client.positions = p.positions
 	return client, nil
 }
 

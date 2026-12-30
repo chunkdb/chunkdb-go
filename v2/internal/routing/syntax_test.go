@@ -28,3 +28,23 @@ func TestDirectOnlyReason(t *testing.T) {
 		}
 	}
 }
+
+func TestCutAfter(t *testing.T) {
+	for statement, want := range map[string][2]string{
+		"GET BLOCK 0 0 FROM t":                            {"", "GET BLOCK 0 0 FROM t"},
+		"  after latest PING":                             {"after latest", "PING"},
+		"AFTER LATEST WITHIN 5PING":                       {"AFTER LATEST WITHIN 5", "PING"},
+		"AFTER POSITION'a''b'WITHIN 20 BEGIN READ ONLY":   {"AFTER POSITION'a''b'WITHIN 20", "BEGIN READ ONLY"},
+		"AFTER\tPOSITION 'WITHIN 1 BEGIN' SHOW COMMIT $1": {"AFTER\tPOSITION 'WITHIN 1 BEGIN'", "SHOW COMMIT $1"},
+	} {
+		prefix, latest, rest, ok := CutAfter(statement)
+		if !ok || prefix != want[0] || rest != want[1] || latest != (prefix != "" && Command(prefix) == "AFTER" && len(prefix) > 6 && (prefix[6] == 'L' || prefix[6] == 'l')) {
+			t.Errorf("%s: %q %v %q %v", statement, prefix, latest, rest, ok)
+		}
+	}
+	for _, statement := range []string{"AFTER", "AFTER LATEST", "AFTER LATEST WITHIN 5", "AFTER PING", "AFTER POSITION PING", "AFTER POSITION 'x", "AFTER POSITION 'x'", "AFTER LATEST AFTER LATEST PING"} {
+		if _, _, _, ok := CutAfter(statement); ok {
+			t.Errorf("accepted %s", statement)
+		}
+	}
+}

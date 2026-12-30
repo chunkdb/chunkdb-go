@@ -223,6 +223,21 @@ const (
 	// ReasonSlotDropped: the slot was dropped. It is the Reason of SLOT_LOST
 	// when a watch opens and [ErrorMetadata.SlotReason] when it ends one.
 	ReasonSlotDropped = "slot_dropped"
+	// ReasonPositionTimeout: the member did not reach the required position in
+	// time. The statement did not run. Read from another member, or wait longer.
+	ReasonPositionTimeout = "position_timeout"
+	// ReasonReadWaitBudget: too many statements wait for a position on this
+	// member.
+	ReasonReadWaitBudget = "read_wait_budget"
+	// ReasonPositionGroup: the position belongs to another replication group
+	// than the server, for example after a restore. The server can also be in
+	// no group at all.
+	ReasonPositionGroup = "position_group"
+	// ReasonPositionVersion: the position comes from a newer server and this
+	// one does not know its form.
+	ReasonPositionVersion = "position_version"
+	// ReasonPositionUnknown: the group never committed the position.
+	ReasonPositionUnknown = "position_unknown"
 )
 
 // IsReason reports whether err is, or wraps, a server error with the given
