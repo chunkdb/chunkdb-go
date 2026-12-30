@@ -611,6 +611,7 @@ var documentationExamples = map[string]func(){
 	"ExampleClient_Migrate":              ExampleClient_Migrate,
 	"ExampleClient_Do_backup":            ExampleClient_Do_backup,
 	"ExampleClient_FlushWAL":             ExampleClient_FlushWAL,
+	"ExampleClient_GetAreaAroundPage":    ExampleClient_GetAreaAroundPage,
 }
 
 func TestDocumentationExampleProcess(t *testing.T) {
@@ -623,6 +624,23 @@ func TestDocumentationExampleProcess(t *testing.T) {
 		t.Fatal(fmt.Sprintf("unknown documentation example %q", name))
 	}
 	example()
+}
+
+// ExampleClient_GetAreaAroundPage is checked against docs/DATA.md by the integration runner.
+func ExampleClient_GetAreaAroundPage() {
+	ctx, client, close := documentationClient()
+	defer close()
+	// docs:begin ExampleClient_GetAreaAroundPage
+	for _, box := range []chunkdb.Area{{CX0: 0, CY0: -1, CX1: 0, CY1: 1}, {CX0: 1, CY0: -1, CX1: 1, CY1: 1}} {
+		page, err := client.GetAreaAroundPage(ctx, "world_go", 0, 0, 1, chunkdb.AreaPageOptions{Unpaged: true, Within: &box})
+		if err != nil {
+			log.Fatal(err)
+		}
+		for _, entry := range page.Chunks {
+			fmt.Println("chunk", entry.CX, entry.CY)
+		}
+	}
+	// docs:end ExampleClient_GetAreaAroundPage
 }
 
 // ExampleClient_SetBlock_condition is checked against docs/DATA.md by the integration runner.
