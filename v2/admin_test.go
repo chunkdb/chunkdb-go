@@ -84,11 +84,28 @@ func TestParseTableAdminReplies(t *testing.T) {
 
 	backup, err := parseBackup(fakeserver.ReadOne(t, testfixture.RespMap("tables", testfixture.RespInt(1), "files", testfixture.RespInt(2), "bytes", testfixture.RespInt(3), "cuts",
 		testfixture.RespArray(testfixture.RespMap("table", testfixture.RespBulk("a"), "epoch", testfixture.RespBulk(epoch), "revision", testfixture.RespInt(7))))))
-	if err != nil || backup.Tables != 1 || backup.Bytes != 3 || !reflect.DeepEqual(backup.Cuts, []BackupCut{{"a", Position{epoch, 7}}}) {
+	if err != nil || backup.Tables != 1 || backup.Bytes != 3 || backup.Replication != nil || !reflect.DeepEqual(backup.Cuts, []BackupCut{{"a", Position{epoch, 7}}}) {
 		t.Fatalf("%+v %v", backup, err)
 	}
 	if _, err := parseBackup(mapReply("tables", intReply(1), "files", intReply(2), "bytes", intReply(3))); !errors.Is(err, ErrProtocol) {
 		t.Fatal(err)
+	}
+
+	member := []string{"group_id", testfixture.RespBulk(epoch), "member_id", testfixture.RespBulk("db-1"), "term", testfixture.RespInt(4), "index", testfixture.RespInt(12)}
+	for i := -2; i < len(member); i += 2 {
+		fields := slices.Clone(member)
+		if i >= 0 {
+			fields = slices.Delete(fields, i, i+2)
+		}
+		backup, err := parseBackup(fakeserver.ReadOne(t, testfixture.RespMap("tables", testfixture.RespInt(0), "files", testfixture.RespInt(2), "bytes", testfixture.RespInt(3),
+			"cuts", testfixture.RespArray(), "replication", testfixture.RespMap(fields...))))
+		if i >= 0 {
+			if !errors.Is(err, ErrProtocol) {
+				t.Fatal("accepted a backup position without", member[i], err)
+			}
+		} else if err != nil || !reflect.DeepEqual(backup.Replication, &BackupReplication{epoch, "db-1", ReplicationPosition{4, 12}}) {
+			t.Fatalf("%+v %v", backup, err)
+		}
 	}
 
 	restore, err := parseRestore(fakeserver.ReadOne(t, testfixture.RespMap("table", testfixture.RespBulk("a2"), "epoch", testfixture.RespBulk(epoch), "parent_epoch", testfixture.RespBulk(epoch),

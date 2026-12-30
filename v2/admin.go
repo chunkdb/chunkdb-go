@@ -494,6 +494,17 @@ type BackupResult struct {
 	Cuts                 []BackupCut
 	// Skipped lists chunks omitted by BACKUP TO ... SKIP DAMAGED.
 	Skipped []SkippedChunk
+	// Replication is the log position of the backup on a member of a
+	// replication group, and nil elsewhere. [Client.BackupStream] does not
+	// report it.
+	Replication *BackupReplication
+}
+
+// BackupReplication names the member that made a backup and the last log entry
+// that the backup holds.
+type BackupReplication struct {
+	GroupID, MemberID string
+	Position          ReplicationPosition
 }
 
 func parseBackup(reply Reply) (BackupResult, error) {
@@ -545,6 +556,26 @@ func parseBackup(reply Reply) (BackupResult, error) {
 			}
 			result.Skipped = append(result.Skipped, SkippedChunk{Table: string(table.Bulk), ChunkDamage: damage})
 		}
+	}
+	if replication, exists := fields["replication"]; exists {
+		member, err := replyFields(command, replication)
+		if err != nil {
+			return BackupResult{}, err
+		}
+		var origin BackupReplication
+		if origin.GroupID, err = fieldText(command, member, "group_id"); err != nil {
+			return BackupResult{}, err
+		}
+		if origin.MemberID, err = fieldText(command, member, "member_id"); err != nil {
+			return BackupResult{}, err
+		}
+		if origin.Position.Term, err = fieldUint64(command, member, "term"); err != nil {
+			return BackupResult{}, err
+		}
+		if origin.Position.Index, err = fieldUint64(command, member, "index"); err != nil {
+			return BackupResult{}, err
+		}
+		result.Replication = &origin
 	}
 	return result, nil
 }

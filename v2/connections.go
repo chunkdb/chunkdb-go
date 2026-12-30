@@ -296,7 +296,7 @@ type ServerInfo struct {
 	ReadOnly bool
 	// ReplicationGroup is the group membership and election state at login.
 	// It is nil on a standalone server. Use [Client.ShowReplicationGroup]
-	// for the roster and log positions.
+	// for the members and log positions.
 	ReplicationGroup *ReplicationGroup
 
 	// Protocol is the protocol version, always 3.

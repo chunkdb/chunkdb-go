@@ -1986,10 +1986,10 @@ func (w *Watch) reattach(ctx context.Context, position Position) (err error) {
 	if err != nil {
 		return err
 	}
-	if w.client.opts.group != nil && cn.info.ReplicationGroup.MemberID != w.conn.info.ReplicationGroup.MemberID {
+	if w.client.opts.group != nil && cn.info.ReplicationGroup.Identity != w.conn.info.ReplicationGroup.Identity {
 		_ = cn.shutdown(closedError("WATCH"))
-		w.resume.failure = connectionErrorf("WATCH", nil, "group leader changed from %s to %s; reopen the watch from the last processed position",
-			w.conn.info.ReplicationGroup.MemberID, cn.info.ReplicationGroup.MemberID)
+		w.resume.failure = connectionErrorf("WATCH", nil, "group leader changed from %s (%s) to %s (%s); reopen the watch from the last processed position",
+			w.conn.info.ReplicationGroup.MemberID, w.conn.info.ReplicationGroup.Identity, cn.info.ReplicationGroup.MemberID, cn.info.ReplicationGroup.Identity)
 		return w.resume.failure
 	}
 	defer func() {

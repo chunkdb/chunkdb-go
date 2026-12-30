@@ -146,8 +146,10 @@ func TestReplicationGroupMembersAndMode(t *testing.T) {
 		switch statement {
 		case add:
 			fakeserver.WriteSimple(conn, "OK")
+		case "ALTER REPLICATION GROUP ADD MEMBER 'db-1'":
+			fakeserver.WriteServerError(conn, "ERR INVALID_ARGUMENT reason=unknown_member membership change refused")
 		case remove:
-			fakeserver.WriteServerError(conn, "ERR OUTCOME_UNKNOWN stage=replication_membership check the roster")
+			fakeserver.WriteServerError(conn, "ERR OUTCOME_UNKNOWN stage=replication_membership check the committed group membership")
 		default:
 			return false
 		}
@@ -159,6 +161,9 @@ func TestReplicationGroupMembersAndMode(t *testing.T) {
 	g.start(t)
 	c := g.connect(t)
 	if err := c.AddReplicationGroupMember(t.Context(), "b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.AddReplicationGroupMember(t.Context(), "db-1"); !IsReason(err, "unknown_member") {
 		t.Fatal(err)
 	}
 	if err := c.RemoveReplicationGroupMember(t.Context(), "b"); !IsCode(err, CodeOutcomeUnknown) {
@@ -174,11 +179,12 @@ func TestReplicationGroupMembersAndMode(t *testing.T) {
 	reply := fakeserver.AppendMapFields(g.info("a", true), testfixture.RespMap("mode", testfixture.RespBulk("synchronous"),
 		"durable_index", testfixture.RespInt(9), "applied_durable_index", testfixture.RespInt(8),
 		"progress", testfixture.RespArray(testfixture.RespMap("member_id", testfixture.RespBulk("b"),
-			"matched_index", testfixture.RespInt(7), "needs_snapshot", testfixture.RespBool(true)))))
+			"identity", testfixture.RespBulk(memberIdentity("b")), "connected", testfixture.RespBool(true),
+			"matched_index", testfixture.RespInt(7), "applied_index", testfixture.RespInt(6), "needs_snapshot", testfixture.RespBool(true)))))
 	direct := newTestClient(t, fakeserver.New(t, fakeserver.RespondWith(reply)), nil)
 	info, err := direct.ShowReplicationGroup(t.Context())
 	if err != nil || info.Mode != "synchronous" || info.DurableIndex != 9 || info.AppliedDurableIndex != 8 ||
-		!reflect.DeepEqual(info.Progress, []ReplicationProgress{{MemberID: "b", MatchedIndex: 7, NeedsSnapshot: true}}) {
+		!reflect.DeepEqual(info.Progress, []ReplicationProgress{{MemberID: "b", Identity: memberIdentity("b"), Connected: true, MatchedIndex: 7, AppliedIndex: 6, NeedsSnapshot: true}}) {
 		t.Fatalf("%+v %v", info, err)
 	}
 	if err := direct.AddReplicationGroupMember(t.Context(), "b"); !errors.Is(err, ErrProtocol) {

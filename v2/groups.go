@@ -42,7 +42,7 @@ func newGroupState(opts GroupOptions, resolved resolvedOptions) (*groupState, er
 	if !resolved.tls || resolved.tlsInsecure || resolved.uri.User == "" {
 		return nil, connectionErrorf("", nil, "managed group discovery requires verified TLS and a user login")
 	}
-	if opts.ID != "" && !validGroupID(opts.ID) {
+	if opts.ID != "" && !validIdentity(opts.ID) {
 		return nil, connectionErrorf("", nil, "invalid replication group ID")
 	}
 	preference := cmp.Or(opts.ReadPreference, ReadLeader)
@@ -54,75 +54,89 @@ func newGroupState(opts GroupOptions, resolved resolvedOptions) (*groupState, er
 	return &groupState{id: opts.ID, preference: preference, generation: 1}, nil
 }
 
+// A login without MONITOR learns only the leader's address, without identity.
 type groupMember struct {
-	id, address string
+	identity, address string
 }
 
 // Never copy credentials, a path or transport settings from a peer URI.
-func groupEndpoint(id, uri string) (groupMember, error) {
+func groupAddress(uri string) (string, error) {
 	host, secure := strings.CutPrefix(uri, "chunks://")
-	if secure && len(uri) <= 255 && isName(id) {
+	if secure && len(uri) <= 255 {
 		addresses, err := normalizeAddresses([]string{strings.TrimSuffix(host, "/")})
 		if err == nil {
-			return groupMember{id, addresses[0]}, nil
+			return addresses[0], nil
 		}
 	}
-	return groupMember{}, protocolErrorf(showGroup, "invalid group member or endpoint")
+	return "", protocolErrorf(showGroup, "invalid group member endpoint")
 }
 
-func groupRoster(info ReplicationGroup) ([]groupMember, error) {
+// groupMembers checks the lists of one SHOW reply and returns their members.
+// A voter change can list a member twice. A replacement can share the ID and
+// the endpoint of the voter whose vote it takes, so the identity is the key.
+func groupMembers(info ReplicationGroup) ([]groupMember, error) {
+	if len(info.Voters) == 0 {
+		return nil, protocolErrorf(showGroup, "empty voter list")
+	}
 	var members []groupMember
 	listed := false
-	if len(info.Voters) == 0 {
-		return nil, protocolErrorf(showGroup, "empty voter roster")
-	}
 	for i, list := range [][]ReplicationVoter{info.Voters, info.IncomingVoters, info.Learners} {
-		if len(list) > maxGroupMembers {
-			return nil, protocolErrorf(showGroup, "too many group members")
-		}
-		var previous string
+		var previous ReplicationVoter
 		for _, entry := range list {
-			member, err := groupEndpoint(entry.MemberID, entry.Endpoint)
+			address, err := groupAddress(entry.Endpoint)
 			if err != nil {
 				return nil, err
 			}
-			if previous >= member.id {
+			if cmp.Or(cmp.Compare(previous.MemberID, entry.MemberID), cmp.Compare(previous.Identity, entry.Identity)) >= 0 {
 				return nil, protocolErrorf(showGroup, "unordered or duplicate group member")
 			}
-			previous = member.id
+			previous = entry
 			// A leader is always a committed or incoming voter.
-			if member.id == info.MemberID && (info.Role != "leader" || i < 2) {
+			if entry.Identity == info.Identity && (info.Role != "leader" || i < 2) {
 				listed = true
 			}
-			members = append(members, member)
+			member := groupMember{entry.Identity, address}
+			known := slices.IndexFunc(members, func(m groupMember) bool { return m.identity == member.identity })
+			if known < 0 {
+				members = append(members, member)
+			} else if members[known] != member {
+				return nil, protocolErrorf(showGroup, "conflicting endpoints of a group member")
+			}
 		}
 	}
+	if len(members) > maxGroupMembers {
+		return nil, protocolErrorf(showGroup, "too many group members")
+	}
 	if !listed && info.Role != "removed" && info.Role != "fenced" {
-		return nil, protocolErrorf(showGroup, "local member is missing from the committed roster")
+		return nil, protocolErrorf(showGroup, "the local member is missing from the committed members")
 	}
 	return members, nil
 }
 
 // sameSession reports whether two replies describe the same member in the
-// same role and term. Leader hints and fences can change within a term.
-// Without a role only SHOW reports the persisted term.
+// same role and term. Leader hints, fences and the members can change within
+// a term. Without a role only SHOW reports the persisted term.
 func (g *ReplicationGroup) sameSession(other *ReplicationGroup) bool {
-	return g != nil && other != nil && g.State == other.State && g.GroupID == other.GroupID && g.MemberID == other.MemberID &&
-		g.Genesis == other.Genesis && g.RosterDigest == other.RosterDigest && g.Role == other.Role && (g.Role == "" || g.Term == other.Term)
+	return g != nil && other != nil && g.State == other.State && g.GroupID == other.GroupID && g.Genesis == other.Genesis &&
+		g.Identity == other.Identity && g.Role == other.Role && (g.Role == "" || g.Term == other.Term)
 }
 
 // The client, pool leases and their dedicated connections share this identity
 // and term floor. No network operation runs under mu.
 type groupState struct {
-	preference          ReadPreference
-	mu                  sync.Mutex
-	id, genesis, digest string
-	known               []groupMember
-	term, generation    uint64
-	leader              string
-	serving             bool
-	conflicted          bool
-	retryAt             time.Time
+	preference  ReadPreference
+	mu          sync.Mutex
+	id, genesis string
+	// known holds the members at the highest configuration index seen, or
+	// only leader hints while listed is false.
+	known            []groupMember
+	configuration    uint64
+	listed           bool
+	term, generation uint64
+	leader           string // identity
+	serving          bool
+	conflicted       bool
+	retryAt          time.Time
 }
 
 func (g *groupState) current(cn *conn) bool {
@@ -130,7 +144,13 @@ func (g *groupState) current(cn *conn) bool {
 	defer g.mu.Unlock()
 	info := cn.info.ReplicationGroup
 	return !g.conflicted && cn.groupGeneration == g.generation && info.Term == g.term &&
-		(info.Role == "leader" || !g.serving || info.MemberID != g.leader)
+		(info.Role == "leader" || !g.serving || info.Identity != g.leader) && !g.leftLocked(info)
+}
+
+// leftLocked reports whether a newer member list no longer has this member.
+func (g *groupState) leftLocked(info *ReplicationGroup) bool {
+	return g.listed && info.ConfigurationIndex <= g.configuration &&
+		!slices.ContainsFunc(g.known, func(m groupMember) bool { return m.identity == info.Identity })
 }
 
 func (g *groupState) invalidate(cn *conn) {
@@ -145,27 +165,22 @@ func (g *groupState) invalidate(cn *conn) {
 func (g *groupState) observe(address string, info ReplicationGroup) (uint64, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if (g.id != "" && g.id != info.GroupID) || (g.genesis != "" && (g.genesis != info.Genesis || g.digest != info.RosterDigest)) {
+	if (g.id != "" && g.id != info.GroupID) || (g.genesis != "" && g.genesis != info.Genesis) {
 		return 0, connectionErrorf("CONNECT", nil, "replication group identity mismatch at %s", address)
 	}
-	for _, m := range g.known {
-		if m.address == address && m.id != info.MemberID {
-			return 0, connectionErrorf("CONNECT", nil, "replication member mismatch at %s", address)
-		}
-	}
-	g.id, g.genesis, g.digest = info.GroupID, info.Genesis, info.RosterDigest
+	g.id, g.genesis = info.GroupID, info.Genesis
 	if info.Term > g.term {
 		g.term, g.leader, g.conflicted, g.serving = info.Term, "", false, false
 		g.generation++
 	}
 	if info.Term == g.term && info.Role == "leader" {
-		if g.leader != "" && g.leader != info.MemberID {
+		if g.leader != "" && g.leader != info.Identity {
 			g.conflicted = true
 			return 0, connectionErrorf("CONNECT", nil, "conflicting leaders for group term %d", info.Term)
 		}
-		g.leader = info.MemberID
+		g.leader = info.Identity
 	}
-	if info.Term == g.term && info.MemberID == g.leader {
+	if info.Term == g.term && info.Identity == g.leader {
 		// Quorum contact can expire before a new term is observed. Retire
 		// existing leader sessions even if that member later regains contact.
 		serving := info.Role == "leader" && !info.WritesFenced
@@ -177,31 +192,28 @@ func (g *groupState) observe(address string, info ReplicationGroup) (uint64, err
 	return g.generation, nil
 }
 
-// The bootstrap identities are immutable. Joint rosters can repeat a member
-// across voters and incoming_voters. Validate the complete update first.
-func (g *groupState) learn(members []groupMember, address, localID string) error {
+// learn replaces the known members when the configuration index rises. A
+// member that lags behind can still list members that have left the group.
+func (g *groupState) learn(members []groupMember, configuration uint64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	known := slices.Clone(g.known)
-	for _, m := range members {
-		if m.address == address && m.id != localID {
-			return protocolErrorf(showGroup, "roster disagrees with the authenticated member")
-		}
-		if slices.Contains(known, m) {
-			continue
-		}
-		for _, previous := range known {
-			if previous.address == m.address || previous.id == m.id {
-				return protocolErrorf(showGroup, "conflicting group member identity")
-			}
-		}
-		if len(known) == maxGroupMembers {
-			return protocolErrorf(showGroup, "too many group members")
-		}
-		known = append(known, m)
+	if configuration > g.configuration || (configuration == g.configuration && !g.listed) {
+		g.known, g.configuration, g.listed = members, configuration, true
 	}
-	g.known = known
-	return nil
+}
+
+// learnLeader keeps the leader's address from a login without MONITOR. It
+// does not tell who has left, so the next change of the members drops it.
+func (g *groupState) learnLeader(address string, info *ReplicationGroup) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if info.ConfigurationIndex > g.configuration {
+		g.known, g.configuration, g.listed = nil, info.ConfigurationIndex, false
+	}
+	if info.Term == g.term && len(g.known) < maxGroupMembers &&
+		!slices.ContainsFunc(g.known, func(m groupMember) bool { return m.address == address }) {
+		g.known = append(g.known, groupMember{address: address})
+	}
 }
 
 func (g *groupState) addresses(seeds []string) []string {
@@ -230,17 +242,16 @@ func (c *Client) probeGroup(ctx context.Context, cn *conn) error {
 		return err
 	}
 	reply, err := c.execOn(ctx, cn, showGroup, showGroup, nil)
-	var members []groupMember
 	switch {
 	case errors.Is(err, ErrPermissionDenied):
 		// Without MONITOR the authenticated hint can locate another
 		// candidate. Its own HELLO must still prove identity and admission.
 		if hello.LeaderEndpoint != "" {
-			member, err := groupEndpoint(hello.LeaderID, hello.LeaderEndpoint)
+			address, err := groupAddress(hello.LeaderEndpoint)
 			if err != nil {
 				return err
 			}
-			members = []groupMember{member}
+			g.learnLeader(address, hello)
 		}
 	case err != nil:
 		return err
@@ -250,20 +261,18 @@ func (c *Client) probeGroup(ctx context.Context, cn *conn) error {
 			return err
 		}
 		if !status.sameSession(hello) || status.WritesFenced != hello.WritesFenced || status.ElectionsFenced != hello.ElectionsFenced {
-			if status.MemberID == hello.MemberID && status.Term >= hello.Term {
+			if status.Identity == hello.Identity && status.Term >= hello.Term {
 				if _, err := g.observe(cn.address, status); err != nil {
 					return err
 				}
 			}
 			return connectionErrorf("CONNECT", nil, "group state changed after login at %s", cn.address)
 		}
-		members, err = groupRoster(status)
+		members, err := groupMembers(status)
 		if err != nil {
 			return err
 		}
-	}
-	if err := g.learn(members, cn.address, hello.MemberID); err != nil {
-		return err
+		g.learn(members, status.ConfigurationIndex)
 	}
 	cn.mu.Lock()
 	cn.groupGeneration = generation
@@ -327,9 +336,16 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 		var selected *conn
 		var failures []error
 		electing := false
-		addresses := g.addresses(c.opts.addresses)
-		for i := 0; i < len(addresses) && ctx.Err() == nil; i++ {
-			address := addresses[i]
+		tried := make(map[string]bool)
+		for ctx.Err() == nil {
+			// A login can replace the known members during the pass.
+			addresses := g.addresses(c.opts.addresses)
+			next := slices.IndexFunc(addresses, func(address string) bool { return !tried[address] })
+			if next < 0 {
+				break
+			}
+			address := addresses[next]
+			tried[address] = true
 			cn, err := c.dialAddress(ctx, backup, address)
 			if err == nil {
 				err = c.probeGroup(ctx, cn)
@@ -341,9 +357,9 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 				failures = append(failures, fmt.Errorf("%s: %w", address, err))
 				continue
 			}
-			addresses = g.addresses(c.opts.addresses)
-			rank := cn.info.ReplicationGroup.rank(preference)
-			electing = electing || !cn.info.ReplicationGroup.ElectionsFenced
+			info := cn.info.ReplicationGroup
+			rank := info.rank(preference)
+			electing = electing || (!info.ElectionsFenced && info.Role != "removed")
 			if rank > 0 && g.current(cn) && (selected == nil || !g.current(selected) ||
 				selected.terminalError() != nil || rank > selected.info.ReplicationGroup.rank(preference)) {
 				cn, selected = selected, cn
