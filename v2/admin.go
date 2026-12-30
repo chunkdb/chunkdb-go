@@ -103,8 +103,11 @@ type ServerStatus struct {
 
 // ArchiveStatus reports the last continuous WAL archiving pass.
 type ArchiveStatus struct {
-	Mode        string // "dir" or "command"
-	LastSealMS  uint64 // capture time in Unix milliseconds, or zero before the first seal
+	Mode       string // "dir" or "command"
+	LastSealMS uint64 // capture time in Unix milliseconds, or zero before the first seal
+	// LastTxn is the last transaction ID at the last seal, or zero before the
+	// first transaction. Every table in Tables has all commits through it.
+	LastTxn     uint64
 	Error       *string
 	StagedBytes uint64
 	Tables      []ArchiveTableStatus
@@ -264,15 +267,17 @@ func parseArchiveStatus(r Reply) (*ArchiveStatus, error) {
 	const command = "SHOW STATUS"
 	mode, _ := r.Lookup("mode")
 	seal, _ := r.Lookup("last_seal_ms")
+	txn, _ := r.Lookup("last_txn")
 	passError, _ := r.Lookup("error")
 	staged, _ := r.Lookup("staged_bytes")
 	tables, _ := r.Lookup("tables")
 	lastSealMS, sealOK := seal.Uint64()
+	lastTxn, txnOK := txn.Uint64()
 	stagedBytes, stagedOK := staged.Uint64()
-	if r.Kind != ReplyMap || mode.Kind != ReplyBulk || !sealOK || !stagedOK || tables.Kind != ReplyArray {
+	if r.Kind != ReplyMap || mode.Kind != ReplyBulk || !sealOK || !txnOK || !stagedOK || tables.Kind != ReplyArray {
 		return nil, protocolErrorf(command, "invalid archive status")
 	}
-	status := &ArchiveStatus{Mode: string(mode.Bulk), LastSealMS: lastSealMS, StagedBytes: stagedBytes}
+	status := &ArchiveStatus{Mode: string(mode.Bulk), LastSealMS: lastSealMS, LastTxn: lastTxn, StagedBytes: stagedBytes}
 	var err error
 	if status.Error, err = nullableText(passError); err != nil {
 		return nil, protocolErrorf(command, "invalid archive error")
