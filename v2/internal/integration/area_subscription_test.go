@@ -8,7 +8,6 @@ import (
 	"net"
 	"reflect"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -62,16 +61,16 @@ func compareArea(ctx context.Context, t *testing.T, s *chunkdb.AreaSubscription,
 	}
 }
 
-// firstScan forwards connections to the server and reports the first page
-// that a client reads. It returns its address.
-func firstScan(t *testing.T, target string, act func()) string {
+// proxyScans forwards connections to the server and calls page before it sends
+// each page request of a client, with its number from 1.
+func proxyScans(t *testing.T, target string, page func(number int)) string {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
-	var once sync.Once
+	var pages atomic.Int64
 	go func() {
 		for {
 			client, err := listener.Accept()
@@ -93,7 +92,7 @@ func firstScan(t *testing.T, target string, act func()) string {
 				for {
 					n, err := client.Read(buffer)
 					if bytes.Contains(buffer[:n], []byte("SCAN CHUNKS")) {
-						once.Do(act)
+						page(int(pages.Add(1)))
 					}
 					if _, writeErr := server.Write(buffer[:n]); err != nil || writeErr != nil {
 						return
@@ -128,7 +127,18 @@ func TestIntegrationAreaSubscriptionWritesDuringLoads(t *testing.T) {
 	var last atomic.Uint64
 	var commits, atFirstPage atomic.Int64
 	atFirstPage.Store(-1)
-	proxy := firstScan(t, net.JoinHostPort(server.Host, strconv.Itoa(server.Port)), func() { atFirstPage.Store(commits.Load()) })
+	// The second request waits for two commits after the first one. The second of
+	// them began after the first page did.
+	proxy := proxyScans(t, net.JoinHostPort(server.Host, strconv.Itoa(server.Port)), func(number int) {
+		switch number {
+		case 1:
+			atFirstPage.Store(commits.Load())
+		case 2:
+			for commits.Load() < atFirstPage.Load()+2 && ctx.Err() == nil {
+				time.Sleep(time.Millisecond)
+			}
+		}
+	})
 	reader := testclient.Connect(t, server, func(o *chunkdb.Options) { o.Addresses = []string{proxy} })
 	writes := int64(0)
 	write := func() error {
@@ -211,7 +221,6 @@ func TestIntegrationAreaSubscriptionWritesDuringLoads(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer s.Close()
-			// The second of two commits after the first page began after it too.
 			if first := atFirstPage.Load(); first < 0 || commits.Load() < first+2 {
 				t.Fatal("no write ran during the first load")
 			}
