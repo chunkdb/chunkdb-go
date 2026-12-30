@@ -358,7 +358,7 @@ func classifyRepeat(err error) repeatOutcome {
 		}
 	case CodeInvalidArgument:
 		switch reason {
-		case ReasonIDReused, ReasonIDResultTooLarge, "archive_enabled":
+		case ReasonIDReused, ReasonIDResultTooLarge:
 			return repeatSettled
 		case ReasonIDTranscript, "not_leader", "stale_term", "no_quorum":
 			return repeatAgain

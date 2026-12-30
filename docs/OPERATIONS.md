@@ -155,6 +155,6 @@ It requires MONITOR or ADMIN on `*` and exposes ActivationPending from the prote
 Unknown names and fields remain available; these storage features are separate from HELLO capabilities.
 A recovery error is returned when an unhealthy server cannot provide a truthful snapshot.
 
-With `--archive-dir` or `--archive-command` on the server, `ServerStatus.Archive` reports the archive mode, last seal time in Unix milliseconds, pending staged bytes, the last pass error if any, and the revisions of the tables sealed by the last published seal. It is nil when the server omits archive status.
+With `--archive-dir` or `--archive-command` on the server, `ServerStatus.Archive` reports the archive mode, last seal time in Unix milliseconds, pending staged bytes, the last pass error if any, and the revisions of the tables sealed by the last published seal. `LastTxn` is the last transaction ID at that seal, or 0 before the first transaction. Every listed table has all commits through it. Request IDs and transactions over several tables work while archiving is on. It is nil when the server omits archive status.
 
 To restore to a WAL archive seal, take a server-side `Backup` after the first successful seal. The backup directory records the chain anchor needed by the offline `chunkdb_restore` command. It can restore to a seal, revision or commit time with an archive that covers the cutoff. See [Offline restore with a WAL archive](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/server/archive-restore.md).
