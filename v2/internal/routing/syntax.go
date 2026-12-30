@@ -141,7 +141,7 @@ func Command(statement string) string {
 		if len(fields) > 1 {
 			return fields[0] + " " + fields[1]
 		}
-	case "GET", "SET", "DELETE", "CREATE", "ALTER", "DROP", "FLUSH", "SCAN", "CHECK", "PROMOTE":
+	case "GET", "SET", "DELETE", "CREATE", "ALTER", "DROP", "FLUSH", "SCAN", "CHECK", "PROMOTE", "COPY", "MOVE":
 		if len(fields) > 1 {
 			return fields[0] + " " + fields[1]
 		}

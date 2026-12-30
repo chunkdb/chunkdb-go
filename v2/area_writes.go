@@ -35,8 +35,8 @@ type ChunkVersion struct {
 	Version    uint64
 }
 
-// AreaWriteResult is the reply of [Client.SetArea], [Client.DeleteArea] and
-// [Client.SetChunks].
+// AreaWriteResult is the reply of [Client.SetArea], [Client.DeleteArea],
+// [Client.CopyArea], [Client.MoveArea] and [Client.SetChunks].
 //
 // If the reply acknowledges the write but its rows cannot be decoded, the
 // method returns the other fields together with an error.
@@ -102,20 +102,14 @@ func (p *Pool) DeleteArea(ctx context.Context, table string, selector ChunkSelec
 
 func writeArea(ctx context.Context, s session, verb, table string, selector ChunkSelector, values Record, opts AreaWriteOptions) (AreaWriteResult, error) {
 	var result AreaWriteResult
-	command := verb + " AREA"
-	if selector.Blocks != nil || selector.Blocks3D != nil {
-		command = verb + " BLOCKS"
-	}
+	command := areaCommand(verb, selector)
 	name, err := s.tableName(command, table)
 	if err != nil {
 		return result, err
 	}
-	selection, err := selector.clause(command)
+	selection, err := areaSelection(command, selector)
 	if err != nil {
 		return result, err
-	}
-	if selector.Chunk != nil || selector.Chunk3D != nil {
-		return result, requestErrorf(command, "select an area, a ball or a block range; one chunk is an area with equal corners")
 	}
 	isDelete := verb == "DELETE"
 	if !isDelete && len(values) == 0 {
@@ -128,20 +122,8 @@ func writeArea(ctx context.Context, s session, verb, table string, selector Chun
 	if isDelete && len(opts.Args) != 0 {
 		return result, requestErrorf(command, "a delete takes its parameters in Where")
 	}
-	suffix, err := conditionText(command, opts.Where)
+	suffix, returned, err := areaOptions(command, isDelete, opts.Where, opts.Returning, opts.Tag)
 	if err != nil {
-		return result, err
-	}
-	var returned []string
-	if opts.Returning != nil {
-		text, err := opts.Returning.clause(command, isDelete)
-		if err != nil {
-			return result, err
-		}
-		suffix += text
-		returned = opts.Returning.Columns
-	}
-	if err := validateTag(command, opts.Tag); err != nil {
 		return result, err
 	}
 	args := slices.Concat(conditionArgs(opts.Where), opts.Args)
@@ -195,6 +177,37 @@ func writeArea(ctx context.Context, s session, verb, table string, selector Chun
 	}
 	_, staged := s.(*Tx)
 	return parseAreaWrite(command, reply, staged, used, opts.Returning != nil, returned)
+}
+
+func areaCommand(verb string, selector ChunkSelector) string {
+	if selector.Blocks != nil || selector.Blocks3D != nil {
+		return verb + " BLOCKS"
+	}
+	return verb + " AREA"
+}
+
+func areaSelection(command string, selector ChunkSelector) (string, error) {
+	if selector.Chunk != nil || selector.Chunk3D != nil {
+		return "", requestErrorf(command, "select an area, a ball or a block range; one chunk is an area with equal corners")
+	}
+	return selector.clause(command)
+}
+
+// areaOptions checks the options that all area writes share. It returns the
+// WHERE and RETURNING clauses and the columns of the returned rows.
+func areaOptions(command string, isDelete bool, where *Condition, returning *Returning, tag []byte) (suffix string, columns []string, err error) {
+	if suffix, err = conditionText(command, where); err != nil {
+		return "", nil, err
+	}
+	if returning != nil {
+		text, err := returning.clause(command, isDelete)
+		if err != nil {
+			return "", nil, err
+		}
+		suffix += text
+		columns = returning.Columns
+	}
+	return suffix, columns, validateTag(command, tag)
 }
 
 func parseAreaWrite(command string, reply Reply, staged bool, schema *Schema, returning bool, names []string) (AreaWriteResult, error) {

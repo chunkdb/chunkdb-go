@@ -12,6 +12,7 @@ Version 2 works with chunkdb 2.x servers only. The "Breaking" section lists what
 
 ### Added
 - Update and delete blocks over an area, a ball of chunks or a block range with `SetArea` and `DeleteArea`, and replace several chunks together with `SetChunks`, each with its own version guard. All three also run in transactions.
+- Copy the blocks of an area to another position or table with `CopyArea`, and move them inside a table with `MoveArea`, on clients, pools and transactions. The server must report `area_copy`. `ReasonIncompatibleColumns` names a copy between tables whose columns do not pair (chunkdb/chunkdb#492).
 - Give a write or a transaction an ID with `WithID` and `TxID`, look up its result with `ShowCommit`, and let the client settle an unknown outcome with `WithIDRetries` and `TxIDRetries`. The client never repeats such a write by default.
 - Write several tables in one transaction. `TransactionWithResult` returns the revision of each table.
 - Report the tables of such a transaction in `TxnTables` of change, chunks and replication events, and apply it on a follower with `ApplyGroup`.
