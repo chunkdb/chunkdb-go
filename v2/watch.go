@@ -178,14 +178,21 @@ type Watch struct {
 	catalog bool
 	// replication marks a WATCH REPLICATION stream, which uses parameter rows.
 	replication bool
+	// areaCuts makes Next return an areaCutEvent where the areas changed.
+	areaCuts bool
 }
+
+// areaCutEvent marks the end of the pushes for the old areas of a watch.
+type areaCutEvent struct{ position Position }
+
+func (e *areaCutEvent) GetPosition() Position { return e.position }
 
 // Watch opens a stream with the client's endpoints, TLS options and login.
 // It uses a dedicated connection. Managed watches open on the leader and
 // can reconnect only to the same member. After a leader change reopen the
 // watch with the last processed position.
 func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*Watch, error) {
-	return c.openWatch(ctx, table, opts, nil)
+	return c.openWatch(ctx, table, opts, nil, false)
 }
 
 // watchProjection holds the column IDs of an earlier watch. They name the
@@ -195,7 +202,7 @@ type watchProjection struct {
 	ids   []uint32
 }
 
-func (c *Client) openWatch(ctx context.Context, table string, opts WatchOptions, projection *watchProjection) (*Watch, error) {
+func (c *Client) openWatch(ctx context.Context, table string, opts WatchOptions, projection *watchProjection, areaCuts bool) (*Watch, error) {
 	c.mu.Lock()
 	closed := c.closed
 	c.mu.Unlock()
@@ -278,6 +285,7 @@ func (c *Client) openWatch(ctx context.Context, table string, opts WatchOptions,
 	w := c.newWatch(name, opts.Slot, feature)
 	w.partitions = append([]int(nil), opts.Partitions...)
 	w.member = opts.Member != ""
+	w.areaCuts = areaCuts
 	w.columnNames = append([]string(nil), opts.Columns...)
 	opened := false
 	defer func() {
@@ -445,6 +453,10 @@ func (w *Watch) Next(ctx context.Context) (Event, error) {
 		case reply := <-w.pushes:
 			if reply.Kind == ReplyError {
 				return nil, replyError(PhaseResponse, "ACK", reply)
+			}
+			if w.areaCuts && reply.Kind == ReplyMap {
+				position, err := parsePositionMap(reply)
+				return &areaCutEvent{position}, err
 			}
 			event, err := w.decode(ctx, reply)
 			select {
@@ -727,8 +739,19 @@ func (w *Watch) replaceAreas(ctx context.Context, areas []Area, areas3D []Area3D
 	if err := checkLimits(w.conn.info, command, statement, nil); err != nil {
 		return Position{}, err
 	}
+	timeout := w.client.opts.commandTimeout
+	var expired atomic.Bool
+	if w.areaCuts && timeout > 0 {
+		controlCtx = context.WithValue(controlCtx, ownDeadline{}, true)
+		done := make(chan struct{})
+		defer close(done)
+		go w.timeAreaReply(timeout, done, func() { expired.Store(true); cancel() })
+	}
 	reply, err := w.client.execOn(controlCtx, w.conn, command, statement, nil)
 	if err != nil {
+		if expired.Load() {
+			err = timeoutErrorf(command, context.DeadlineExceeded, "command timeout after %s", timeout)
+		}
 		return Position{}, err
 	}
 	position, err := parsePositionMap(reply)
@@ -739,6 +762,25 @@ func (w *Watch) replaceAreas(ctx context.Context, areas []Area, areas3D []Area3D
 		w.resume.areaCut = position
 	}
 	return position, err
+}
+
+// The reply follows the pushes of the old areas. While a slow consumer blocks
+// the reader, the server is not late, so that time does not count.
+func (w *Watch) timeAreaReply(timeout time.Duration, done <-chan struct{}, expire func()) {
+	tick := max(min(timeout/20, 100*time.Millisecond), time.Millisecond)
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	for left := timeout; left > 0; {
+		select {
+		case <-ticker.C:
+			if !w.conn.watchBlocked.Load() {
+				left -= tick
+			}
+		case <-done:
+			return
+		}
+	}
+	expire()
 }
 
 // Ack acknowledges applied work on a slot watch.

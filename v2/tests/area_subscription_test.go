@@ -815,8 +815,8 @@ func TestAreaSubscriptionMovesDuringALoad(t *testing.T) {
 	}
 }
 
-func TestAreaSubscriptionIsNotConsistentDuringAMove(t *testing.T) {
-	// The client reads the reply and the push in two goroutines.
+func TestAreaSubscriptionMovesInStreamOrder(t *testing.T) {
+	// The reply and the push reached the client in two goroutines.
 	for range 20 {
 		w := startAreaWorld(t, 2)
 		w.commit(edit{0, 0, 0, 1}, edit{3, 0, 0, 4})
@@ -833,18 +833,146 @@ func TestAreaSubscriptionIsNotConsistentDuringAMove(t *testing.T) {
 		if err := s.Move(areaRowOf(3, 5)); err != nil {
 			t.Fatal(err)
 		}
-		for moved := false; !moved; {
-			event, err := s.Next(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, moved = event.(*AreaMoveEvent); !moved && s.Consistent() {
-				wantArea(t, s, w.area(0, 3))
+		// Progress past the change of chunk 0 must not come while it is cached.
+		nextArea[*AreaMoveEvent](t, s)
+		wantArea(t, s, map[string]uint64{"[3 0]": 4})
+		// A loss now, with a way back to the changed chunk, must not hide it.
+		w.disconnect()
+		if err := s.Move(areaRowOf(0, 3)); err != nil {
+			t.Fatal(err)
+		}
+		untilArea(t, s, w, 0)
+		wantArea(t, s, map[string]uint64{"[0 0]": 9, "[3 0]": 4})
+		_ = s.Close()
+	}
+}
+
+// untilArea reads events until the last move, to an area that starts at first, is complete.
+func untilArea(t *testing.T, s *AreaSubscription, w *areaWorld, first int64) {
+	t.Helper()
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+				w.mu.Lock()
+				w.revision++
+				w.mu.Unlock()
+				w.progress(0)
 			}
 		}
-		settleArea(t, s, w)
-		wantArea(t, s, map[string]uint64{"[3 0]": 4})
-		_ = s.Close()
+	}()
+	for range 5000 {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		event, err := s.Next(ctx)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if move, ok := event.(*AreaMoveEvent); ok && move.Areas[0].CX0 == first {
+			for !s.Consistent() {
+				if _, err := s.Next(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return
+		}
+	}
+	t.Fatal("the last move was lost")
+}
+
+func TestAreaSubscriptionMovesDuringAReconnect(t *testing.T) {
+	w := startAreaWorld(t, 2)
+	w.commit(edit{0, 0, 0, 1}, edit{6, 0, 0, 7})
+	s := subscribeArea(t, w, AreaOptions{})
+	w.disconnect()
+	if err := s.Move(areaRowOf(5, 8)); err != nil {
+		t.Fatal(err)
+	}
+	w.hooks(once("WATCH t", func(string) string { _ = s.Move(areaRowOf(0, 3)); return "" }), nil)
+	if move := nextArea[*AreaMoveEvent](t, s); move.Areas[0] != areaRowOf(5, 8) {
+		t.Fatal(move)
+	}
+	untilArea(t, s, w, 0)
+	wantArea(t, s, map[string]uint64{"[0 0]": 1})
+}
+
+func TestAreaSubscriptionMoveWaitsForASlowCaller(t *testing.T) {
+	w := startAreaWorld(t, 2)
+	w.commit(edit{0, 0, 0, 1}, edit{3, 0, 0, 4})
+	client, err := NewClient(Options{URI: w.server.URI(""), CommandTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	s, err := client.SubscribeArea(t.Context(), "t", AreaOptions{Area: ptr(areaRowOf(0, 3)), ReconnectDelay: time.Millisecond, MaxReconnectDelay: 2 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	// Pushes of the old area precede the reply.
+	w.hooks(once("WATCH AREA", func(string) string {
+		for id := range int64(5) {
+			w.commit(edit{0, 0, 0, id})
+		}
+		return ""
+	}), nil)
+	_ = s.Move(areaRowOf(3, 5))
+	nextArea[*AreaChangeEvent](t, s)
+	time.Sleep(2500 * time.Millisecond)
+	for range 4 {
+		nextArea[*AreaChangeEvent](t, s)
+	}
+	nextArea[*AreaMoveEvent](t, s)
+	nextArea[*AreaLoadEvent](t, s)
+	if watches := w.lines("WATCH t"); len(watches) != 1 {
+		t.Fatal(watches)
+	}
+	// A server that does not answer still ends the attachment.
+	w.hooks(once("WATCH AREA", func(string) string { return "-" }), nil)
+	_ = s.Move(areaRowOf(2, 5))
+	if move := nextArea[*AreaMoveEvent](t, s); move.Areas[0] != areaRowOf(2, 5) {
+		t.Fatal(move)
+	}
+	if watches := w.lines("WATCH t"); len(watches) != 2 {
+		t.Fatal(watches)
+	}
+}
+
+func TestSubscribeAreaEndsWithItsContext(t *testing.T) {
+	w := startAreaWorld(t, 2)
+	client, err := NewClient(Options{URI: w.server.URI(""), CommandTimeout: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	// The server answers neither the page nor UNWATCH.
+	w.hooks(func(line string, _ net.Conn) string {
+		if strings.HasPrefix(line, "SCAN") {
+			cancel()
+			return "-"
+		}
+		if line == "UNWATCH" {
+			return "-"
+		}
+		return ""
+	}, nil)
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.SubscribeArea(ctx, "t", AreaOptions{Area: ptr(areaRowOf(0, 3))})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the call outlasted its context")
 	}
 }
 
@@ -1039,6 +1167,14 @@ func TestAreaSubscriptionRefusesForeignPages(t *testing.T) {
 	w.hooks(once("SCAN", foreign), nil)
 	s := subscribeArea(t, w, AreaOptions{})
 	wantArea(t, s, map[string]uint64{"[0 0]": 1})
+	// The table is the same, so the reset does not name another epoch.
+	w.hooks(once("SCAN", foreign), nil)
+	_ = s.Move(areaRowOf(0, 4))
+	nextArea[*AreaMoveEvent](t, s)
+	if e := nextArea[*AreaResetEvent](t, s); e.Reason != AreaResetResync {
+		t.Fatal(e)
+	}
+	nextArea[*AreaLoadEvent](t, s)
 	w.hooks(func(line string, _ net.Conn) string {
 		if strings.HasPrefix(line, "SCAN") {
 			return foreign(line)
@@ -1270,13 +1406,22 @@ func TestManagedAreaSubscriptionReadsFromTheMemberOfItsWatch(t *testing.T) {
 		t.Fatal("a page came from another member")
 	}
 
+	// The reconnect applies the move and loads again from the other member.
+	// The caller hears of both: first the move, then the reset.
+	if err := s.Move(areaRowOf(1, 3)); err != nil {
+		t.Fatal(err)
+	}
 	g.term.Store(2)
 	worlds["a"].disconnect()
+	if e := nextArea[*AreaMoveEvent](t, s); !slices.Equal(e.Released, []AreaCoord{{CX: 0}}) || e.Position.Revision != 11 {
+		t.Fatal(e)
+	}
+	wantArea(t, s, map[string]uint64{"[1 0]": 2})
 	if e := nextArea[*AreaResetEvent](t, s); e.Reason != AreaResetServer || e.Position.Revision != 12 {
 		t.Fatal(e)
 	}
 	nextArea[*AreaLoadEvent](t, s)
-	wantArea(t, s, map[string]uint64{"[0 0]": 1, "[2 0]": 3})
+	wantArea(t, s, map[string]uint64{"[2 0]": 3})
 
 	// The page of the other member is not read, and another watch replaces the first.
 	before := scans[1].Load()

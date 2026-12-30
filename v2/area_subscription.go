@@ -222,6 +222,12 @@ type AreaSubscription struct {
 	watch             *Watch
 	attaching         bool
 	receiving, moving bool
+	// moving has the target that WATCH AREA sets. While it or attaching is
+	// set, a new target is on its way to the server.
+	heading *areaTarget
+	// followUp makes the second event of the same step. It changes the cache
+	// when Next returns it.
+	followUp func() Event
 	// page numbers the page being read, or is zero. A reset or an overflow
 	// starts another one.
 	page, pages uint64
@@ -247,8 +253,10 @@ type AreaSubscription struct {
 
 // SubscribeArea loads the chunks of an area and follows their changes. It
 // returns when the area is loaded: [AreaSubscription.Chunks] has the present
-// chunks, and [AreaSubscription.Next] returns every later change. No change is
-// missing or repeated between the two. [AreaSubscription.Move] moves the area.
+// chunks, and [AreaSubscription.Next] returns the later changes. No change is
+// missing or repeated between the two. Changes during the load are part of the
+// loaded chunks. [AreaSubscription.Move] moves the area. The context ends the
+// call while the area is loading and has no effect later.
 //
 // The subscription uses dedicated connections with the client's options and
 // needs READ on the table. In a managed group it opens on the leader and reads
@@ -297,6 +305,12 @@ func (c *Client) SubscribeArea(ctx context.Context, table string, opts AreaOptio
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.newSession()
 	if err := s.load(ctx); err != nil {
+		// The call must not wait for the reply to UNWATCH.
+		s.mu.Lock()
+		if s.watch != nil {
+			_ = s.watch.conn.shutdown(closedError(areaCommand))
+		}
+		s.mu.Unlock()
 		_ = s.Close()
 		return nil, err
 	}
@@ -410,7 +424,8 @@ func (s *AreaSubscription) Next(ctx context.Context) (Event, error) {
 // Move moves the subscription to new two-dimensional areas and returns at once.
 // Next then returns an [*AreaMoveEvent] with the chunks that left, and
 // [*AreaLoadEvent] values with the new ones. Chunks inside both areas stay.
-// Only the last of several calls counts.
+// Only the last of several calls counts, and a move to the current areas
+// changes nothing.
 func (s *AreaSubscription) Move(areas ...Area) error { return s.move(areas, nil) }
 
 // Move3D is [AreaSubscription.Move] for a three-dimensional table.
@@ -433,8 +448,9 @@ func (s *AreaSubscription) move(areas []Area, areas3D []Area3D) error {
 		return s.failure
 	}
 	s.wanted = target
-	if !s.moving && target.clause == s.target.clause {
-		// A repeated call for the current area only takes back an earlier move.
+	if !s.moving && !s.attaching && target.clause == s.target.clause {
+		// A call for the current areas only takes back an earlier one, unless
+		// that one is on its way to the server.
 		s.wanted = nil
 	}
 	select {
@@ -502,8 +518,7 @@ func (s *AreaSubscription) Complete() bool {
 
 // Consistent reports whether the cached chunks equal the area on the server
 // at Position. Loaded chunks can be newer than the feed. The result is then
-// false until the feed passes them, which a [ProgressEvent] reports. It is
-// also false between a Move and its event.
+// false until the feed passes them, which a [ProgressEvent] reports.
 func (s *AreaSubscription) Consistent() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -529,17 +544,18 @@ func (s *AreaSubscription) position() Position {
 	return Position{Epoch: s.epoch, Revision: s.state.Revision()}
 }
 
-// While WATCH AREA is on its way, the server can already follow the new areas
-// only. The feed then passes changes to chunks that are still cached.
-func (s *AreaSubscription) consistent() bool {
-	return s.watch != nil && !s.moving && s.state.Consistent()
-}
+func (s *AreaSubscription) consistent() bool { return s.watch != nil && s.state.Consistent() }
 
 // step starts what can run and handles one result, so that the caller sees
 // every state between two events. A final error ends the subscription, and
 // others only end the wait.
 func (s *AreaSubscription) step(ctx context.Context) (event Event, final bool, err error) {
 	s.mu.Lock()
+	if followUp := s.followUp; followUp != nil {
+		defer s.mu.Unlock()
+		s.followUp = nil
+		return followUp(), false, nil
+	}
 	err = s.start()
 	s.mu.Unlock()
 	if err != nil {
@@ -624,6 +640,11 @@ func (s *AreaSubscription) receive() {
 func (s *AreaSubscription) handleEvent(event Event) (Event, error) {
 	s.attempts = 0
 	switch e := event.(type) {
+	case *areaCutEvent:
+		// The move happens at its place in the stream. Every push before it is
+		// of the old areas, and a push after it says nothing about chunks that left.
+		s.moving = false
+		return s.moved(s.heading), nil
 	case *ResyncEvent:
 		reason := AreaResetResync
 		if e.Position.Epoch != s.epoch {
@@ -727,7 +748,7 @@ func (s *AreaSubscription) requestMove() {
 	if target == nil || s.moving {
 		return
 	}
-	s.moving = true
+	s.moving, s.heading = true, target
 	w := s.watch
 	s.run(func(session *areaSession) func() (Event, error) {
 		err := s.retry(session.ctx, func() error {
@@ -738,8 +759,7 @@ func (s *AreaSubscription) requestMove() {
 			if err != nil {
 				return nil, s.lost(err)
 			}
-			s.moving = false
-			return s.moved(target), nil
+			return nil, nil
 		}
 	})
 }
@@ -1099,9 +1119,6 @@ func (s *AreaSubscription) noteLoss(err error, attached bool) error {
 		}
 		s.restarts++
 		s.restart = AreaResetResync
-		if errors.Is(err, errAreaSource) {
-			s.restart = AreaResetEpoch
-		}
 	} else if !canReattach(err, attached) {
 		return err
 	}
@@ -1178,7 +1195,7 @@ func (s *AreaSubscription) reattach() error {
 // openWatch opens a watch without its own reconnects: this subscription
 // decides which state a new stream can continue.
 func (s *AreaSubscription) openWatch(ctx context.Context, target *areaTarget, after *Position, projection *watchProjection) (*Watch, error) {
-	w, err := s.base.openWatch(ctx, s.table, WatchOptions{Areas: target.areas, Areas3D: target.areas3D, Columns: s.columns, Chunks: true, After: after}, projection)
+	w, err := s.base.openWatch(ctx, s.table, WatchOptions{Areas: target.areas, Areas3D: target.areas3D, Columns: s.columns, Chunks: true, After: after}, projection, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1211,18 +1228,18 @@ func (s *AreaSubscription) attach(w *Watch, target *areaTarget, after *Position)
 		names = slices.Clone(w.columnNames)
 		projection = &watchProjection{epoch: w.columnEpoch, ids: slices.Clone(w.columnIDs)}
 	}
+	var moved Event
+	if target.clause != s.target.clause {
+		moved = s.moved(target)
+	}
+	if s.wanted != nil && s.wanted.clause == s.target.clause {
+		s.wanted = nil
+	}
 	start := w.Start()
 	if after != nil && start.Epoch == after.Epoch {
 		s.names, s.projection = names, projection
-		if target == s.target {
-			return nil, nil
-		}
-		return s.moved(target), nil
+		return moved, nil
 	}
-	if s.wanted == target {
-		s.wanted = nil
-	}
-	s.target = target
 	reason := restart
 	switch {
 	case source != previous || restart == AreaResetServer:
@@ -1232,9 +1249,17 @@ func (s *AreaSubscription) attach(w *Watch, target *areaTarget, after *Position)
 	case reason == "":
 		reason = AreaResetResync
 	}
-	event := s.reset(reason, start)
-	s.names, s.projection = names, projection
-	return event, nil
+	reset := func() Event {
+		event := s.reset(reason, start)
+		s.names, s.projection = names, projection
+		return event
+	}
+	if moved == nil {
+		return reset(), nil
+	}
+	// The caller hears of the move first, with the chunks that left.
+	s.followUp = reset
+	return moved, nil
 }
 
 func (s *AreaSubscription) coord(point areastate.Point) AreaCoord {

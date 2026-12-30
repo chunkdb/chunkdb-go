@@ -1,9 +1,14 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"reflect"
+	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -57,6 +62,49 @@ func compareArea(ctx context.Context, t *testing.T, s *chunkdb.AreaSubscription,
 	}
 }
 
+// firstScan forwards connections to the server and reports the first page
+// that a client reads. It returns its address.
+func firstScan(t *testing.T, target string, act func()) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	var once sync.Once
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			server, err := net.Dial("tcp", target)
+			if err != nil {
+				_ = client.Close()
+				continue
+			}
+			go func() {
+				_, _ = io.Copy(client, server)
+				_ = client.Close()
+			}()
+			go func() {
+				defer server.Close()
+				buffer := make([]byte, 64<<10)
+				for {
+					n, err := client.Read(buffer)
+					if bytes.Contains(buffer[:n], []byte("SCAN CHUNKS")) {
+						once.Do(act)
+					}
+					if _, writeErr := server.Write(buffer[:n]); err != nil || writeErr != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return listener.Addr().String()
+}
+
 func TestIntegrationAreaSubscriptionWritesDuringLoads(t *testing.T) {
 	server := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{Workers: 4})
 	client, writer := testclient.Connect(t, server, nil), testclient.Connect(t, server, nil)
@@ -77,7 +125,11 @@ func TestIntegrationAreaSubscriptionWritesDuringLoads(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var last uint64 // read after the writer has stopped
+	var last atomic.Uint64
+	var commits, atFirstPage atomic.Int64
+	atFirstPage.Store(-1)
+	proxy := firstScan(t, net.JoinHostPort(server.Host, strconv.Itoa(server.Port)), func() { atFirstPage.Store(commits.Load()) })
+	reader := testclient.Connect(t, server, func(o *chunkdb.Options) { o.Addresses = []string{proxy} })
 	writes := int64(0)
 	write := func() error {
 		x, y := writes*7%24*4, writes*5%24*4
@@ -97,14 +149,52 @@ func TestIntegrationAreaSubscriptionWritesDuringLoads(t *testing.T) {
 			revision, err = writer.DeleteBlock(ctx, table, x, y)
 		}
 		writes++
-		last = max(last, revision)
+		commits.Add(1)
+		last.Store(max(last.Load(), revision))
 		return err
 	}
 	var s *chunkdb.AreaSubscription
 	area := chunkdb.Area{CX1: 15, CY1: 15}
+	// The version that the caller has of each chunk, from the first load on.
+	versions := map[[2]int64]uint64{}
+	newer := func(cx, cy int64, version uint64) {
+		at := [2]int64{cx, cy}
+		if version <= versions[at] {
+			t.Fatalf("chunk %d %d repeats version %d", cx, cy, version)
+		}
+		versions[at] = version
+	}
+	seen := func(event chunkdb.Event) {
+		switch e := event.(type) {
+		case *chunkdb.AreaLoadEvent:
+			for _, chunk := range e.Chunks {
+				newer(chunk.CX, chunk.CY, chunk.Version)
+			}
+		case *chunkdb.AreaChangeEvent:
+			for _, chunk := range e.Chunks {
+				newer(chunk.CX, chunk.CY, chunk.Version)
+			}
+		case *chunkdb.AreaMoveEvent:
+			// A chunk that comes back is loaded again, maybe at the same version.
+			for _, chunk := range e.Released {
+				delete(versions, [2]int64{chunk.CX, chunk.CY})
+			}
+		case *chunkdb.AreaResetEvent:
+			t.Fatalf("unexpected reset: %s", e.Reason)
+		}
+	}
+	next := func() chunkdb.Event {
+		event, err := s.Next(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen(event)
+		return event
+	}
+	duringMoves := 0
 	for round := range int64(6) {
 		var stop atomic.Bool
-		before, written := writes, make(chan error, 1)
+		written := make(chan error, 1)
 		go func() {
 			for !stop.Load() {
 				if err := write(); err != nil {
@@ -114,61 +204,48 @@ func TestIntegrationAreaSubscriptionWritesDuringLoads(t *testing.T) {
 			}
 			written <- nil
 		}()
-		// Small pages, so that many writes run between two of them.
+		// Small pages, so that writes commit between two of them.
 		if s == nil {
 			var err error
-			if s, err = client.SubscribeArea(ctx, table, chunkdb.AreaOptions{Area: &area, PageSize: 8}); err != nil {
+			if s, err = reader.SubscribeArea(ctx, table, chunkdb.AreaOptions{Area: &area, PageSize: 8}); err != nil {
 				t.Fatal(err)
 			}
 			defer s.Close()
+			// The second of two commits after the first page began after it too.
+			if first := atFirstPage.Load(); first < 0 || commits.Load() < first+2 {
+				t.Fatal("no write ran during the first load")
+			}
+			for _, chunk := range s.Chunks() {
+				versions[[2]int64{chunk.CX, chunk.CY}] = chunk.Version
+			}
 		} else {
 			area = chunkdb.Area{CX0: round, CY0: round % 3, CX1: 15 + round, CY1: 15 + round%3}
 			if err := s.Move(area); err != nil {
 				t.Fatal(err)
 			}
-		}
-		versions := map[[2]int64]uint64{}
-		newer := func(cx, cy int64, version uint64) {
-			at := [2]int64{cx, cy}
-			if version <= versions[at] {
-				t.Fatalf("chunk %d %d repeats version %d", cx, cy, version)
+			for moved := false; !moved; {
+				_, moved = next().(*chunkdb.AreaMoveEvent)
 			}
-			versions[at] = version
-		}
-		seen := func(event chunkdb.Event) {
-			switch e := event.(type) {
-			case *chunkdb.AreaLoadEvent:
-				for _, chunk := range e.Chunks {
-					newer(chunk.CX, chunk.CY, chunk.Version)
-				}
-			case *chunkdb.AreaChangeEvent:
-				for _, chunk := range e.Chunks {
-					newer(chunk.CX, chunk.CY, chunk.Version)
-				}
-			case *chunkdb.AreaMoveEvent:
-				for _, chunk := range e.Released {
-					delete(versions, [2]int64{chunk.CX, chunk.CY})
-				}
-			case *chunkdb.AreaResetEvent:
-				t.Fatalf("unexpected reset: %s", e.Reason)
+			before := last.Load()
+			for !s.Complete() {
+				next()
+			}
+			if last.Load() > before {
+				duringMoves++
 			}
 		}
-		for events := 0; events < 40 || !s.Complete(); events++ {
-			event, err := s.Next(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			seen(event)
+		for events := 0; events < 40; events++ {
+			next()
 		}
 		stop.Store(true)
 		if err := <-written; err != nil {
 			t.Fatal(err)
 		}
-		if writes == before {
-			t.Fatal("no write ran during the load")
-		}
-		settleArea(ctx, t, s, last, seen)
+		settleArea(ctx, t, s, last.Load(), seen)
 		compareArea(ctx, t, s, client, table, area)
+	}
+	if duringMoves == 0 {
+		t.Fatal("no write ran while a move was loading")
 	}
 }
 
