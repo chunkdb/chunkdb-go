@@ -41,7 +41,8 @@ func isStaleInvalidArgument(err error) bool {
 	}
 	switch reason {
 	case followerReason, "no_index", "index_unavailable", "index_candidate_limit",
-		"feature_disabled", ReasonIDReused, ReasonIDResultTooLarge, ReasonIncompatibleColumns:
+		"feature_disabled", ReasonIDReused, ReasonIDResultTooLarge, ReasonIncompatibleColumns,
+		ReasonPositionGroup, ReasonPositionVersion, ReasonPositionUnknown, "position_invalid":
 		return false
 	default:
 		return !terminalErrorReply(typed.Command, typed.ServerCode, reason, keyed)
@@ -178,8 +179,12 @@ func reserveSchema(ctx context.Context, s session, command string, write bool) (
 
 // withSchema runs fn with the schema of table, fetching it when none is
 // cached. When fn reports a stale schema, it fetches the schema again and runs
-// fn once more.
+// fn once more. A read that a member could not serve runs again on another one.
 func withSchema[T any](ctx context.Context, s session, table string, fn func(context.Context, *Schema) (T, error)) (T, error) {
+	return repeatRead(ctx, s, func(ctx context.Context) (T, error) { return withMemberSchema(ctx, s, table, fn) })
+}
+
+func withMemberSchema[T any](ctx context.Context, s session, table string, fn func(context.Context, *Schema) (T, error)) (T, error) {
 	ctx, release, err := reserveSchema(ctx, s, "DESCRIBE", false)
 	if err != nil {
 		var zero T
@@ -249,14 +254,16 @@ func (c *Client) Schema(ctx context.Context, table string) (*Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	ctx, err = c.pinSchemaConnection(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if schema := c.cachedSchema(name, schemaConnection(ctx, c)); schema != nil {
-		return schema.clone(), nil
-	}
-	schema, err := c.fetchSchema(ctx, name)
+	schema, err := repeatRead(ctx, c, func(ctx context.Context) (*Schema, error) {
+		ctx, err := c.pinSchemaConnection(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if schema := c.cachedSchema(name, schemaConnection(ctx, c)); schema != nil {
+			return schema, nil
+		}
+		return c.fetchSchema(ctx, name)
+	})
 	return schema.clone(), err
 }
 
@@ -267,7 +274,7 @@ func (c *Client) Describe(ctx context.Context, table string) (*Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	schema, err := c.fetchSchema(ctx, name)
+	schema, err := repeatRead(ctx, c, func(ctx context.Context) (*Schema, error) { return c.fetchSchema(ctx, name) })
 	return schema.clone(), err
 }
 

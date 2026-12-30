@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -333,3 +334,38 @@ func isFramingError(err error) bool {
 	var framing *FramingError
 	return errors.As(err, &framing)
 }
+
+func TestReadMessageTakesAnAttributeBeforeEveryReply(t *testing.T) {
+	const attribute = "|2\r\n$8\r\nposition\r\n$1\r\nx\r\n+later\r\n*2\r\n_\r\n#t\r\n"
+	bounded := &AreaReplyLimits{MaxBytes: 32, MaxChunks: 4}
+	for _, reply := range []string{"+OK\r\n", "-ERR BUSY full\r\n", ":1\r\n", "(18446744073709551615\r\n", ",1.5\r\n", "#t\r\n",
+		"_\r\n", "$2\r\nab\r\n", "*1\r\n:1\r\n", "%1\r\n+a\r\n:1\r\n", ">1\r\n+change\r\n"} {
+		for _, limits := range []*AreaReplyLimits{nil, bounded} {
+			reader := bufio.NewReader(oneByte{strings.NewReader(attribute + reply + reply)})
+			found, first, err := ReadMessage(reader, limits)
+			if err != nil || len(found) != 2 || string(found[0].Value.Bulk) != "x" {
+				t.Fatalf("%q: %+v %v", reply, found, err)
+			}
+			found, second, err := ReadMessage(reader, limits)
+			if err != nil || found != nil || !reflect.DeepEqual(first, second) {
+				t.Fatalf("%q: %+v %+v %v", reply, first, second, err)
+			}
+		}
+	}
+	// The limits of an area reply bound the reply behind the attribute.
+	if _, _, err := ReadMessage(bufio.NewReader(strings.NewReader(attribute+"$40\r\n"+strings.Repeat("a", 40)+"\r\n")), bounded); err == nil {
+		t.Fatal("the reply limit was not applied")
+	}
+	for _, input := range []string{"|-1\r\n+OK\r\n", "|1\r\n+a\r\n-ERR BUSY\r\n+OK\r\n", "|0\r\n|0\r\n+OK\r\n", "*1\r\n|0\r\n:1\r\n",
+		"|1\r\n+a\r\n$70000\r\n", "|99999999\r\n", "|1\r\n+a\r\n"} {
+		if _, _, err := ReadMessage(bufio.NewReader(strings.NewReader(input)), nil); err == nil {
+			t.Fatalf("accepted %q", input)
+		}
+	}
+}
+
+// oneByte delivers one byte per read.
+
+type oneByte struct{ r io.Reader }
+
+func (o oneByte) Read(p []byte) (int, error) { return o.r.Read(p[:min(1, len(p))]) }

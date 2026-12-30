@@ -3,6 +3,7 @@ package chunkdb
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -391,7 +392,12 @@ func (c *Client) copyOptions() *Client {
 	c.loginMu.Lock()
 	opts := c.opts
 	c.loginMu.Unlock()
-	return &Client{opts: opts, slots: make(chan struct{}, opts.pipelineDepth), dialGate: make(chan struct{}, 1), txGate: make(chan struct{}, 1), schemas: make(map[string]*Schema)}
+	// A watch or a backup has a connection of its own and requires no position.
+	if c.positions.carry {
+		opts.sessionOptions = maps.Clone(opts.sessionOptions)
+		delete(opts.sessionOptions, positionsOption)
+	}
+	return &Client{opts: opts, positions: &positionState{}, slots: make(chan struct{}, opts.pipelineDepth), dialGate: make(chan struct{}, 1), txGate: make(chan struct{}, 1), schemas: make(map[string]*Schema)}
 }
 
 // Watch opens a dedicated connection without consuming a pool lease.

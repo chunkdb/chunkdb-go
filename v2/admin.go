@@ -871,7 +871,7 @@ func (cn *conn) handOffBackupStream() {
 		_ = cn.shutdown(protocolErrorf(backupStreamCommand, "expected +BACKUP STREAM"))
 		return
 	}
-	cn.deliverReply(Reply{Kind: ReplySimple, Text: backupStreamCommand})
+	cn.deliverReply(Reply{Kind: ReplySimple, Text: backupStreamCommand}, ReadPosition{})
 }
 
 // backupFrameReader removes RESP framing and exposes EOF only after the

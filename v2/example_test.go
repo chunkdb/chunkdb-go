@@ -395,6 +395,47 @@ func ExampleConnectPool() {
 	// docs:end ExampleConnectPool
 }
 
+// ExampleConnect_readOwnWrites is checked against docs/CONNECTIONS.md by the integration runner.
+func ExampleConnect_readOwnWrites() {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// docs:begin ExampleConnect_readOwnWrites
+	client, err := chunkdb.Connect(ctx, chunkdb.Options{URI: os.Getenv("CHUNKDB_URI"), ReadOwnWrites: true})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := client.SetBlock(ctx, "world_go", 0, 0, chunkdb.Record{"tile": 3}); err != nil {
+		log.Fatal(err)
+	}
+	block, err := client.GetBlock(ctx, "world_go", 0, 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("own write:", block["tile"])
+
+	// Give the position to another client or process.
+	position := client.ReadPosition().Text
+	other, err := chunkdb.ConnectURI(ctx, os.Getenv("CHUNKDB_URI"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer other.Close()
+	block, err = other.GetBlock(chunkdb.AfterPosition(ctx, position), "world_go", 0, 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("other client:", block["tile"])
+
+	// Ask the leader for everything acknowledged so far.
+	block, err = other.GetBlock(chunkdb.AfterLatest(ctx), "world_go", 0, 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println("latest:", block["tile"])
+	// docs:end ExampleConnect_readOwnWrites
+}
+
 // ExampleClient_CreateUser is checked against docs/USERS.md by the integration runner.
 func ExampleClient_CreateUser() {
 	ctx, client, close := documentationClient()
@@ -510,6 +551,7 @@ var documentationExamples = map[string]func(){
 	"ExampleClient_CreateSlot":         ExampleClient_CreateSlot,
 	"ExampleConnect":                   ExampleConnect,
 	"ExampleConnectPool":               ExampleConnectPool,
+	"ExampleConnect_readOwnWrites":     ExampleConnect_readOwnWrites,
 	"ExampleClient_CreateUser":         ExampleClient_CreateUser,
 	"ExampleParseBits":                 ExampleParseBits,
 	"ExampleClient_Migrate":            ExampleClient_Migrate,

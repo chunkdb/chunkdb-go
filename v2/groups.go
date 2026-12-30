@@ -17,7 +17,8 @@ type GroupOptions struct {
 	// ID optionally selects an expected 32-digit lowercase hexadecimal
 	// group ID. Otherwise the first authenticated member establishes it.
 	ID string
-	// ReadPreference defaults to [ReadLeader]. Follower reads can lag.
+	// ReadPreference defaults to [ReadLeader]. Follower reads can lag. Set
+	// [Options.ReadOwnWrites] to see the client's own writes there.
 	ReadPreference ReadPreference
 }
 

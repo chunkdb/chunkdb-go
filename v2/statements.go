@@ -54,6 +54,10 @@ func replyKeyIs(reply Reply, key string) bool {
 
 // Do runs [Client.Do] on a leased client.
 func (p *Pool) Do(ctx context.Context, statement string, params ...[]byte) (Reply, error) {
+	ctx, statement, err := takeAfter(ctx, statement)
+	if err != nil {
+		return Reply{}, err
+	}
 	if err := checkOneShot(statement, p.group != nil); err != nil {
 		return Reply{}, err
 	}
@@ -77,12 +81,18 @@ func (p *Pool) Ping(ctx context.Context) error {
 // for subscriptions, and [Client.OpenReplicationPeer] for peer commands.
 // Do rejects these connection-bound commands, including on a leased client.
 // In a managed group it also rejects HELLO, AUTH and every REPLICATION statement.
+// An AFTER clause before the statement replaces the position that ctx or the
+// client requires. Its WITHIN should be below [Options.CommandTimeout].
 //
 // BACKUP TO paths refer to the server's filesystem. Use [Client.BackupStream]
 // for BACKUP STREAM.
 // Table statements invalidate the affected cached schemas, including renames,
 // swaps, restores and table changes inside MIGRATE.
 func (c *Client) Do(ctx context.Context, statement string, params ...[]byte) (Reply, error) {
+	ctx, statement, err := takeAfter(ctx, statement)
+	if err != nil {
+		return Reply{}, err
+	}
 	if err := checkOneShot(statement, c.opts.group != nil); err != nil {
 		return Reply{}, err
 	}

@@ -44,6 +44,7 @@ var documentationExampleNames = map[string]bool{
 	"ExampleClient_CreateSlot":         true,
 	"ExampleConnect":                   true,
 	"ExampleConnectPool":               true,
+	"ExampleConnect_readOwnWrites":     true,
 	"ExampleClient_CreateUser":         true,
 	"ExampleParseBits":                 true,
 	"ExampleClient_Migrate":            true,
@@ -132,6 +133,9 @@ func TestIntegrationDocumentationExamples(t *testing.T) {
 				t.Logf("server: %s; protocol: %d", client.ServerInfo().ServerVersion, client.ServerInfo().Protocol)
 				if name == "ExampleClient_SetBlock_requestID" && !client.ServerInfo().Supports("request_ids") {
 					t.Skip("the server has no request IDs")
+				}
+				if name == "ExampleConnect_readOwnWrites" && !client.ServerInfo().Supports("read_positions") {
+					t.Skip("the server has no read positions")
 				}
 				if err := client.CreateTable(ctx, "world_go", chunkdb.TableSpec{
 					Columns:    []chunkdb.ColumnDef{{Name: "tile", Type: chunkdb.TypeUint(8)}, {Name: "label", Type: chunkdb.TypeText(16)}},

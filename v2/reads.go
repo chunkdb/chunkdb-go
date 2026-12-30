@@ -904,6 +904,12 @@ func (tx *Tx) areaInfo(context.Context) (*ServerInfo, error) {
 }
 
 func getAreaPage(ctx context.Context, s session, table string, request areaPageRequest, columns []string) (AreaPage3D, error) {
+	return repeatRead(ctx, s, func(ctx context.Context) (AreaPage3D, error) {
+		return getMemberAreaPage(ctx, s, table, request, columns)
+	})
+}
+
+func getMemberAreaPage(ctx context.Context, s session, table string, request areaPageRequest, columns []string) (AreaPage3D, error) {
 	command := "GET AREA"
 	if request.blocks {
 		command = "GET BLOCKS"
@@ -2632,6 +2638,12 @@ func (p *Pool) GetBlocksWhereRaw(ctx context.Context, table, where string, param
 }
 
 func getBlocksWhereRaw(ctx context.Context, s session, table, where string, params [][]byte, opts BlockLookupOptions, columns []string) (BlockLookupPage, error) {
+	return repeatRead(ctx, s, func(ctx context.Context) (BlockLookupPage, error) {
+		return getMemberBlocksWhere(ctx, s, table, where, params, opts, columns)
+	})
+}
+
+func getMemberBlocksWhere(ctx context.Context, s session, table, where string, params [][]byte, opts BlockLookupOptions, columns []string) (BlockLookupPage, error) {
 	const command = "GET BLOCKS"
 	condition, err := conditionText(command, &Condition{Text: where})
 	if err != nil {

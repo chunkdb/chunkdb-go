@@ -532,9 +532,14 @@ type replyBudget struct {
 	limits    AreaReplyLimits
 	remaining uint64
 	slots     uint64
+	// attribute marks the budget of an attribute before a reply.
+	attribute bool
 }
 
 func (b *replyBudget) exceed(reason string) error {
+	if b.attribute {
+		return protocolErrorf("", "the attribute before a reply exceeds %d bytes", maxAttributeBytes)
+	}
 	return protocolErrorf("GET AREA", "reply exceeds its negotiated %d-byte or %d-cell bound: %s", b.limits.MaxBytes, b.limits.MaxChunks, reason)
 }
 
@@ -592,6 +597,54 @@ func (b *replyBudget) line(reader *bufio.Reader) (string, error) {
 			return text, nil
 		}
 	}
+}
+
+// maxAttributeBytes bounds the encoded attribute before a reply.
+const maxAttributeBytes = 64 << 10
+
+// ReadMessage reads the next reply and the attribute that describes it, if the
+// server sent one. The limits are those of the reply alone.
+func ReadMessage(reader *bufio.Reader, limits *AreaReplyLimits) (attribute []MapEntry, reply Reply, err error) {
+	if attribute, err = readAttribute(reader); err != nil {
+		return nil, Reply{}, err
+	}
+	reply, err = ReadReplyLimited(reader, limits)
+	return attribute, reply, err
+}
+
+func readAttribute(reader *bufio.Reader) ([]MapEntry, error) {
+	prefix, err := reader.Peek(1)
+	if err != nil || prefix[0] != '|' {
+		return nil, err
+	}
+	if _, err := reader.Discard(1); err != nil {
+		return nil, err
+	}
+	budget := &replyBudget{remaining: maxAttributeBytes, slots: maxAttributeBytes, attribute: true}
+	line, err := budget.line(reader)
+	if err != nil {
+		return nil, err
+	}
+	count, err := parseCount(line, "attribute")
+	if err != nil {
+		return nil, err
+	}
+	if err := budget.aggregate(uint64(count), true, replyShapeNone); err != nil {
+		return nil, err
+	}
+	var entries []MapEntry
+	for range count {
+		key, err := readReplyAtLimited(reader, 1, budget, replyShapeNone)
+		if err != nil {
+			return nil, err
+		}
+		value, err := readReplyAtLimited(reader, 1, budget, replyShapeNone)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, MapEntry{Key: key, Value: value})
+	}
+	return entries, nil
 }
 
 func ReadReplyLimited(reader *bufio.Reader, limits *AreaReplyLimits) (Reply, error) {
