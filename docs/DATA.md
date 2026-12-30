@@ -261,6 +261,7 @@ See the server's [downsampled areas](https://github.com/chunkdb/chunkdb/blob/mai
 Client, Pool and Tx expose these methods and require the advertised `area_paging` feature.
 Each page contains `Chunks`, `SchemaVersion`, `More` and `After`; pass its cursor with the same selector and projection to continue.
 Limit zero uses the negotiated maximum.
+On a server with the `area_within` capability, `After` can lie outside the selection. The page starts at the first selected chunk after it. An older server refuses such a cursor.
 The cursor advances across requested empty cells, so an unfinished page may contain no populated chunks.
 A completed page always has a nil cursor, including when its final page contains populated chunks.
 The server can shorten pages at its response-byte limit.
@@ -274,6 +275,34 @@ An oversized or malformed response closes the connection; a later independent ca
 Typed area methods admit at most 4194304 combined block-column and chunk-metadata values across the complete area before allocating chunk value arrays.
 Select fewer columns or request smaller pages when this limit is exceeded.
 Use `Do` with a bounded GET AREA page to retain checked raw forms without dense typed decoding.
+
+## Divide a round area
+
+Set `Within` to keep only the chunks of a round area inside a box, corners included.
+
+<!-- go-example: ExampleClient_GetAreaAroundPage -->
+```go
+for _, box := range []chunkdb.Area{{CX0: 0, CY0: -1, CX1: 0, CY1: 1}, {CX0: 1, CY0: -1, CX1: 1, CY1: 1}} {
+	page, err := client.GetAreaAroundPage(ctx, "world_go", 0, 0, 1, chunkdb.AreaPageOptions{Unpaged: true, Within: &box})
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, entry := range page.Chunks {
+		fmt.Println("chunk", entry.CX, entry.CY)
+	}
+}
+```
+
+```output
+chunk 0 0
+chunk 1 0
+```
+
+- `AreaPageOptions.Within` applies to `GetAreaAroundPage` and `ReadAreaAroundPage`. `Around.Within` applies to every call that takes a `ChunkSelector`: scans, aggregates, area writes, copies and `CheckTable`. Use the 3D forms on a 3D table.
+- The server must report the `area_within` capability. Otherwise the client sends no statement with the box.
+- Limits and transaction reads count only the chunks inside the box. If it leaves no chunk, the call selects nothing.
+- The position of `CopyArea` and `MoveArea` belongs to the corner of the whole ball, so all parts take the same position.
+- To read the parts together, ask for a page of each part with the same `After`. Of the parts with `More` take the lowest `After`, keep the chunks up to it, and use it as the next cursor for every part.
 
 ## Write an area
 

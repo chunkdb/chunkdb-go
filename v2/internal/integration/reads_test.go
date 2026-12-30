@@ -509,6 +509,65 @@ func TestIntegrationSelectionsAndExtendedStats(t *testing.T) {
 	}
 }
 
+// TestIntegrationAreaWithin divides a round area into two boxes. The parts
+// together hold the chunks of the whole one.
+func TestIntegrationAreaWithin(t *testing.T) {
+	client := testclient.Connect(t, integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{}), nil)
+	if !client.ServerInfo().Supports("area_within") {
+		t.Skip("the server does not report area_within")
+	}
+	ctx := t.Context()
+	createTable(t, client, "field", chunkdb.TableSpec{ChunkWidth: 2, ChunkHeight: 2, Columns: []chunkdb.ColumnDef{{Name: "n", Type: chunkdb.TypeUint(8)}}})
+	if _, err := client.SetArea(ctx, "field", chunkdb.ChunkSelector{Blocks: &chunkdb.BlockRange{X0: -4, Y0: -4, X1: 3, Y1: 3}}, chunkdb.Record{"n": 1},
+		chunkdb.AreaWriteOptions{Where: chunkdb.Where("NOT EXISTS")}); err != nil {
+		t.Fatal(err)
+	}
+	left, right := &chunkdb.Area{CX0: -9, CY0: -9, CX1: -1, CY1: 9}, &chunkdb.Area{CX0: 0, CY0: -9, CX1: 9, CY1: 9}
+	ball := func(within *chunkdb.Area) chunkdb.ChunkSelector {
+		return chunkdb.ChunkSelector{Around: &chunkdb.Around{Radius: 1, Within: within}}
+	}
+	for _, tc := range []struct {
+		within *chunkdb.Area
+		blocks int64
+	}{{nil, 20}, {left, 4}, {right, 16}, {&chunkdb.Area{CX0: 1, CY0: 1, CX1: 9, CY1: 9}, 0}} {
+		result, err := client.Aggregate(ctx, "field", ball(tc.within), chunkdb.CountAll())
+		if err != nil || result.Values[0] != tc.blocks {
+			t.Fatal(tc, result, err)
+		}
+	}
+	whole, err := client.GetAreaAroundPage(ctx, "field", 0, 0, 1, chunkdb.AreaPageOptions{Unpaged: true, Within: left})
+	if err != nil || len(whole.Chunks) != 1 || whole.Chunks[0].CX != -1 {
+		t.Fatal(whole, err)
+	}
+	// One cursor continues both parts.
+	after := &chunkdb.ChunkCoord{CX: -1, CY: 0}
+	page, err := client.GetAreaAroundPage(ctx, "field", 0, 0, 1, chunkdb.AreaPageOptions{Limit: 2, After: after, Within: right})
+	if err != nil || !page.More || len(page.Chunks) != 2 || *page.After != (chunkdb.ChunkCoord{}) {
+		t.Fatal(page, err)
+	}
+	if page, err = client.GetAreaAroundPage(ctx, "field", 0, 0, 1, chunkdb.AreaPageOptions{Limit: 2, After: page.After, Within: left}); err != nil || page.More || len(page.Chunks) != 0 {
+		t.Fatal(page, err)
+	}
+	selector := ball(right)
+	scan, err := client.ScanChunksWithOptions(ctx, "field", chunkdb.ScanOptions{Selector: &selector})
+	if err != nil || len(scan.Chunks) != 4 {
+		t.Fatal(scan, err)
+	}
+	if _, err := client.CheckTable(ctx, "field", ball(left)); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := client.SetArea(ctx, "field", ball(left), chunkdb.Record{"n": 2}, chunkdb.AreaWriteOptions{}); err != nil || result.Chunks != 1 || result.Blocks != 4 {
+		t.Fatal(result, err)
+	}
+	// The position belongs to the corner of the whole ball.
+	if result, err := client.CopyArea(ctx, "field", "field", ball(left), chunkdb.BlockPoint3D{X: 98, Y: 98}, chunkdb.AreaCopyOptions{}); err != nil || result.Blocks != 4 {
+		t.Fatal(result, err)
+	}
+	if block, err := client.GetBlock(ctx, "field", 98, 100); err != nil || block["n"] != uint64(2) {
+		t.Fatal(block, err)
+	}
+}
+
 func TestIntegrationBlockSelection3D(t *testing.T) {
 	c := testclient.Connect(t, integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{}), nil)
 	ctx := t.Context()
@@ -574,6 +633,14 @@ func TestIntegrationConfiguredAreaPages(t *testing.T) {
 					done, err := client.GetAreaPage(t.Context(), "", 0, 0, 5, 0, chunkdb.AreaPageOptions{After: &chunkdb.ChunkCoord{CX: 5, CY: 0}})
 					if err != nil || done.After != nil || done.More {
 						t.Fatal(done, err)
+					}
+					past, err := client.GetAreaPage(t.Context(), "", 0, 0, 5, 0, chunkdb.AreaPageOptions{After: &chunkdb.ChunkCoord{CX: 6, CY: 0}})
+					if info.Supports("area_within") {
+						if err != nil || past.More || len(past.Chunks) != 0 {
+							t.Fatal(past, err)
+						}
+					} else if !chunkdb.IsCode(err, chunkdb.CodeInvalidArgument) {
+						t.Fatal("cursor outside the area", err)
 					}
 					if _, err := client.Transaction(t.Context(), func(tx *chunkdb.Tx) error {
 						_, err := tx.GetAreaPage(t.Context(), "", 0, 0, 5, 0, chunkdb.AreaPageOptions{Limit: 2})
