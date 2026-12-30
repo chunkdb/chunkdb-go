@@ -217,6 +217,9 @@ const (
 	// ReasonSplitTransactions: RESTORE TABLE would restore one table's part of
 	// a transaction over several tables. See [RestoreOptions.AllowSplit].
 	ReasonSplitTransactions = "split_transactions"
+	// ReasonIncompatibleColumns: COPY found a column of the source that the
+	// target lacks or has with another type. Nothing was written.
+	ReasonIncompatibleColumns = "incompatible_columns"
 	// ReasonSlotDropped: the slot was dropped. It is the Reason of SLOT_LOST
 	// when a watch opens and [ErrorMetadata.SlotReason] when it ends one.
 	ReasonSlotDropped = "slot_dropped"
@@ -383,7 +386,9 @@ const (
 // ConflictError is returned when the server ends a transaction with
 // CONFLICT, at COMMIT or at any statement inside it. The transaction has
 // ended and nothing of it was written; running it again may succeed.
-// [Client.Transaction] runs it again before it returns this error. It wraps
+// [Client.Transaction] runs it again before it returns this error.
+// [Client.CopyArea] and [Client.MoveArea] can also return it with
+// [ConflictTableChanged] or [ConflictDuration]. It wraps
 // the server's [*Error] (code [CodeConflict]) and matches [ErrConflict] and
 // [ErrServer].
 type ConflictError struct {
