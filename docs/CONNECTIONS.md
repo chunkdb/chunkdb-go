@@ -180,8 +180,21 @@ this server is in no group
 | `waiting`, `joining` | It looks for its group, or a group admits it. `Reason` and `Detail` say what it waits for. It refuses other statements, and discovery skips it. |
 | `bootstrapped` | It is a member. |
 
-In a managed group the read preference selects the server. `LeaderReplicationGroup(ctx)` always asks the leader, which alone reports `Progress`, `Joining` and `FailuresTolerated`.
+In a managed group the read preference selects the server. `LeaderReplicationGroup(ctx)` always asks the leader, which alone reports `Progress`, `Joining`, `FailuresTolerated` and `PendingChanges`.
 
+```go
+group, err := client.LeaderReplicationGroup(ctx)
+if err != nil {
+	log.Fatal(err)
+}
+for _, change := range group.PendingChanges {
+	fmt.Println(change.Kind, change.MemberID, change.State)
+}
+```
+
+- `PendingChanges` lists the changes of the members that are not complete. Stop no member while one of them has another state than `waiting`. The list is empty if there is none, and nil on another member or an earlier server. Later servers can report other kinds and states. `FromConfiguration` is the `ConfigurationIndex` before the change, so you can recognize your own `AtConfiguration`.
+- `EntryVersion` and `KnownFeatures` say what the program of a member knows, `LogEntryVersion` and `LogFeatures` what its log and directory need. Compare them on every member before you go back to an old program. `Progress` has the first two of each other member, nil if it has not told this leader. All four are nil on an earlier server. [Meaning of the numbers](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#versions-of-the-members)
+- `PeerSecretDigests` has a digest of each peer secret that this member accepts, first the one that it sends. Members with the same secret show the same digest. Only a user with ADMIN on `*` gets it, otherwise it is nil. An empty list means that the member cannot read its file.
 - `Voters`, `IncomingVoters` and `Learners` are the committed members. A removed member leaves all three lists.
 - `Role` is `leader`, `follower`, `candidate`, `learner`, `joining`, `removed` or `fenced`. A `joining` member still copies its first directory and serves no data.
 - `Joining` lists the servers that wait to replace the member with the same ID.
