@@ -19,6 +19,7 @@ import (
 )
 
 var testPeer = ReplicationPeerOptions{
+	Secret:  "bWVtYmVycyBvZiB0aGUgZ3JvdXA=",
 	GroupID: strings.Repeat("a", 32), Genesis: strings.Repeat("b", 64),
 	MemberID: "db-1", Identity: "0123456789abcdef0123456789abcdef", Endpoint: "chunks://b.example/",
 	ReceiverIdentity: strings.Repeat("c", 32),
@@ -264,15 +265,33 @@ func TestReplicationPeerRecord(t *testing.T) {
 
 func TestReplicationPeerIsSeparateFromPoolLease(t *testing.T) {
 	cert, ca := testfixture.EcdsaCertificate(t)
-	login := &fakeserver.Login{User: "peer", Password: "secret", Certificate: cert.Certificate[0], Hello: func(sig string) string {
-		return groupHello(sig, groupReply("bootstrapped"))
-	}}
+	hello := func(sig string) string { return groupHello(sig, groupReply("bootstrapped")) }
+	user := &fakeserver.Login{User: "app", Password: "password", Certificate: cert.Certificate[0], Hello: hello}
+	member := &fakeserver.Login{User: "chunkdb.peer", Password: testPeer.Secret, Certificate: cert.Certificate[0], Hello: hello}
 	var mu sync.Mutex
+	members := make(map[net.Conn]bool)
 	var admitted net.Conn
 	opens := 0
-	server := fakeserver.NewTLS(t, &tls.Config{Certificates: []tls.Certificate{cert}}, login.Handler(func(server *fakeserver.Server, cn net.Conn, line string) {
+	server := fakeserver.NewTLS(t, &tls.Config{Certificates: []tls.Certificate{cert}}, func(server *fakeserver.Server, cn net.Conn, line string) {
 		mu.Lock()
 		defer mu.Unlock()
+		if strings.HasPrefix(line, "HELLO 3 USER chunkdb.peer ") {
+			members[cn] = true
+			if first := server.ParamsOf(cn)[0]; !bytes.HasPrefix(first, []byte("p=")) {
+				t.Errorf("unbound member login %s", first)
+			}
+		}
+		login := user
+		if members[cn] {
+			login = member
+		}
+		if strings.HasPrefix(line, "HELLO") || line == "AUTH $1" {
+			login.Handler(nil)(server, cn, line)
+			return
+		}
+		if members[cn] != strings.HasPrefix(line, "REPLICATION ") {
+			t.Error("statement on the wrong login", line)
+		}
 		switch line {
 		case showGroup:
 			fakeserver.WriteRaw(cn, groupReply("bootstrap_required", "voters", testfixture.RespArray()))
@@ -312,10 +331,10 @@ func TestReplicationPeerIsSeparateFromPoolLease(t *testing.T) {
 			t.Error(line)
 			fakeserver.WriteServerError(cn, "ERR INVALID_ARGUMENT unexpected statement")
 		}
-	}))
+	})
 	p := newTestPool(t, server, func(o *PoolOptions) {
 		o.MaxConnections = 1
-		o.URI = server.URI("peer:secret")
+		o.URI = server.URI("app:password")
 		o.TLS = true
 		o.CA = ca
 	})
@@ -361,7 +380,14 @@ func TestReplicationPeerIsSeparateFromPoolLease(t *testing.T) {
 	mu.Lock()
 	before := opens
 	mu.Unlock()
+	wrong = testPeer
+	wrong.Secret = "c29tZSBvdGhlciBzZWNyZXQ="
+	if _, err := open(wrong); !errors.Is(err, ErrAuth) {
+		t.Fatal(err)
+	}
 	for _, change := range []func(*ReplicationPeerOptions){
+		func(o *ReplicationPeerOptions) { o.Secret = "" },
+		func(o *ReplicationPeerOptions) { o.Secret += "\nthe second line of the file" },
 		func(o *ReplicationPeerOptions) { o.GroupID = strings.Repeat("0", 32) },
 		func(o *ReplicationPeerOptions) { o.Genesis = "" },
 		func(o *ReplicationPeerOptions) { o.Identity = o.ReceiverIdentity },

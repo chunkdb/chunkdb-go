@@ -368,9 +368,15 @@ func isMemberID(id string) bool {
 		strings.Trim(id, "abcdefghijklmnopqrstuvwxyz0123456789_-") == ""
 }
 
+// peerUser is the login name that the members of a group share. It is no user.
+const peerUser = "chunkdb.peer"
+
 // ReplicationPeerOptions names the group, the sender and the server to dial.
 // [Client.ShowReplicationGroup] reports the group values and each member.
 type ReplicationPeerOptions struct {
+	// Secret is the secret that all members of the group share: the first line
+	// of the file that --replication-peer-secret-file names on the server.
+	Secret           string
 	GroupID, Genesis string
 	// MemberID, Identity and Endpoint describe the sender. They must equal
 	// what the receiver's log has for that identity.
@@ -407,9 +413,10 @@ type ReplicationPeer struct {
 	cn     *conn
 }
 
-// OpenReplicationPeer authenticates on a separate connection to the configured
-// endpoint and checks the receiver's identity. It requires a single address,
-// verified TLS and a user with SCRAM channel binding enabled.
+// OpenReplicationPeer logs in as a member of the group on a separate connection
+// to the configured endpoint and checks the receiver's identity. The login uses
+// [ReplicationPeerOptions.Secret] and not the user of the client. It requires a
+// single address, verified TLS and channel binding.
 func (c *Client) OpenReplicationPeer(ctx context.Context, opts ReplicationPeerOptions) (*ReplicationPeer, error) {
 	const command = "REPLICATION HELLO"
 	c.mu.Lock()
@@ -419,8 +426,11 @@ func (c *Client) OpenReplicationPeer(ctx context.Context, opts ReplicationPeerOp
 		return nil, closedError(command)
 	}
 	peer := c.copyOptions()
-	if len(peer.opts.addresses) != 0 || !peer.opts.tls || peer.opts.tlsInsecure || peer.opts.uri.User == "" || peer.opts.channelBinding == ChannelBindingOff {
-		return nil, requestErrorf(command, "configure one endpoint with verified TLS and a channel-bound user login")
+	if len(peer.opts.addresses) != 0 || !peer.opts.tls || peer.opts.tlsInsecure || peer.opts.channelBinding == ChannelBindingOff {
+		return nil, requestErrorf(command, "configure one endpoint with verified TLS and channel binding")
+	}
+	if opts.Secret == "" || strings.ContainsAny(opts.Secret, "\r\n") {
+		return nil, requestErrorf(command, "supply the first line of the peer secret file, without the line end")
 	}
 	if !validIdentity(opts.GroupID) || !groupHex(opts.Genesis, 64) || !validIdentity(opts.Identity) || !validIdentity(opts.ReceiverIdentity) || opts.Identity == opts.ReceiverIdentity {
 		return nil, requestErrorf(command, "supply the group ID, the genesis and distinct sender and receiver identities")
@@ -428,6 +438,7 @@ func (c *Client) OpenReplicationPeer(ctx context.Context, opts ReplicationPeerOp
 	if _, err := groupAddress(opts.Endpoint); err != nil || !isMemberID(opts.MemberID) {
 		return nil, requestErrorf(command, "supply the member ID and the chunks:// endpoint of the sender")
 	}
+	peer.opts.uri.User, peer.opts.uri.Password = peerUser, opts.Secret
 	peer.opts.channelBinding = ChannelBindingRequire
 	cn, err := peer.connection(ctx)
 	if err != nil {
@@ -459,8 +470,8 @@ func (p *ReplicationPeer) admit(ctx context.Context, opts ReplicationPeerOptions
 }
 
 // Do sends one peer statement, such as REPLICATION FETCH SNAPSHOT, and returns
-// its raw reply. An admitted connection takes only REPLICATION statements and
-// PING. The fragments of one snapshot must come from one session.
+// its raw reply. The session has no rights: it takes only REPLICATION statements
+// and PING. The fragments of one snapshot must come from one session.
 func (p *ReplicationPeer) Do(ctx context.Context, statement string, params ...[]byte) (Reply, error) {
 	return p.execute(ctx, routing.Command(statement), statement, params)
 }
