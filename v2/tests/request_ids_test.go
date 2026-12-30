@@ -28,7 +28,7 @@ type idServer struct {
 func newIDServer(t *testing.T, script map[string][]string) *idServer {
 	t.Helper()
 	s := &idServer{script: script}
-	hello := strings.Replace(fakeserver.HelloReplyWith(testfixture.RespNull, "request_ids", "area_writes", "read_only_transactions"),
+	hello := strings.Replace(fakeserver.HelloReplyWith(testfixture.RespNull, "request_ids", "area_writes", "area_copy", "read_only_transactions"),
 		testfixture.RespBulk("limits")+"%7\r\n", testfixture.RespBulk("limits")+"%9\r\n"+
 			testfixture.RespBulk("request_id_window_ms")+testfixture.RespInt(600000)+
 			testfixture.RespBulk("request_id_max_bytes")+testfixture.RespInt(1<<26), 1)

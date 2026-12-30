@@ -42,6 +42,10 @@ func TestIntegrationRequestIDsAndAreaWrites(t *testing.T) {
 	if err != nil || result.Chunks != 1 || len(result.Rows) != 1 || result.Rows[0].Values["n"] != uint64(5) {
 		t.Fatalf("%+v %v", result, err)
 	}
+	if client.ServerInfo().Supports("area_copy") {
+		checkAreaCopy(t, client)
+	}
+
 	schema, err := client.Schema(ctx, "a")
 	if err != nil {
 		t.Fatal(err)
@@ -72,5 +76,39 @@ func TestIntegrationRequestIDsAndAreaWrites(t *testing.T) {
 	}
 	if status, err := client.ShowCommit(ctx, txID); err != nil || status == nil || status.Txn != commit.Txn {
 		t.Fatalf("%+v %v", status, err)
+	}
+}
+
+func checkAreaCopy(t *testing.T, client *chunkdb.Client) {
+	t.Helper()
+	ctx := t.Context()
+	createTable(t, client, "plans", chunkdb.TableSpec{ChunkWidth: 2, ChunkHeight: 2, Columns: []chunkdb.ColumnDef{{Name: "n", Type: chunkdb.TypeUint(16)}}})
+	createTable(t, client, "built", chunkdb.TableSpec{ChunkWidth: 4, ChunkHeight: 4, Columns: []chunkdb.ColumnDef{
+		{Name: "owner", Type: chunkdb.TypeUint(8), Default: 3}, {Name: "n", Type: chunkdb.TypeUint(16)}}})
+	for x, n := range []int{1, 500} {
+		if _, err := client.SetBlock(ctx, "plans", int64(x), 0, chunkdb.Record{"n": n}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := client.CopyArea(ctx, "plans", "built", chunkdb.ChunkSelector{Blocks: &chunkdb.BlockRange{X1: 2}}, chunkdb.BlockPoint3D{X: -5, Y: 6}, chunkdb.AreaCopyOptions{
+		ClearAbsent: true, Where: chunkdb.Where("n > $1", chunkdb.Arg{Column: "n", Value: 300}), Returning: &chunkdb.Returning{}, Tag: []byte("plan")})
+	if err != nil || got.Chunks != 1 || got.Blocks != 1 || len(got.Rows) != 1 || got.Rows[0].X != -4 || got.Rows[0].Y != 6 ||
+		got.Rows[0].Values["n"] != uint64(500) || got.Rows[0].Values["owner"] != uint64(3) {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if _, err := client.CopyArea(ctx, "built", "plans", chunkdb.ChunkSelector{Around: &chunkdb.Around{}}, chunkdb.BlockPoint3D{}, chunkdb.AreaCopyOptions{}); !chunkdb.IsReason(err, chunkdb.ReasonIncompatibleColumns) {
+		t.Fatal(err)
+	}
+	if _, err := client.Transaction(ctx, func(tx *chunkdb.Tx) error {
+		got, err := tx.MoveArea(ctx, "plans", chunkdb.ChunkSelector{Area: &chunkdb.Area{}}, chunkdb.BlockPoint3D{X: 1}, chunkdb.AreaCopyOptions{})
+		if err == nil && (got.Blocks != 3 || got.Versions != nil) {
+			t.Errorf("%+v", got)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if block, err := client.GetBlock(ctx, "plans", 2, 0); err != nil || block["n"] != uint64(500) {
+		t.Fatal(block, err)
 	}
 }
