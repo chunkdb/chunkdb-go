@@ -156,11 +156,11 @@ type schemaSlotKey struct{ client *Client }
 // Take a pipeline slot before the gate, in the same order as DDL. A
 // transaction owns all slots already and enters only for each statement.
 func reserveSchema(ctx context.Context, s session, command string, write bool) (context.Context, func(), error) {
-	if tx, ok := s.(*Tx); ok {
+	if tx, ok := connectedSession(s).(*Tx); ok {
 		release, err := tx.client.schemaGate().enter(ctx, write)
 		return ctx, release, err
 	}
-	c := s.(*Client)
+	c := connectedSession(s).(*Client)
 	release, err := c.acquireSlot(ctx, command)
 	if err != nil {
 		return ctx, nil, err

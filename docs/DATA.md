@@ -176,6 +176,41 @@ Continue while `More` is true, even on an empty page. Pass `After` from the prev
 
 An index publication race or exhausted index resources can return `BUSY` even with scan permission. See [Find blocks by value](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/blocks/block-value-lookups.md).
 
+## Check how a read runs
+
+`Explain` reports how the server would find the blocks of a read, without reading a chunk. It runs on `Client`, `Pool` and `Tx` and requires the `explain` capability. Describe the read with the function named after its method. It takes the same arguments.
+
+```go
+where := chunkdb.Where("label = $1 AND tile = $2",
+	chunkdb.Arg{Column: "label", Value: "road"}, chunkdb.Arg{Column: "tile", Value: 3})
+plan, err := client.Explain(ctx, chunkdb.ReadBlocksWhere("lookup_demo", where, chunkdb.BlockLookupOptions{}))
+if err != nil {
+	log.Fatal(err)
+}
+if plan.Refused {
+	fmt.Println("refused:", plan.Reason, plan.Detail)
+} else if plan.Access == chunkdb.AccessIndex {
+	fmt.Println(plan.Index.Name, plan.Index.Ranges, plan.Residual)
+}
+```
+
+| Read | Description |
+| --- | --- |
+| `GetBlocksWhere`, `GetBlocksWhereRaw` | `ReadBlocksWhere`, `ReadBlocksWhereRaw` |
+| `GetBlocksPage`, `GetBlocksPage3D` | `ReadBlocksPage`, `ReadBlocksPage3D` |
+| `GetAreaPage`, `GetAreaAroundPage` and their 3D variants | `ReadAreaPage`, `ReadAreaAroundPage` and their 3D variants |
+| `GetArea` and the other unpaged area reads | The same, with `Unpaged: true` |
+| `ScanChunksWithOptions`, `ScanChunks3DWithOptions` | `ReadChunkScan`, `ReadChunkScan3D` |
+| `AggregateWhere`, `AggregateByChunkWhere` | `ReadAggregate`, `ReadAggregateByChunk` |
+
+- `Reason` and `Detail` say why a read is a scan.
+- `Index.Ranges` holds the key bounds. A nil bound is open. Bounds of text, bytes and bits columns are `[]byte`, because a prefix index can cut a text bound inside a character.
+- `Residual` is the part of the condition that the ranges do not decide.
+- `AllowScan` is `ScanNeeded`, `ScanNotNeeded` or `ScanOnIndexLimit`. The last value means that the read needs `AllowScan` only if the index has too many candidates.
+- `Refused` is true if the read as written fails with `INVALID_ARGUMENT` and this `Reason`.
+
+The plan describes the moment of the call. An index can appear, disappear or lag behind before the read runs. See [Explain a read](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/blocks/explain.md) for every field and reason.
+
 ## Chunks and areas
 
 Set `Unpaged: true` in `AreaPageOptions` or `AreaPageOptions3D` to request one complete area, radius or rectangular block selection within the server's limits. It accepts projection, WHERE and SCALE options. Omit `Limit` and `After` for this form.

@@ -399,7 +399,7 @@ func groupRead(command string) bool {
 	}
 	verb, _, _ := strings.Cut(strings.TrimSuffix(command, ";"), " ")
 	switch verb {
-	case "GET", "SCAN", "AGGREGATE", "DESCRIBE", "SHOW", "PING":
+	case "GET", "SCAN", "AGGREGATE", "EXPLAIN", "DESCRIBE", "SHOW", "PING":
 		return true
 	}
 	return false

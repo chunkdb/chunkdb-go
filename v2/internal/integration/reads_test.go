@@ -145,6 +145,58 @@ func TestIntegrationReadOnlyBlockLookupIndexes(t *testing.T) {
 	assertRoad(reader, labelFirst, false)
 }
 
+// explainLookups checks the plan of each kind of read. indexed selects tiles 1
+// to 10 through by_tile, and scanned cannot use it.
+func explainLookups(t *testing.T, client *chunkdb.Client, table string, indexed, scanned *chunkdb.Condition) {
+	t.Helper()
+	ctx := t.Context()
+	index := &chunkdb.ReadPlanIndex{Name: "by_tile", Column: "tile", Ranges: []chunkdb.IndexRange{
+		{Low: int64(1), IncludeLow: true, High: int64(10), IncludeHigh: true},
+	}}
+	small := chunkdb.BlockRange{X1: 1, Y1: 1}
+	selector := chunkdb.ChunkSelector{Blocks: &small}
+	for _, tc := range []struct {
+		read chunkdb.ReadSpec
+		want chunkdb.ReadPlan
+	}{
+		{chunkdb.ReadBlocksWhere(table, indexed, chunkdb.BlockLookupOptions{}, "tile"),
+			chunkdb.ReadPlan{Statement: "GET BLOCKS", Access: chunkdb.AccessIndex, Index: index, AllowScan: chunkdb.ScanNotNeeded}},
+		{chunkdb.ReadBlocksWhere(table, scanned, chunkdb.BlockLookupOptions{}),
+			chunkdb.ReadPlan{Statement: "GET BLOCKS", Access: chunkdb.AccessScan, Residual: scanned.Text, Reason: "no_index", AllowScan: chunkdb.ScanNeeded, Refused: true}},
+		{chunkdb.ReadBlocksWhere(table, scanned, chunkdb.BlockLookupOptions{AllowScan: true}),
+			chunkdb.ReadPlan{Statement: "GET BLOCKS", Access: chunkdb.AccessScan, Residual: scanned.Text, Reason: "no_index", AllowScan: chunkdb.ScanNeeded}},
+		{chunkdb.ReadBlocksPage(table, small, chunkdb.AreaPageOptions{Where: indexed}),
+			chunkdb.ReadPlan{Statement: "GET BLOCKS", Access: chunkdb.AccessScan, Residual: indexed.Text, Reason: "small_selection", AllowScan: chunkdb.ScanNotNeeded}},
+		{chunkdb.ReadAreaPage(table, 0, 0, 1, 1, chunkdb.AreaPageOptions{}),
+			chunkdb.ReadPlan{Statement: "GET AREA", Access: chunkdb.AccessScan, Reason: "statement_scans", AllowScan: chunkdb.ScanNotNeeded}},
+		{chunkdb.ReadChunkScan(table, chunkdb.ScanOptions{}),
+			chunkdb.ReadPlan{Statement: "SCAN CHUNKS", Access: chunkdb.AccessScan, Reason: "statement_scans", AllowScan: chunkdb.ScanNotNeeded}},
+		{chunkdb.ReadAggregate(table, selector, indexed, chunkdb.CountAll()),
+			chunkdb.ReadPlan{Statement: "AGGREGATE", Access: chunkdb.AccessScan, Residual: indexed.Text, Reason: "statement_scans", AllowScan: chunkdb.ScanNotNeeded}},
+	} {
+		got, err := client.Explain(ctx, tc.read)
+		if err != nil || (got.Detail == "") != (got.Reason == "") {
+			t.Fatalf("Explain: %+v, %v", got, err)
+		}
+		tc.want.Table, got.Detail = table, ""
+		if !reflect.DeepEqual(got, tc.want) {
+			t.Fatalf("got %+v, want %+v", got, tc.want)
+		}
+	}
+	if _, err := client.Transaction(ctx, func(tx *chunkdb.Tx) error {
+		plan, err := tx.Explain(ctx, chunkdb.ReadBlocksWhere(table, indexed, chunkdb.BlockLookupOptions{}))
+		if err == nil && (plan.Access != chunkdb.AccessIndex || plan.AllowScan != chunkdb.ScanOnIndexLimit) {
+			t.Errorf("got %+v", plan)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Explain(ctx, chunkdb.ReadBlocksWhere("missing", indexed, chunkdb.BlockLookupOptions{})); !chunkdb.IsCode(err, chunkdb.CodeNoTable) {
+		t.Fatalf("got %v, want NO_TABLE", err)
+	}
+}
+
 func TestIntegrationBlockLookupBoundsAndCursorIdentity(t *testing.T) {
 	client := testclient.Connect(t, integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{}), nil)
 	ctx := t.Context()
@@ -169,6 +221,9 @@ func TestIntegrationBlockLookupBoundsAndCursorIdentity(t *testing.T) {
 	scanned := chunkdb.Where("tile BETWEEN min_tile AND 10")
 	_, err := client.GetBlocksWhere(ctx, table, scanned, chunkdb.BlockLookupOptions{Dims: 2}, "tile")
 	requireLookupPlanError(t, err, "no_index")
+	if client.ServerInfo().Supports("explain") {
+		explainLookups(t, client, table, indexed, scanned)
+	}
 
 	assertInvalidCursor := func(target string, where *chunkdb.Condition, opts chunkdb.BlockLookupOptions) {
 		t.Helper()
