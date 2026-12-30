@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -28,7 +29,7 @@ var testPeer = ReplicationPeerOptions{
 func groupReply(state string, extra ...string) string {
 	fields := []string{"state", testfixture.RespBulk(state)}
 	if state != "standalone" {
-		fields = append(fields, "writes_fenced", testfixture.RespBool(true), "elections_fenced", testfixture.RespBool(true))
+		fields = append(fields, "writes_fenced", testfixture.RespBool(true))
 	}
 	if state == "bootstrapped" {
 		fields = append(fields, "group_id", testfixture.RespBulk(testPeer.GroupID), "member_id", testfixture.RespBulk("receiver"),
@@ -57,10 +58,10 @@ func TestReplicationGroupStates(t *testing.T) {
 	if err != nil || info.ReplicationGroup != nil {
 		t.Fatal(info, err)
 	}
-	for _, state := range []string{"standalone", "bootstrap_required", "bootstrapped"} {
+	for _, state := range []string{"standalone", "bootstrapped", "waiting", "joining", "later_state"} {
 		info, err := parseServerInfo(fakeserver.ReadOne(t, groupHello(testfixture.RespNull, groupReply(state))))
 		if err != nil || info.ReplicationGroup == nil || info.ReplicationGroup.State != state ||
-			info.ReplicationGroup.WritesFenced != (state != "standalone") || info.ReplicationGroup.ElectionsFenced != (state != "standalone") {
+			info.ReplicationGroup.WritesFenced != (state != "standalone") {
 			t.Fatal(info, err)
 		}
 		c := &Client{hello: info}
@@ -68,17 +69,22 @@ func TestReplicationGroupStates(t *testing.T) {
 		if c.ServerInfo().ReplicationGroup.State != state {
 			t.Fatal("shared login metadata")
 		}
-		var extra []string
+		extra := []string{"later_field", testfixture.RespArray(testfixture.RespInt(1))}
 		switch state {
-		case "bootstrap_required":
-			extra = []string{"voters", testfixture.RespArray()}
+		case "waiting", "joining":
+			extra = append(extra, "member_id", testfixture.RespBulk("b"), "endpoint", testfixture.RespBulk("chunks://b.example:4242/"),
+				"reason", testfixture.RespBulk("peer_unreachable"), "detail", testfixture.RespBulk("chunks://a.example:4242/ does not answer"))
 		case "bootstrapped":
-			extra = []string{"voters", voters}
+			extra = append(extra, "voters", voters)
 		}
 		g, err := parseReplicationGroup(showGroup, fakeserver.ReadOne(t, groupReply(state, extra...)))
 		if err != nil || g.State != state || g.Committed != nil || (state == "bootstrapped" && (len(g.Voters) != 1 || g.Voters[0].Identity != g.Identity ||
 			g.MemberID != "receiver" || g.Identity != testPeer.ReceiverIdentity || g.ConfigurationIndex != math.MaxUint64)) {
 			t.Fatal(g, err)
+		}
+		if waits := state == "waiting" || state == "joining"; waits != (g.Reason == "peer_unreachable") || waits != (g.Endpoint == "chunks://b.example:4242/") ||
+			waits != (g.MemberID == "b") || waits != strings.HasSuffix(g.Detail, "does not answer") {
+			t.Fatal(g)
 		}
 	}
 	parse := func(extra ...string) (ReplicationGroup, error) {
@@ -99,9 +105,9 @@ func TestReplicationGroupElectionFields(t *testing.T) {
 	bulk, number := testfixture.RespBulk, testfixture.RespInt
 	member := func(id string) string { return groupVoter(id, id) }
 	replacement := groupVoter("b", "d", "replaces", bulk(strings.Repeat("b", 32)))
-	show := func(writes, elections bool, extra ...string) string {
+	show := func(writes bool, extra ...string) string {
 		return testfixture.RespMap(append([]string{"state", bulk("bootstrapped"), "writes_fenced", testfixture.RespBool(writes),
-			"elections_fenced", testfixture.RespBool(elections), "group_id", bulk(testPeer.GroupID), "member_id", bulk("a"),
+			"group_id", bulk(testPeer.GroupID), "member_id", bulk("a"),
 			"identity", bulk(strings.Repeat("a", 32)), "genesis", bulk(testPeer.Genesis), "configuration_index", number(11)}, extra...)...)
 	}
 	election := []string{"term", number(8), "role", bulk("leader"), "leader_id", bulk("a"), "leader_endpoint", bulk("chunks://a.example:4242/")}
@@ -111,28 +117,43 @@ func TestReplicationGroupElectionFields(t *testing.T) {
 	parse := func(command, reply string) (ReplicationGroup, error) {
 		return parseReplicationGroup(command, fakeserver.ReadOne(t, reply))
 	}
-	g, err := parse(showGroup, show(false, false, append(election, log...)...))
+	g, err := parse(showGroup, show(false, append(election, log...)...))
 	if err != nil || g.Role != "leader" || g.Term != 8 || g.LeaderID != "a" || g.LeaderEndpoint != "chunks://a.example:4242/" ||
 		g.VotedFor != strings.Repeat("e", 32) || g.ConfigurationIndex != 11 || g.FailuresTolerated != nil || *g.Last != (ReplicationPosition{8, 12}) || g.AppliedIndex != 10 || *g.Committed != (ReplicationPosition{7, 11}) ||
 		len(g.Voters) != 2 || len(g.IncomingVoters) != 2 || len(g.Learners) != 1 || g.Learners[0].MemberID != "c" ||
 		g.IncomingVoters[1] != (ReplicationVoter{"b", strings.Repeat("d", 32), "chunks://b.example:4242/", g.Voters[1].Identity}) {
 		t.Fatal(g, err)
 	}
-	if g, err = parse("HELLO", show(false, false, election...)); err != nil || g.Term != 8 || g.Voters != nil || g.Last != nil {
+	// Earlier builds sent more fields. They mean nothing to this client.
+	older := []string{"elections_fenced", testfixture.RespBool(false), "mode", bulk("synchronous"), "sync_writes", testfixture.RespBool(true)}
+	if with, err := parse(showGroup, show(false, append(append(election, log...), older...)...)); err != nil || !reflect.DeepEqual(with, g) {
+		t.Fatal(with, err)
+	}
+	if g, err = parse("HELLO", show(false, election...)); err != nil || g.Term != 8 || g.Voters != nil || g.Last != nil {
 		t.Fatal(g, err)
 	}
-	// A persisted term without elections has no role.
-	if g, err = parse(showGroup, show(true, true, "term", number(3), "voters", testfixture.RespArray(member("a")))); err != nil || g.Term != 3 || g.Role != "" {
+	// The leader lists the servers that wait in the order of their identities.
+	waiting := testfixture.RespArray(groupVoter("c", "e"), groupVoter("b", "f"))
+	if g, err = parse(showGroup, show(false, append(append(election, log...), "joining", waiting)...)); err != nil ||
+		!slices.Equal(g.Joining, []ReplicationVoter{{MemberID: "c", Identity: strings.Repeat("e", 32), Endpoint: "chunks://c.example:4242/"},
+			{MemberID: "b", Identity: strings.Repeat("f", 32), Endpoint: "chunks://b.example:4242/"}}) {
 		t.Fatal(g, err)
+	}
+	// A server can report a role that this client does not know. No route takes it.
+	for _, role := range []string{"joining", "later_role"} {
+		g, err = parse("HELLO", show(true, "term", number(8), "role", bulk(role), "leader_id", bulk(""), "leader_endpoint", bulk("")))
+		if err != nil || g.Role != role || g.rank(ReadAny) != 0 || g.rank(ReadLeader) != 0 {
+			t.Fatal(g, err)
+		}
 	}
 	for name, bad := range map[string]string{
-		"open fence without role": show(false, false),
-		"role without term":       show(true, false, election[2:]...),
-		"unknown role":            show(true, false, "term", number(8), "role", bulk("primary"), "leader_id", bulk(""), "leader_endpoint", bulk("")),
-		"missing leader":          show(true, false, "term", number(8), "role", bulk("follower")),
-		"follower admits writes":  show(false, false, "term", number(8), "role", bulk("follower"), "leader_id", bulk(""), "leader_endpoint", bulk("")),
-		"negative term":           show(true, false, append([]string{"term", number(-1)}, election[2:]...)...),
-		"repeated field":          show(false, false, append(election, "term", number(9))...),
+		"open fence without role": show(false),
+		"role without term":       show(true, election[2:]...),
+		"missing leader":          show(true, "term", number(8), "role", bulk("follower")),
+		"joining admits writes":   show(false, "term", number(8), "role", bulk("joining"), "leader_id", bulk(""), "leader_endpoint", bulk("")),
+		"follower admits writes":  show(false, "term", number(8), "role", bulk("follower"), "leader_id", bulk(""), "leader_endpoint", bulk("")),
+		"negative term":           show(true, append([]string{"term", number(-1)}, election[2:]...)...),
+		"repeated field":          show(false, append(election, "term", number(9))...),
 	} {
 		if _, err := parse("HELLO", bad); !errors.Is(err, ErrProtocol) {
 			t.Fatal(name, err)
@@ -143,7 +164,7 @@ func TestReplicationGroupElectionFields(t *testing.T) {
 		"short identity":   testfixture.RespMap("member_id", bulk("a"), "identity", bulk("aa"), "endpoint", bulk("chunks://a.example/")),
 		"zero replacement": groupVoter("a", "a", "replaces", bulk(strings.Repeat("0", 32))),
 	} {
-		if _, err := parse(showGroup, show(true, true, "voters", testfixture.RespArray(voters))); !errors.Is(err, ErrProtocol) {
+		if _, err := parse(showGroup, show(true, "voters", testfixture.RespArray(voters))); !errors.Is(err, ErrProtocol) {
 			t.Fatal(name, err)
 		}
 	}
@@ -155,7 +176,7 @@ func TestReplicationGroupProgress(t *testing.T) {
 		"matched_index", number(7), "applied_index", number(6), "needs_snapshot", flag(true)}
 	parse := func(entry []string, extra ...string) (ReplicationGroup, error) {
 		return parseReplicationGroup(showGroup, fakeserver.ReadOne(t, groupReply("bootstrapped", append([]string{
-			"term", number(1), "mode", bulk("synchronous"), "voters", testfixture.RespArray(groupVoter("receiver", "c")),
+			"term", number(1), "voters", testfixture.RespArray(groupVoter("receiver", "c")),
 			"progress", testfixture.RespArray(testfixture.RespMap(entry...))}, extra...)...)))
 	}
 	g, err := parse(entry, "failures_tolerated", number(0))
@@ -294,7 +315,7 @@ func TestReplicationPeerIsSeparateFromPoolLease(t *testing.T) {
 		}
 		switch line {
 		case showGroup:
-			fakeserver.WriteRaw(cn, groupReply("bootstrap_required", "voters", testfixture.RespArray()))
+			fakeserver.WriteRaw(cn, groupReply("waiting", "reason", testfixture.RespBulk("no_group")))
 		case "REPLICATION HELLO '" + testPeer.GroupID + "' '" + testPeer.Identity + "' '" + testPeer.Genesis + "' $1":
 			if params := server.ParamsOf(cn); len(params) != 1 || !bytes.Equal(params[0], testPeer.record()) {
 				t.Error("member record", params)
@@ -305,12 +326,11 @@ func TestReplicationPeerIsSeparateFromPoolLease(t *testing.T) {
 			admitted = cn
 			opens++
 			if opens == 1 {
-				// A member without elections sends no more than this.
+				// A member that reports no role is accepted too.
 				fakeserver.WriteRaw(cn, groupReply("bootstrapped"))
 			} else if opens == 2 {
 				fakeserver.WriteRaw(cn, groupReply("bootstrapped", "term", testfixture.RespInt(1), "role", testfixture.RespBulk("follower"),
-					"leader_id", testfixture.RespBulk(""), "leader_endpoint", testfixture.RespBulk(""), "mode", testfixture.RespBulk("synchronous"),
-					"sync_writes", testfixture.RespBool(true), "instance_id", testfixture.RespBulk(strings.Repeat("e", 32))))
+					"leader_id", testfixture.RespBulk(""), "leader_endpoint", testfixture.RespBulk(""), "instance_id", testfixture.RespBulk(strings.Repeat("e", 32))))
 			} else {
 				fakeserver.WriteServerError(cn, "ERR AUTH_FAILED reason=member_removed this member was removed from the group")
 			}
@@ -339,7 +359,7 @@ func TestReplicationPeerIsSeparateFromPoolLease(t *testing.T) {
 		o.CA = ca
 	})
 	ctx := t.Context()
-	if g, err := p.ShowReplicationGroup(ctx); err != nil || g.State != "bootstrap_required" {
+	if g, err := p.ShowReplicationGroup(ctx); err != nil || g.State != "waiting" || g.Reason != "no_group" {
 		t.Fatal(g, err)
 	}
 	open := func(opts ReplicationPeerOptions) (peer *ReplicationPeer, err error) {

@@ -37,6 +37,8 @@ type testGroup struct {
 	handle  func(id string, conn net.Conn, statement string) bool
 	// features are advertised in addition to those of a managed server.
 	features []string
+	// older adds the fields that earlier builds of the server sent.
+	older bool
 }
 
 func (g *testGroup) start(t *testing.T) {
@@ -116,10 +118,12 @@ func (g *testGroup) info(id string, show bool) string {
 	}
 	bulk := testfixture.RespBulk
 	fields := []string{"state", bulk(group.State), "writes_fenced", testfixture.RespBool(group.WritesFenced),
-		"elections_fenced", testfixture.RespBool(group.ElectionsFenced),
 		"group_id", bulk(group.GroupID), "member_id", bulk(group.MemberID), "identity", bulk(group.Identity),
 		"genesis", bulk(group.Genesis), "configuration_index", testfixture.RespInt(int64(group.ConfigurationIndex))}
-	// Without elections only SHOW reports the persisted term.
+	if g.older {
+		fields = append(fields, "elections_fenced", testfixture.RespBool(group.Role == "" || group.Role == "fenced"),
+			"mode", bulk("synchronous"), "sync_writes", testfixture.RespBool(true))
+	}
 	if group.Role != "" || show {
 		fields = append(fields, "term", testfixture.RespInt(int64(group.Term)))
 	}
@@ -162,14 +166,11 @@ func (g *testGroup) connect(t *testing.T) *Client {
 }
 
 func TestManagedGroupDiscovery(t *testing.T) {
-	for _, monitor := range []bool{true, false} {
-		name := "hint"
-		if monitor {
-			name = "members"
-		}
+	for name, g := range map[string]*testGroup{
+		"hint": {}, "members": {monitor: true}, "earlier server": {monitor: true, older: true},
+	} {
 		t.Run(name, func(t *testing.T) {
-			g := &testGroup{monitor: monitor}
-			if monitor {
+			if g.monitor {
 				g.view = func(id string, _ bool, info *ReplicationGroup) {
 					if id == "b" {
 						info.LeaderID, info.LeaderEndpoint = "", ""
@@ -520,10 +521,9 @@ func TestManagedRefusesUnsafeRoutes(t *testing.T) {
 				info.Term++
 			}
 		},
-		"write fence": func(_ string, _ bool, info *ReplicationGroup) { info.WritesFenced = true },
-		"no elections": func(_ string, _ bool, info *ReplicationGroup) {
-			info.Role, info.WritesFenced, info.ElectionsFenced = "", true, true
-		},
+		"write fence":    func(_ string, _ bool, info *ReplicationGroup) { info.WritesFenced = true },
+		"no role":        func(_ string, _ bool, info *ReplicationGroup) { info.Role, info.WritesFenced = "", true },
+		"failed members": func(_ string, _ bool, info *ReplicationGroup) { info.Role, info.WritesFenced = "fenced", true },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -544,8 +544,12 @@ func TestManagedRefusesUnsafeRoutes(t *testing.T) {
 
 func TestManagedFencedReadAndCancellation(t *testing.T) {
 	g := &testGroup{monitor: true, view: func(_ string, _ bool, info *ReplicationGroup) {
-		info.Role, info.WritesFenced, info.ElectionsFenced = "", true, true
+		info.WritesFenced = true
+		if info.Role == "leader" {
+			info.Role = "candidate"
+		}
 	}}
+
 	g.start(t)
 	g.opts.Group.ReadPreference = ReadAny
 	client := g.connect(t)

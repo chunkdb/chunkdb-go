@@ -539,25 +539,79 @@ func ExampleClient_FlushWAL() {
 	// docs:end ExampleClient_FlushWAL
 }
 
+// ExampleClient_ShowReplicationGroup is checked against docs/CONNECTIONS.md by the integration runner.
+func ExampleClient_ShowReplicationGroup() {
+	ctx, client, close := documentationClient()
+	defer close()
+	// docs:begin ExampleClient_ShowReplicationGroup
+	group, err := client.ShowReplicationGroup(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	switch group.State {
+	case "bootstrapped":
+		fmt.Println(group.MemberID, group.Role, "of", len(group.Voters), "voters, leader", group.LeaderID)
+	case "standalone":
+		fmt.Println("this server is in no group")
+	default:
+		fmt.Println("waiting for a group:", group.Reason, group.Detail)
+	}
+	// docs:end ExampleClient_ShowReplicationGroup
+}
+
+// This example takes member a out of a group. Member b leads afterwards, and
+// d, a learner that has caught up, has the vote of a.
+func ExampleClient_ReplaceReplicationGroupMember() {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	client, err := chunkdb.Connect(ctx, chunkdb.Options{URI: os.Getenv("CHUNKDB_URI"), Group: &chunkdb.GroupOptions{}})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer client.Close()
+
+	group, err := client.LeaderReplicationGroup(ctx)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, err := client.TransferReplicationLeadership(ctx, "b"); err != nil {
+		log.Fatal(err)
+	}
+	at := chunkdb.AtConfiguration(group.ConfigurationIndex)
+	err = client.ReplaceReplicationGroupMember(ctx, "a", "d", at)
+	if chunkdb.IsCode(err, chunkdb.CodeOutcomeUnknown) {
+		// The same change at the same configuration does nothing twice.
+		err = client.ReplaceReplicationGroupMember(ctx, "a", "d", at)
+	}
+	if err != nil && !chunkdb.IsReason(err, chunkdb.ReasonConfigurationChanged) {
+		log.Fatal(err)
+	}
+	if group, err = client.LeaderReplicationGroup(ctx); err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(group.LeaderID, "leads", len(group.Voters), "voters")
+}
+
 var documentationExamples = map[string]func(){
-	"ExampleClient_SetBlock":           ExampleClient_SetBlock,
-	"ExampleClient_SetBlock_condition": ExampleClient_SetBlock_condition,
-	"ExampleClient_SetBlock_requestID": ExampleClient_SetBlock_requestID,
-	"ExampleClient_GetBlocksWhere":     ExampleClient_GetBlocksWhere,
-	"ExampleClient_GetChunk":           ExampleClient_GetChunk,
-	"ExampleClient_GetAreaAroundPage":  ExampleClient_GetAreaAroundPage,
-	"ExampleClient_Transaction":        ExampleClient_Transaction,
-	"ExampleClient_Watch":              ExampleClient_Watch,
-	"ExampleClient_SubscribeArea":      ExampleClient_SubscribeArea,
-	"ExampleClient_CreateSlot":         ExampleClient_CreateSlot,
-	"ExampleConnect":                   ExampleConnect,
-	"ExampleConnectPool":               ExampleConnectPool,
-	"ExampleConnect_readOwnWrites":     ExampleConnect_readOwnWrites,
-	"ExampleClient_CreateUser":         ExampleClient_CreateUser,
-	"ExampleParseBits":                 ExampleParseBits,
-	"ExampleClient_Migrate":            ExampleClient_Migrate,
-	"ExampleClient_Do_backup":          ExampleClient_Do_backup,
-	"ExampleClient_FlushWAL":           ExampleClient_FlushWAL,
+	"ExampleClient_SetBlock":             ExampleClient_SetBlock,
+	"ExampleClient_SetBlock_condition":   ExampleClient_SetBlock_condition,
+	"ExampleClient_SetBlock_requestID":   ExampleClient_SetBlock_requestID,
+	"ExampleClient_GetBlocksWhere":       ExampleClient_GetBlocksWhere,
+	"ExampleClient_GetChunk":             ExampleClient_GetChunk,
+	"ExampleClient_Transaction":          ExampleClient_Transaction,
+	"ExampleClient_Watch":                ExampleClient_Watch,
+	"ExampleClient_SubscribeArea":        ExampleClient_SubscribeArea,
+	"ExampleClient_CreateSlot":           ExampleClient_CreateSlot,
+	"ExampleConnect":                     ExampleConnect,
+	"ExampleConnectPool":                 ExampleConnectPool,
+	"ExampleConnect_readOwnWrites":       ExampleConnect_readOwnWrites,
+	"ExampleClient_ShowReplicationGroup": ExampleClient_ShowReplicationGroup,
+	"ExampleClient_CreateUser":           ExampleClient_CreateUser,
+	"ExampleParseBits":                   ExampleParseBits,
+	"ExampleClient_Migrate":              ExampleClient_Migrate,
+	"ExampleClient_Do_backup":            ExampleClient_Do_backup,
+	"ExampleClient_FlushWAL":             ExampleClient_FlushWAL,
+	"ExampleClient_GetAreaAroundPage":    ExampleClient_GetAreaAroundPage,
 }
 
 func TestDocumentationExampleProcess(t *testing.T) {

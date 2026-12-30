@@ -36,9 +36,8 @@ type ReadPosition struct {
 // ReadPosition returns the highest position that the client has seen in a reply,
 // which covers all writes that it has confirmed so far. Give its Text to
 // [AfterPosition] in another client or process. The zero value means none:
-// only the members of a replication group with synchronous writes report
-// positions, and only to a client with [Options.ReadOwnWrites] or the session
-// option positions.
+// only the members of a replication group report positions, and only to a client
+// with [Options.ReadOwnWrites] or the session option positions.
 func (c *Client) ReadPosition() ReadPosition { return c.positions.position() }
 
 // ReadPosition returns the highest position that any client of the pool has

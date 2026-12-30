@@ -112,6 +112,32 @@ Unknown loss reasons remain diagnostic strings.
 A nil Filters value identifies a legacy response without the added metadata; nil projection lists within Filters mean all columns.
 Fields preserves raw map fields for additional diagnostics.
 
+## Follow the leader of a group
+
+In a [managed replication group](CONNECTIONS.md#managed-replication-groups) every member keeps the slot, and the leader delivers it. A slot watch moves to the next leader by itself after a failover, a transfer of the leadership or a lost connection. It goes on after the last ACK that the group has saved, so changes can come again. No change is left out.
+
+```go
+event, err := watch.Next(ctx)
+if err != nil {
+	log.Fatal(err)
+}
+switch event := event.(type) {
+case *chunkdb.ResumedEvent:
+	log.Println("changes after revision", event.Position.Revision, "can come again")
+case *chunkdb.ChangeEvent:
+	// Apply the change so that a repeat has no second effect, then acknowledge it.
+}
+```
+
+- `Next` returns a `ResumedEvent` with the saved position and the new leader. It does not return a change again that you have acknowledged on this watch.
+- If the leader answers `TIMEOUT` with the reason `ack_timeout`, your consumer was too slow. The watch ends with that error and does not move.
+- An ACK on its way to the old leader can be lost. `Ack` does not wait for the next leader. It keeps the ACK and sends it to the new leader once that leader has sent the changes up to it again. If the watch closes before that, `Close` returns an error.
+- Each call of `Next` looks for a leader for up to 30 seconds. After an error, call it again to go on. A watch whose connections keep failing without a new change also returns the error.
+- The new watch keeps its filters and partitions. It never takes the slot over from another consumer. If another consumer moved the slot ahead, or the table is another one now, `Next` returns `ErrProtocol`. Rebuild your state then.
+- `CreateSlot` and `DropSlot` go to the leader. After `OUTCOME_UNKNOWN`, look at `Slots` or repeat them with `IfNotExists` or `IfExists`.
+
+A member of a slot group gets a `RebalanceEvent` instead, because the new leader assigns the partitions again. Call `Rejoin` as after any rebalance. It connects to the leader and waits for up to 30 seconds and one `AckTimeout`, because a leader keeps the place of a lost member for that long.
+
 ## Guard slot changes by table epoch
 
 Pass the epoch you read from `Describe` in `SlotOptions.IfEpoch` when creating a slot. Use `DropSlotWithOptions` with `DropSlotOptions{IfEpoch: epoch, IfExists: true}` when removing it. `IF EPOCH` prevents changes to a replacement table with the same name. An epoch mismatch returns `INVALID_ARGUMENT`.
@@ -145,6 +171,6 @@ Membership excludes `Partitions`, `After` and `Takeover`. Set `AckTimeout` to a 
 
 When `Next` returns a `*chunkdb.RebalanceEvent`, call `watch.Rejoin(ctx)` before closing it. Rejoin uses the same socket, so the server processes it after releasing the old claim. Use the returned watch for its new generation and assignment, and close it when finished. Changes after each partition's saved ACK can replay, including on partitions the worker keeps.
 
-After a transport disconnect, open a fresh member watch with the same name and timeout. The server can reserve the member's assignment for one `AckTimeout` from when it detects the disconnect. During that interval a new connection can get `SLOT_BUSY reason=member_busy`. Check that another worker is not using the name, then retry after the reservation expires. The client reports the refusal to the caller.
+In a managed group a lost connection also ends with a `RebalanceEvent`. See [Follow the leader of a group](#follow-the-leader-of-a-group). On a direct connection, open a fresh member watch with the same name and timeout after a transport disconnect. The server can reserve the member's assignment for one `AckTimeout` from when it detects the disconnect. During that interval a new connection can get `SLOT_BUSY reason=member_busy`. Check that another worker is not using the name, then retry after the reservation expires. The client reports the refusal to the caller.
 
 When a member group holds the slot, a manual watch receives `SLOT_BUSY reason=group_active`, including when it requests TAKEOVER. See [Member groups](https://github.com/chunkdb/chunkdb/blob/main/docs/reference/feed/member-groups.md).

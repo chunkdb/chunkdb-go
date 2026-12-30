@@ -60,13 +60,13 @@ The members of a group can change while a client is open. Each login reports a `
 | `ReadLeader` (default) | Serving leader |
 | `ReadFollower` | Follower or learner only |
 | `ReadPreferFollower` | Follower or learner, then the serving leader |
-| `ReadAny` | First eligible member, including a bootstrapped read-only server without election fields |
+| `ReadAny` | First eligible member: leader, follower or learner |
 
-Writes, read-write transactions and watches require a leader in the highest observed term with both fences clear. Group membership changes can be available while the server still refuses application writes with `replication_fenced`. See the [group protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md).
+Writes, read-write transactions and watches require a leader in the highest observed term that takes writes now, which is `writes_fenced` false. So do all changes of tables, indexes, slots, users, features and members, and `MIGRATE`. See the [group protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md).
 
 After a disconnect the next operation rediscovers the route. Reconnect waits 50 ms after a dropped connection or leadership refusal. Discovery makes up to three passes with 50 ms and 100 ms between them. While a member that can take part in an election still answers, it makes up to eight passes with doubling waits of at most 800 ms, about three seconds of waiting. Use a context deadline to bound the entire operation.
 
-| Reply to a write | Client |
+| Reply to a write or a change | Client |
 |---|---|
 | `INVALID_ARGUMENT` with `not_leader`, `stale_term` or `no_quorum` | The write was not applied. The client finds the leader again and repeats a standalone statement once. A second refusal is returned. |
 | Other `INVALID_ARGUMENT` reasons, including `replication_fenced` and `membership_pending` | Returned without another attempt. |
@@ -78,7 +78,9 @@ For `not_leader`, `Error.Metadata.LeaderID` and `LeaderEndpoint` hold the leader
 
 `Pool.WithClient` pins reads and writes to one leader session for the callback. Transactions stay on their original socket. There a leadership refusal ends the session and returns the error to the caller. Use the transaction and watch methods for connection-bound operations. Numeric version guards, connection controls and manual promotion require a direct client.
 
-A managed watch can reconnect to the same member, recognized by its identity, using the resume rules below. If discovery selects another member, or the same name with a new disk, `Next` returns `ErrConnection` before subscribing there. Close the old watch and reopen from the last processed position. Handle a resync by rebuilding the baseline.
+A slot watch follows the leader by itself. See [Slots in a replication group](SLOTS.md#follow-the-leader-of-a-group).
+
+Any other managed watch can reconnect to the same member, recognized by its identity, using the resume rules below. If discovery selects another member, or the same name with a new disk, `Next` returns `ErrConnection` before subscribing there. Close the old watch and reopen from the last processed position. Handle a resync by rebuilding the baseline.
 
 ## Read your own writes
 
@@ -146,19 +148,93 @@ The member waits for up to `Options.PositionWait`, one second by default. A chan
 | Server without `read_positions` | `Connect` with `ReadOwnWrites` refuses it. Discovery skips such a member. |
 | Another group, for example after a restore | Reads fail with `ReasonPositionGroup` or an identity error, because the restored data can lack your writes. Open a new client to go on with that group. |
 
-Positions are for groups with [synchronous writes](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/read-positions.md). They give no guarantee for the follower tables of a table-primary address list.
+Positions are for [members of a replication group](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/read-positions.md). They give no guarantee for the follower tables of a table-primary address list.
 
-### Inspect membership and open peer sessions
+### Inspect the group
 
-With MONITOR or ADMIN on `*`, call `client.ShowReplicationGroup(ctx)` or its pool equivalent. It works on any server and reports that server's state: `standalone`, `bootstrap_required` or `bootstrapped`. In a managed group the read preference selects the server. The result has both fences, the term, role and leader hint, and the committed members in `Voters`, `IncomingVoters` and `Learners`. A removed member leaves all three lists. `Role` is empty before the member takes part in elections. `Committed` and `Last` are nil when the server omits them. A term and index of zero denote genesis. `Mode` is `synchronous` when the leader also takes writes to tables. SHOW then reports `DurableIndex`, `AppliedDurableIndex` and, on the leader, the `Progress` of each other member and `FailuresTolerated`, the number of voters that can fail now before writes stop.
+With MONITOR or ADMIN on `*`, call `client.ShowReplicationGroup(ctx)` or its pool equivalent. It works on any server:
 
-`MemberID` is the name of a member. `Identity` belongs to its data directory for good, so a member with a new disk has a new identity, also under the old name. During a replacement two entries can share one name and endpoint. Use `Identity` as the key. `Replaces` holds the identity of the voter whose vote the new member takes.
+<!-- go-example: ExampleClient_ShowReplicationGroup -->
+```go
+group, err := client.ShowReplicationGroup(ctx)
+if err != nil {
+	log.Fatal(err)
+}
+switch group.State {
+case "bootstrapped":
+	fmt.Println(group.MemberID, group.Role, "of", len(group.Voters), "voters, leader", group.LeaderID)
+case "standalone":
+	fmt.Println("this server is in no group")
+default:
+	fmt.Println("waiting for a group:", group.Reason, group.Detail)
+}
+```
 
-With ADMIN on `*`, `AddReplicationGroupMember(ctx, id)` and `RemoveReplicationGroupMember(ctx, id)` give a learner a vote and remove a voter on the leader. After `OUTCOME_UNKNOWN`, check the committed members on the serving leader before another change. A removed member cannot return, and a later change of it is refused with the reason `unknown_member`.
+```output
+this server is in no group
+```
+
+| `State` | Server |
+|---|---|
+| `standalone` | It is in no group. The other fields are empty. |
+| `waiting`, `joining` | It looks for its group, or a group admits it. `Reason` and `Detail` say what it waits for. It refuses other statements, and discovery skips it. |
+| `bootstrapped` | It is a member. |
+
+In a managed group the read preference selects the server. `LeaderReplicationGroup(ctx)` always asks the leader, which alone reports `Progress`, `Joining` and `FailuresTolerated`.
+
+- `Voters`, `IncomingVoters` and `Learners` are the committed members. A removed member leaves all three lists.
+- `Role` is `leader`, `follower`, `candidate`, `learner`, `joining`, `removed` or `fenced`. A `joining` member still copies its first directory and serves no data.
+- `Joining` lists the servers that wait to replace the member with the same ID.
+- `FailuresTolerated` is the number of voters that can fail now before writes stop.
+- `Committed` and `Last` are nil when the server omits them. A term and index of zero denote genesis.
+- `MemberID` is the name of a member. `Identity` belongs to its data directory for good, so a member with a new disk has a new identity, also under the old name. During a replacement two entries can share one name and endpoint. Use `Identity` as the key. `Replaces` holds the identity of the voter whose vote the new member takes.
+
+Later servers can report other states and roles. The client returns them as they are and sends no statement there.
+
+### Change the members
+
+These calls need ADMIN on `*` and run on the leader.
+
+```go
+group, err := client.LeaderReplicationGroup(ctx)
+if err != nil {
+	log.Fatal(err)
+}
+if _, err := client.TransferReplicationLeadership(ctx, "b"); err != nil {
+	log.Fatal(err)
+}
+// d is a learner that has caught up. It takes the vote of a.
+err = client.ReplaceReplicationGroupMember(ctx, "a", "d", chunkdb.AtConfiguration(group.ConfigurationIndex))
+if err != nil {
+	log.Fatal(err)
+}
+```
+
+| Call | Effect |
+|---|---|
+| `AddReplicationGroupMember(ctx, id)` | Gives a learner a vote. |
+| `RemoveReplicationGroupMember(ctx, id)` | Takes a voter or a learner out for good. |
+| `ReplaceReplicationGroupMember(ctx, id, successor)` | Moves the vote to a learner. With an empty successor the leader admits the server that waits under the same ID. |
+| `TransferReplicationLeadership(ctx, id)` | Lets the named voter lead and returns the new leader and its term. An empty ID lets the leader choose. |
+
+`AtConfiguration(index)` makes a change only while the members are the ones that you have read. Otherwise the leader refuses it with `ReasonConfigurationChanged`.
+
+| Reply | What to do |
+|---|---|
+| `ReasonLeaderRemoval` | Transfer the leadership, then repeat the change. |
+| `ReasonWouldLoseQuorum`, `ReasonLearnerBehind`, `ReasonMembershipPending` | Wait until the voters are connected, the learner has caught up or the present change is complete. |
+| `ReasonMemberAlive`, `ReasonNoReplacement`, `ReasonAmbiguousReplacement` | For a replacement under the same ID, stop the old server, start the new one, and stop a wrong one. |
+| `ReasonTransferFailed` | The members did not change, and the member that answered leads. The message says why. If the old leader had to win an election again, leases and transactions from before can end with `stale_term`. Start them again. |
+| `OUTCOME_UNKNOWN` with `StageReplicationMembership` | Look at `LeaderReplicationGroup`. A change with `AtConfiguration` can also be repeated: it does nothing twice. If the repeat answers `ReasonConfigurationChanged`, the first try or another change came through. Compare the `Identity` of the members with the ones that you read before, because a voter and its replacement share a `MemberID`. |
+| `OUTCOME_UNKNOWN` with `StageReplicationTransfer`, or a lost reply | Repeat a transfer to a named member. It answers with the same result if that member leads already. Without a name each repeat moves the leadership again, so look first. |
+
+A removed member cannot return. All [errors of the server](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#membership-writes)
+
+### Open a peer session
 
 For peer access, configure a direct client with verified TLS and channel binding. `client.OpenReplicationPeer` opens a separate session that you must close. It does not use the user of the client: the members of a group log in as `chunkdb.peer`, a reserved name that is no user, with one secret for the whole group. Set `Secret` in `ReplicationPeerOptions` to the first line of the file that `--replication-peer-secret-file` names on the server. The secret gives access to all data of the group, so keep it as safe as the data.
 
-Also set the group ID, the genesis, the member ID, identity and endpoint of the sender, and the identity of the receiver, all as `ShowReplicationGroup` reports them. Set `AdmittedIndex` for a sender that joined after the bootstrap, and `Learner` for one without a vote. The client verifies the receiver. A sender that the group has removed gets `AUTH_FAILED` with the reason `member_removed`.
+Also set the group ID, the genesis, the member ID, identity and endpoint of the sender, and the identity of the receiver, all as `ShowReplicationGroup` reports them. Set `AdmittedIndex` for a sender that joined a running group, and `Learner` for one without a vote. The client verifies the receiver. A sender that the group has removed gets `AUTH_FAILED` with the reason `member_removed`.
 
 `peer.Do(ctx, statement, params...)` sends one [peer statement](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#peer-sessions) on that session and returns the raw reply. The session has no rights and runs only these statements and `PING`. Read all fragments of a snapshot on one session. After a disconnect, open a new peer.
 
@@ -194,7 +270,7 @@ A projected watch reattaches by matching the original column IDs to their curren
 
 Before any event arrives on a watch opened without `AFTER`, a slot watch uses the slot's saved position and a catalog watch requests its initial snapshot. Slot watches keep their slot and filters and reattach without takeover. A slot schema push can share a revision with a change and leaves the resume position at the previous completed event. Promotion carries no slots. An absent slot returns the server's error, and a slot that starts ahead of the consumer returns a rebuild error before delivering later events. After a successful `ReplaceAreas`, automatic resume uses the replacement areas once delivery reaches the transition position. An earlier disconnect returns an error because part of the old-area stream may be missing.
 
-Use `Watch.Rejoin` on the original socket after a rebalance. After a disconnect, open a fresh [slot member watch](SLOTS.md#join-a-member-group) and account for the server's reservation window. Each watch receives its own assignment and generation.
+Use `Watch.Rejoin` on the original socket after a rebalance. After a disconnect outside a managed group, open a fresh [slot member watch](SLOTS.md#join-a-member-group) and account for the server's reservation window. Each watch receives its own assignment and generation.
 
 ## Timeouts and retries
 

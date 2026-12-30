@@ -149,7 +149,20 @@ func Command(statement string) string {
 	return fields[0]
 }
 
+// LeavesLeader reports a transfer of the leadership that names no member. Each
+// repeat of it moves the leadership again.
+func LeavesLeader(statement string) bool {
+	for _, word := range []string{"ALTER", "REPLICATION", "GROUP", "TRANSFER", "LEADERSHIP"} {
+		if !strings.EqualFold(TakeToken(&statement), word) {
+			return false
+		}
+	}
+	next := TakeToken(&statement)
+	return next == "" || next == ";"
+}
+
 // CutAfter splits an AFTER clause, which requires a read position, from the
+
 // statement behind it. The prefix is empty without such a clause. It reports
 // false for a clause that it cannot split.
 func CutAfter(statement string) (prefix string, latest bool, rest string, ok bool) {

@@ -238,6 +238,64 @@ const (
 	ReasonPositionVersion = "position_version"
 	// ReasonPositionUnknown: the group never committed the position.
 	ReasonPositionUnknown = "position_unknown"
+	// ReasonNotLeader: another member leads. [ErrorMetadata.LeaderID] and
+	// [ErrorMetadata.LeaderEndpoint] name it if the server knows it. Nothing
+	// was applied. A managed client finds the leader by itself.
+	ReasonNotLeader = "not_leader"
+	// ReasonStaleTerm: the leadership changed since the login of this session.
+	ReasonStaleTerm = "stale_term"
+	// ReasonNoQuorum: the leader has no quorum for the statement now.
+	ReasonNoQuorum = "no_quorum"
+	// ReasonMembershipPending: a change of the members, or a transfer of the
+	// leadership, is not complete yet.
+	ReasonMembershipPending = "membership_pending"
+	// ReasonConfigurationChanged: the members are not those of
+	// [AtConfiguration]. Read [Client.LeaderReplicationGroup] and decide again.
+	ReasonConfigurationChanged = "configuration_changed"
+	// ReasonUnknownMember: the group has no member with this ID.
+	ReasonUnknownMember = "unknown_member"
+	// ReasonInvalidMembership: the member to add or to lead with has the wrong
+	// vote for it, or the change would remove the last voter.
+	ReasonInvalidMembership = "invalid_membership"
+	// ReasonWouldLoseQuorum: too few voters are connected and close behind for
+	// the change. Bring a voter back first.
+	ReasonWouldLoseQuorum = "would_lose_quorum"
+	// ReasonLeaderRemoval: the change would take out the leader. Use
+	// [Client.TransferReplicationLeadership] first.
+	ReasonLeaderRemoval = "leader_removal"
+	// ReasonMemberAlive: the member to replace is still in contact with the
+	// leader. Stop that server and repeat the call.
+	ReasonMemberAlive = "member_alive"
+	// ReasonNoReplacement: no server waits under this member ID. Start it.
+	ReasonNoReplacement = "no_replacement"
+	// ReasonAmbiguousReplacement: several servers wait under this member ID, or
+	// another learner already replaces the voter.
+	ReasonAmbiguousReplacement = "ambiguous_replacement"
+	// ReasonEndpointInUse: another member has the endpoint of the server.
+	ReasonEndpointInUse = "endpoint_in_use"
+	// ReasonGroupFull: the group has 64 members. SLOT_BUSY uses the same reason
+	// for a slot without a free partition.
+	ReasonGroupFull = "group_full"
+	// ReasonLearnerBehind: the learner has not caught up yet.
+	ReasonLearnerBehind = "learner_behind"
+	// ReasonMemberFeature: the program of a member lacks a feature of the group.
+	ReasonMemberFeature = "member_feature"
+	// ReasonTransferFailed: no other member took over, and the old leader
+	// leads, possibly in a later term.
+	ReasonTransferFailed = "transfer_failed"
+)
+
+// Stages in [ErrorMetadata.Stage] of OUTCOME_UNKNOWN from a replication group.
+const (
+	// StageReplicationQuorum: a write or a change of a definition, a user or a
+	// slot. The group commits it later or replaces it.
+	StageReplicationQuorum = "replication_quorum"
+	// StageReplicationMembership: a change of the members. Look at
+	// [Client.LeaderReplicationGroup] before another one.
+	StageReplicationMembership = "replication_membership"
+	// StageReplicationTransfer: another member was asked to lead and no leader
+	// is known yet. No write is lost.
+	StageReplicationTransfer = "replication_transfer"
 )
 
 // IsReason reports whether err is, or wraps, a server error with the given

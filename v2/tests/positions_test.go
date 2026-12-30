@@ -568,7 +568,7 @@ func TestPositionOfAnotherGroupIsRefused(t *testing.T) {
 			bulk := testfixture.RespBulk
 			fakeserver.WriteRaw(conn, fakeserver.AppendMapFields(fakeserver.HelloReplyWith(testfixture.RespNull, "read_positions"),
 				testfixture.RespMap("replication", testfixture.RespMap("role", bulk("primary"), "read_only", testfixture.RespBool(false),
-					"group", testfixture.RespMap("state", bulk("bootstrapped"), "writes_fenced", testfixture.RespBool(true), "elections_fenced", testfixture.RespBool(true),
+					"group", testfixture.RespMap("state", bulk("bootstrapped"), "writes_fenced", testfixture.RespBool(true),
 						"group_id", bulk(group), "member_id", bulk("a"), "identity", bulk(memberIdentity("a")), "genesis", bulk(strings.Repeat("b", 64)),
 						"configuration_index", testfixture.RespInt(1))))))
 			return
