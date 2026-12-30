@@ -506,6 +506,7 @@ var documentationExamples = map[string]func(){
 	"ExampleClient_GetChunk":           ExampleClient_GetChunk,
 	"ExampleClient_Transaction":        ExampleClient_Transaction,
 	"ExampleClient_Watch":              ExampleClient_Watch,
+	"ExampleClient_SubscribeArea":      ExampleClient_SubscribeArea,
 	"ExampleClient_CreateSlot":         ExampleClient_CreateSlot,
 	"ExampleConnect":                   ExampleConnect,
 	"ExampleConnectPool":               ExampleConnectPool,
