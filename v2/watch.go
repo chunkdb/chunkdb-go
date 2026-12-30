@@ -185,6 +185,17 @@ type Watch struct {
 // can reconnect only to the same member. After a leader change reopen the
 // watch with the last processed position.
 func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*Watch, error) {
+	return c.openWatch(ctx, table, opts, nil)
+}
+
+// watchProjection holds the column IDs of an earlier watch. They name the
+// same columns after a rename, within the epoch that assigned them.
+type watchProjection struct {
+	epoch string
+	ids   []uint32
+}
+
+func (c *Client) openWatch(ctx context.Context, table string, opts WatchOptions, projection *watchProjection) (*Watch, error) {
 	c.mu.Lock()
 	closed := c.closed
 	c.mu.Unlock()
@@ -290,6 +301,14 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 	if err != nil {
 		return nil, err
 	}
+	if projection != nil && projection.epoch == schema.Epoch {
+		if w.columnNames, err = columnNamesByID(schema, projection.ids); err != nil {
+			return nil, err
+		}
+		if columns, err = feedFilterClause("WATCH", nil, nil, w.columnNames, false, false, nil); err != nil {
+			return nil, err
+		}
+	}
 	schema, err = w.seedWatchSchema(schema)
 	if err != nil {
 		return nil, err
@@ -329,6 +348,18 @@ func (c *Client) Watch(ctx context.Context, table string, opts WatchOptions) (*W
 	}
 	opened = true
 	return w, nil
+}
+
+func columnNamesByID(schema *Schema, ids []uint32) ([]string, error) {
+	names := make([]string, len(ids))
+	for i, id := range ids {
+		at := slices.IndexFunc(schema.Columns, func(column Column) bool { return column.ID == id })
+		if at < 0 {
+			return nil, protocolErrorf("WATCH", "projected column %d unavailable; resume or rebuild state", id)
+		}
+		names[i] = schema.Columns[at].Name
+	}
+	return names, nil
 }
 
 func (w *Watch) seedWatchSchema(schema *Schema) (*Schema, error) {

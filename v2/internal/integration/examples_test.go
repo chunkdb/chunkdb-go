@@ -40,6 +40,7 @@ var documentationExampleNames = map[string]bool{
 	"ExampleClient_GetChunk":           true,
 	"ExampleClient_Transaction":        true,
 	"ExampleClient_Watch":              true,
+	"ExampleClient_SubscribeArea":      true,
 	"ExampleClient_CreateSlot":         true,
 	"ExampleConnect":                   true,
 	"ExampleConnectPool":               true,
@@ -555,6 +556,27 @@ func TestWorldReadmeSnippet(t *testing.T) {
 	squash := func(text string) string { return strings.Join(strings.Fields(text), " ") }
 	if !strings.Contains(snippet, "client.Migrate(") || !strings.Contains(squash(string(source)), squash(snippet)) {
 		t.Fatalf("README Go snippet is not in v2/examples/world/main.go:\n%s", snippet)
+	}
+}
+
+func TestIntegrationPlayerExample(t *testing.T) {
+	s := integration.StartServer(t, integration.RepositoryRoot, integration.ServerConfig{Workers: 4})
+	const want = `player at 24 0 sees 3 chunks
+chunk 2 0 changed: tile 9
+chunk 0 0 left
+chunk 3 0 loaded
+player at 40 0 sees 3 chunks
+`
+	for range 2 {
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		command := exec.CommandContext(ctx, "go", "run", "-race", "./examples/player")
+		command.Dir = integration.ModuleRoot
+		command.Env = append(os.Environ(), "CHUNKDB_URI="+s.URI)
+		output, err := command.CombinedOutput()
+		cancel()
+		if err != nil || string(output) != want {
+			t.Fatalf("player example: %v\n%s", err, output)
+		}
 	}
 }
 

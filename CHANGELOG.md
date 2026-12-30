@@ -11,6 +11,7 @@ uses protocol 3 (CQL); see the engine's
 Version 2 works with chunkdb 2.x servers only. The "Breaking" section lists what to change in an application that used 1.x, and [Upgrade to chunkdb 2.0](https://github.com/chunkdb/chunkdb/blob/main/docs/UPGRADING.md) describes the server side.
 
 ### Added
+- `SubscribeArea` on clients and pools loads the chunks of an area and returns every later change, without a gap or a repeated change. The area can move, the cache has a memory bound, and the subscription loads the area again after a resync, a new epoch or schema, or a connection to another server (chunkdb/chunkdb#491).
 - Update and delete blocks over an area, a ball of chunks or a block range with `SetArea` and `DeleteArea`, and replace several chunks together with `SetChunks`, each with its own version guard. All three also run in transactions.
 - Give a write or a transaction an ID with `WithID` and `TxID`, look up its result with `ShowCommit`, and let the client settle an unknown outcome with `WithIDRetries` and `TxIDRetries`. The client never repeats such a write by default.
 - Write several tables in one transaction. `TransactionWithResult` returns the revision of each table.
