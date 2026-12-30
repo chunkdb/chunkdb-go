@@ -130,7 +130,8 @@ case *chunkdb.ChangeEvent:
 ```
 
 - `Next` returns a `ResumedEvent` with the saved position and the new leader. It does not return a change again that you have acknowledged on this watch.
-- An ACK on its way to the old leader can be lost. `Ack` keeps it and sends it to the new leader once that leader has sent the changes up to it again. If the watch closes before that, `Close` returns an error.
+- If the leader answers `TIMEOUT` with the reason `ack_timeout`, your consumer was too slow. The watch ends with that error and does not move.
+- An ACK on its way to the old leader can be lost. `Ack` does not wait for the next leader. It keeps the ACK and sends it to the new leader once that leader has sent the changes up to it again. If the watch closes before that, `Close` returns an error.
 - Each call of `Next` looks for a leader for up to 30 seconds. After an error, call it again to go on. A watch whose connections keep failing without a new change also returns the error.
 - The new watch keeps its filters and partitions. It never takes the slot over from another consumer. If another consumer moved the slot ahead, or the table is another one now, `Next` returns `ErrProtocol`. Rebuild your state then.
 - `CreateSlot` and `DropSlot` go to the leader. After `OUTCOME_UNKNOWN`, look at `Slots` or repeat them with `IfNotExists` or `IfExists`.

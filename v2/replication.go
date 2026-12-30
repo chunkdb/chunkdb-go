@@ -20,7 +20,7 @@ import (
 type ReplicationGroup struct {
 	State string
 	// WritesFenced is false only on a leader that takes writes now.
-	WritesFenced, ElectionsFenced bool
+	WritesFenced bool
 	// Reason says why a server without a group is still waiting, for example
 	// "peer_unreachable" or "name_in_use". Detail explains it to people and
 	// comes only from SHOW. Endpoint is the address that this server has asked
@@ -35,14 +35,13 @@ type ReplicationGroup struct {
 	// ConfigurationIndex is the index of the last committed log entry that
 	// changed the members. Give it to [AtConfiguration].
 	ConfigurationIndex uint64
-	// Term is the local election term. SHOW can report it before the member
-	// takes part in elections. It can be ahead of Committed.
+	// Term is the local election term. It can be ahead of Committed.
 	Term uint64
 	// Role is "leader", "follower", "candidate", "learner", "joining",
 	// "removed" or "fenced". A learner has no vote. A joining member is a
 	// learner that still copies its first directory and serves no data. A
-	// removed member is out of the group. Role is empty while the member takes
-	// no part in elections. Later servers can report other roles.
+	// removed member is out of the group. A fenced member has failed and needs
+	// a restart. Later servers can report other roles.
 	Role string
 	// LeaderID and LeaderEndpoint are hints and are empty while unknown. After
 	// a transfer they can name a member that is not elected yet.
@@ -55,19 +54,16 @@ type ReplicationGroup struct {
 	// member and wait for [Client.ReplaceReplicationGroupMember]. Only SHOW on
 	// the leader reports them.
 	Joining []ReplicationVoter
-	// VotedFor is the ID of the member chosen in Term, from SHOW with
-	// elections. If that member has left the group, it is the identity.
+	// VotedFor is the ID of the member chosen in Term, from SHOW. If that
+	// member has left the group, it is the identity.
 	VotedFor string
-	// Committed is the position reported by SHOW when log fetch or election
-	// state is available. A nil pointer means no position was reported, even
-	// at genesis.
+	// Committed is the position of the last committed entry from SHOW. A nil
+	// pointer means no position was reported, even at genesis.
 	Committed *ReplicationPosition
 	// Last is the durable log end, including uncommitted entries, and
-	// AppliedIndex the last applied entry. SHOW reports both with elections.
+	// AppliedIndex the last applied entry. Only SHOW reports both.
 	Last         *ReplicationPosition
 	AppliedIndex uint64
-	// Mode is "synchronous": a quorum confirms every write.
-	Mode string
 	// DurableIndex is the end of the synced local log and AppliedDurableIndex
 	// the end of the entries that the tables hold durably. Only SHOW reports
 	// them and Progress.
@@ -262,7 +258,9 @@ const transferTimeout = 15 * time.Second
 // repeat moves the leadership again. The client sends it again after a refusal
 // only if the same member still leads.
 //
-// [ReasonTransferFailed] means that nothing changed and the old leader goes on.
+// [ReasonTransferFailed] means that the members are the same and that the
+// member that answers leads. If it had to win an election again, its term is a
+// later one, and leases and transactions from before end with stale_term.
 func (c *Client) TransferReplicationLeadership(ctx context.Context, memberID string) (LeadershipTransfer, error) {
 	statement := alterGroup + " TRANSFER LEADERSHIP"
 	if memberID != "" {
@@ -360,7 +358,7 @@ func parseReplicationGroup(command string, reply Reply) (ReplicationGroup, error
 	default:
 		// The server is in no group, or its state is newer than this client.
 		// It serves nothing either way.
-		g.WritesFenced, g.ElectionsFenced = true, true
+		g.WritesFenced = true
 		for key, dst := range map[string]*string{"member_id": &g.MemberID, "endpoint": &g.Endpoint, "reason": &g.Reason, "detail": &g.Detail} {
 			if _, ok := fields[key]; ok {
 				if *dst, err = fieldText(command, fields, key); err != nil {
@@ -370,11 +368,10 @@ func parseReplicationGroup(command string, reply Reply) (ReplicationGroup, error
 		}
 		return g, nil
 	}
-	if fields["writes_fenced"].Kind != ReplyBoolean || fields["elections_fenced"].Kind != ReplyBoolean {
-		return g, protocolErrorf(command, "invalid replication group fences")
+	if fields["writes_fenced"].Kind != ReplyBoolean {
+		return g, protocolErrorf(command, "invalid replication group write fence")
 	}
 	g.WritesFenced = fields["writes_fenced"].Bool
-	g.ElectionsFenced = fields["elections_fenced"].Bool
 	for key, dst := range map[string]*string{"group_id": &g.GroupID, "member_id": &g.MemberID, "identity": &g.Identity, "genesis": &g.Genesis} {
 		if *dst, err = fieldText(command, fields, key); err != nil || *dst == "" {
 			return g, protocolErrorf(command, "invalid %s", key)
@@ -401,11 +398,11 @@ func parseReplicationGroup(command string, reply Reply) (ReplicationGroup, error
 	return g, err
 }
 
-// parseElection reads the fields a member adds once it takes part in
-// elections. Without them both fences are closed.
+// parseElection reads the role and the leader. A member that reports no role
+// takes no writes.
 func parseElection(command string, fields map[string]Reply, g *ReplicationGroup) error {
 	if _, ok := fields["role"]; !ok {
-		if !g.WritesFenced || !g.ElectionsFenced {
+		if !g.WritesFenced {
 			return protocolErrorf(command, "missing replication group role")
 		}
 		return nil
@@ -419,15 +416,10 @@ func parseElection(command string, fields map[string]Reply, g *ReplicationGroup)
 			return err
 		}
 	}
-	if _, ok := fields["mode"]; ok {
-		var err error
-		if g.Mode, err = fieldText(command, fields, "mode"); err != nil {
-			return err
-		}
-	}
+
 	switch g.Role {
 	case "leader", "follower", "learner", "joining", "candidate", "removed", "fenced":
-		if !g.WritesFenced && (g.ElectionsFenced || g.Role != "leader" || g.Term == 0) {
+		if !g.WritesFenced && (g.Role != "leader" || g.Term == 0) {
 			return protocolErrorf(command, "inconsistent group write admission")
 		}
 	}

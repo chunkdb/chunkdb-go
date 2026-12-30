@@ -494,3 +494,71 @@ func TestManagedSlotCloseEndsTheSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// An application acknowledges what it has applied while Next still looks for a
+// leader. That does not wait for the leader, and the leader gets the ACK.
+func TestManagedSlotKeepsAnAckDuringTheSearch(t *testing.T) {
+	t.Parallel()
+	g := &slotGroup{}
+	g.latest.Store(3)
+	asked, sent := make(chan struct{}), make(chan struct{})
+	var once, last sync.Once
+	var acknowledged atomic.Bool
+	g.open = func(id string, conn net.Conn, _ string) bool {
+		if id == "a" {
+			g.term.Store(2)
+			fakeserver.WriteRaw(conn, testfixture.WatchStartReply(testfixture.WatchEpoch, testfixture.RespInt(0))+slotChange(1)+slotChange(2))
+			_ = conn.Close()
+			return true
+		}
+		if acknowledged.Load() {
+			return false
+		}
+		fakeserver.WriteServerError(conn, "ERR INVALID_ARGUMENT reason=no_quorum still applies inherited entries")
+		once.Do(func() { close(asked) })
+		return true
+	}
+	g.acked = func(id string, _ net.Conn, revision int64) bool {
+		if id == "b" && revision == 2 {
+			last.Do(func() { close(sent) })
+		}
+		return true
+	}
+	client := g.begin(t)
+	w, err := client.Watch(t.Context(), "world", WatchOptions{Slot: "consumer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	nextRevision(t, w, 1)
+	nextRevision(t, w, 2)
+	type outcome struct {
+		event Event
+		err   error
+	}
+	result := make(chan outcome, 1)
+	go func() {
+		event, err := w.Next(t.Context())
+		result <- outcome{event, err}
+	}()
+	<-asked
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	if err := w.Ack(ctx, 3); !errors.Is(err, ErrProtocol) {
+		t.Fatal(err)
+	}
+	if err := w.Ack(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	acknowledged.Store(true) // Only now a leader takes the slot.
+	moved := <-result
+	if event, ok := moved.event.(*ResumedEvent); moved.err != nil || !ok || event.Position.Revision != 0 {
+		t.Fatal(moved)
+	}
+	nextRevision(t, w, 3)
+	select {
+	case <-sent:
+	case <-ctx.Done():
+		t.Fatal(g.log())
+	}
+}

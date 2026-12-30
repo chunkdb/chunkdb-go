@@ -62,7 +62,7 @@ The members of a group can change while a client is open. Each login reports a `
 | `ReadPreferFollower` | Follower or learner, then the serving leader |
 | `ReadAny` | First eligible member: leader, follower or learner |
 
-Writes, read-write transactions and watches require a leader in the highest observed term with both fences clear. So do all changes of tables, indexes, slots, users, features and members, and `MIGRATE`. See the [group protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md).
+Writes, read-write transactions and watches require a leader in the highest observed term that takes writes now, which is `writes_fenced` false. So do all changes of tables, indexes, slots, users, features and members, and `MIGRATE`. See the [group protocol](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md).
 
 After a disconnect the next operation rediscovers the route. Reconnect waits 50 ms after a dropped connection or leadership refusal. Discovery makes up to three passes with 50 ms and 100 ms between them. While a member that can take part in an election still answers, it makes up to eight passes with doubling waits of at most 800 ms, about three seconds of waiting. Use a context deadline to bound the entire operation.
 
@@ -148,7 +148,7 @@ The member waits for up to `Options.PositionWait`, one second by default. A chan
 | Server without `read_positions` | `Connect` with `ReadOwnWrites` refuses it. Discovery skips such a member. |
 | Another group, for example after a restore | Reads fail with `ReasonPositionGroup` or an identity error, because the restored data can lack your writes. Open a new client to go on with that group. |
 
-Positions are for groups with [synchronous writes](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/read-positions.md). They give no guarantee for the follower tables of a table-primary address list.
+Positions are for [members of a replication group](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/read-positions.md). They give no guarantee for the follower tables of a table-primary address list.
 
 ### Inspect the group
 
@@ -224,8 +224,8 @@ if err != nil {
 | `ReasonLeaderRemoval` | Transfer the leadership, then repeat the change. |
 | `ReasonWouldLoseQuorum`, `ReasonLearnerBehind`, `ReasonMembershipPending` | Wait until the voters are connected, the learner has caught up or the present change is complete. |
 | `ReasonMemberAlive`, `ReasonNoReplacement`, `ReasonAmbiguousReplacement` | For a replacement under the same ID, stop the old server, start the new one, and stop a wrong one. |
-| `ReasonTransferFailed` | Nothing changed, and the old leader goes on. The message says why. |
-| `OUTCOME_UNKNOWN` with `StageReplicationMembership` | Look at `LeaderReplicationGroup`. A change with `AtConfiguration` can also be repeated: it does nothing twice. |
+| `ReasonTransferFailed` | The members did not change, and the member that answered leads. The message says why. If the old leader had to win an election again, leases and transactions from before can end with `stale_term`. Start them again. |
+| `OUTCOME_UNKNOWN` with `StageReplicationMembership` | Look at `LeaderReplicationGroup`. A change with `AtConfiguration` can also be repeated: it does nothing twice. If the repeat answers `ReasonConfigurationChanged`, the first try or another change came through. Compare the `Identity` of the members with the ones that you read before, because a voter and its replacement share a `MemberID`. |
 | `OUTCOME_UNKNOWN` with `StageReplicationTransfer`, or a lost reply | Repeat a transfer to a named member. It answers with the same result if that member leads already. Without a name each repeat moves the leadership again, so look first. |
 
 A removed member cannot return. All [errors of the server](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/replication-group.md#membership-writes)

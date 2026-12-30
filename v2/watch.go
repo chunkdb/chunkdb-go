@@ -176,6 +176,9 @@ type Watch struct {
 	idleMoves      int
 	attachedAt     time.Time
 	ackTimeout     time.Duration
+	// searching is closed while Next looks for the next leader and holds
+	// controlGate. ackMu protects the field.
+	searching chan struct{}
 
 	member          bool
 	assignment      SlotAssignment
@@ -833,7 +836,7 @@ func (w *Watch) timeAreaReply(timeout time.Duration, done <-chan struct{}, expir
 // Schema and resync events do not advance that bound.
 // The server validates decreasing revisions because writing does not confirm acceptance.
 //
-// If a slot watch in a managed group has lost its leader, Ack keeps the revision and returns nil.
+// If a slot watch in a managed group has lost its leader, Ack keeps the revision and returns nil at once.
 // The watch acknowledges it on the next leader once that leader has sent the changes up to it again.
 // A member watch returns [ErrClosed] instead, as after a rebalance, because its partitions can go to another worker.
 //
@@ -843,12 +846,8 @@ func (w *Watch) Ack(ctx context.Context, revision uint64) error {
 	if err := ctx.Err(); err != nil {
 		return timeoutErrorf("ACK", err, "%s", err)
 	}
-	select {
-	case w.controlGate <- struct{}{}:
-	case <-ctx.Done():
-		return timeoutErrorf("ACK", ctx.Err(), "%s", ctx.Err())
-	case <-w.closing:
-		return closedError("ACK")
+	if kept, err := w.lockAck(ctx, revision); kept || err != nil {
+		return err
 	}
 	defer func() { <-w.controlGate }()
 	select {
@@ -864,7 +863,7 @@ func (w *Watch) Ack(ctx context.Context, revision uint64) error {
 	}
 	valid, held := w.takeAck(revision)
 	if !valid {
-		return requestErrorf("ACK", "revision must not exceed the last returned change, chunks, progress or start position")
+		return errAckBeyond()
 	}
 	if held {
 		return nil
@@ -1814,6 +1813,7 @@ func newWatchOn(client *Client, table, slot, feature string) *Watch {
 		client: client, table: table, slot: slot,
 		catalog: feature == "watch_catalog", replication: feature == "replication_watch",
 		closing: make(chan struct{}), nextGate: make(chan struct{}, 1), controlGate: make(chan struct{}, 1),
+		searching: make(chan struct{}),
 	}
 	w.ackContext, w.ackCancel = context.WithCancel(context.Background())
 	return w
@@ -2099,6 +2099,9 @@ func (w *Watch) resumeWatch(ctx context.Context) error {
 	defer cancel()
 	stop := context.AfterFunc(w.ackContext, cancel)
 	defer stop()
+	if w.moves() {
+		defer w.beginSearch()()
+	}
 	select {
 	case w.controlGate <- struct{}{}:
 	case <-w.closing:
@@ -2118,12 +2121,12 @@ func (w *Watch) resumeWatch(ctx context.Context) error {
 		w.stopResume()
 		return connectionErrorf("WATCH", w.conn.terminalError(), "watch disconnected before reaching its area change at revision %d; resume or rebuild state", cut.Revision)
 	}
-	attach := func() error { return w.reattach(resumeCtx, position) }
+	attach := func(ctx context.Context) error { return w.reattach(ctx, position) }
 	var err error
 	if w.moves() {
 		err = w.untilMoved(resumeCtx, attach)
 	} else {
-		err = attach()
+		err = attach(resumeCtx)
 	}
 	if err == nil {
 		w.resume.areaCut = Position{}

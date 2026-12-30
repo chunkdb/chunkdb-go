@@ -93,6 +93,58 @@ func (w *Watch) takeAck(revision uint64) (valid, held bool) {
 	return valid, held
 }
 
+func errAckBeyond() error {
+	return requestErrorf("ACK", "revision must not exceed the last returned change, chunks, progress or start position")
+}
+
+// beginSearch lets Ack keep revisions while Next looks for a leader. The
+// returned function ends that.
+func (w *Watch) beginSearch() (end func()) {
+	w.ackMu.Lock()
+	defer w.ackMu.Unlock()
+	close(w.searching)
+	return func() {
+		w.ackMu.Lock()
+		defer w.ackMu.Unlock()
+		w.searching = make(chan struct{})
+	}
+}
+
+// lockAck takes controlGate for an ACK. During a search it keeps the revision
+// instead, and the next leader gets it once it has sent the changes again.
+func (w *Watch) lockAck(ctx context.Context, revision uint64) (kept bool, err error) {
+	for {
+		w.ackMu.Lock()
+		searching := w.searching
+		w.ackMu.Unlock()
+		select {
+		case w.controlGate <- struct{}{}:
+			return false, nil
+		case <-ctx.Done():
+			return false, timeoutErrorf("ACK", ctx.Err(), "%s", ctx.Err())
+		case <-w.closing:
+			return false, closedError("ACK")
+		case <-searching:
+		}
+		select {
+		case <-w.closing:
+			return false, closedError("ACK")
+		default:
+		}
+		if valid, _ := w.takeAck(revision); !valid {
+			return false, errAckBeyond()
+		}
+		w.ackMu.Lock()
+		kept = searching == w.searching
+		w.ackMu.Unlock()
+		if kept {
+			return true, nil
+		}
+		// The search has ended meanwhile, and Next can have returned the
+		// changes up to revision. Send it like any other ACK.
+	}
+}
+
 // heldAck returns the last ACK that the present connection has not sent.
 func (w *Watch) heldAck() (uint64, bool) {
 	w.ackMu.Lock()
@@ -155,14 +207,17 @@ func (w *Watch) move(ctx context.Context, terminal error) (Event, error) {
 }
 
 // untilMoved repeats attach until it succeeds, an error concerns the slot
-// itself or the time is over. The caller can try again after that.
-func (w *Watch) untilMoved(ctx context.Context, attach func() error) error {
+// itself or the time is over. An attempt that hangs ends with the time too. The
+// caller can try again after that.
+func (w *Watch) untilMoved(ctx context.Context, attach func(context.Context) error) error {
 	limit := slotMoveLimit
 	if w.member {
 		// The same leader keeps the place of a lost member for one ACK timeout.
 		limit += w.ackTimeout
 	}
 	deadline := time.Now().Add(limit)
+	limited, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	pause := func(attempt int, after error) error {
 		delay := min(idBackoffMin<<min(attempt, 8), idBackoffMax)
 		var server *Error
@@ -182,14 +237,25 @@ func (w *Watch) untilMoved(ctx context.Context, attach func() error) error {
 			return err
 		}
 	}
+	var last error
 	for attempt := 0; ; attempt++ {
-		err := attach()
-		if err == nil || !leaderLost(err) {
-			return err
+		err := attach(limited)
+		if err == nil {
+			return nil
 		}
 		if ctx.Err() != nil {
 			return timeoutErrorf("WATCH", ctx.Err(), "%s", ctx.Err())
 		}
+		if limited.Err() != nil {
+			if last != nil {
+				return last // It says more than an attempt that was cut short.
+			}
+			return timeoutErrorf("WATCH", limited.Err(), "no leader delivered the slot within %s", limit)
+		}
+		if !leaderLost(err) {
+			return err
+		}
+		last = err
 		if err := pause(attempt, err); err != nil {
 			return err
 		}

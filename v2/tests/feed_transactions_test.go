@@ -176,14 +176,14 @@ func TestReplicationGroupMembersAndMode(t *testing.T) {
 		t.Fatal("an unknown outcome was repeated:", n)
 	}
 
-	reply := fakeserver.AppendMapFields(g.info("a", true), testfixture.RespMap("mode", testfixture.RespBulk("synchronous"),
+	reply := fakeserver.AppendMapFields(g.info("a", true), testfixture.RespMap(
 		"durable_index", testfixture.RespInt(9), "applied_durable_index", testfixture.RespInt(8),
 		"progress", testfixture.RespArray(testfixture.RespMap("member_id", testfixture.RespBulk("b"),
 			"identity", testfixture.RespBulk(memberIdentity("b")), "connected", testfixture.RespBool(true),
 			"matched_index", testfixture.RespInt(7), "applied_index", testfixture.RespInt(6), "needs_snapshot", testfixture.RespBool(true)))))
 	direct := newTestClient(t, fakeserver.New(t, fakeserver.RespondWith(reply)), nil)
 	info, err := direct.ShowReplicationGroup(t.Context())
-	if err != nil || info.Mode != "synchronous" || info.DurableIndex != 9 || info.AppliedDurableIndex != 8 ||
+	if err != nil || info.DurableIndex != 9 || info.AppliedDurableIndex != 8 ||
 		!reflect.DeepEqual(info.Progress, []ReplicationProgress{{MemberID: "b", Identity: memberIdentity("b"), Connected: true, MatchedIndex: 7, AppliedIndex: 6, NeedsSnapshot: true}}) {
 		t.Fatalf("%+v %v", info, err)
 	}

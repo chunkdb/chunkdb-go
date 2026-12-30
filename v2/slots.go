@@ -597,7 +597,7 @@ func (w *Watch) Rejoin(ctx context.Context) (*Watch, error) {
 	// after releasing the old claim, even if the caller has already written.
 	next, err := w.rejoinOn(ctx, w.conn)
 	if w.moves() && leaderLost(err) {
-		err = w.untilMoved(ctx, func() error {
+		err = w.untilMoved(ctx, func(ctx context.Context) error {
 			cn, err := w.client.connection(ctx)
 			if err == nil {
 				next, err = w.rejoinOn(ctx, cn)

@@ -281,7 +281,7 @@ const (
 	// ReasonMemberFeature: the program of a member lacks a feature of the group.
 	ReasonMemberFeature = "member_feature"
 	// ReasonTransferFailed: no other member took over, and the old leader
-	// goes on.
+	// leads, possibly in a later term.
 	ReasonTransferFailed = "transfer_failed"
 )
 

@@ -114,8 +114,8 @@ func groupMembers(info ReplicationGroup) ([]groupMember, error) {
 }
 
 // sameSession reports whether two replies describe the same member in the
-// same role and term. Leader hints, fences and the members can change within
-// a term. Without a role only SHOW reports the persisted term.
+// same role and term. Leader hints, the write fence and the members can change
+// within a term. Without a role only SHOW reports the persisted term.
 func (g *ReplicationGroup) sameSession(other *ReplicationGroup) bool {
 	return g != nil && other != nil && g.State == other.State && g.GroupID == other.GroupID && g.Genesis == other.Genesis &&
 		g.Identity == other.Identity && g.Role == other.Role && (g.Role == "" || g.Term == other.Term)
@@ -272,7 +272,7 @@ func (c *Client) probeGroup(ctx context.Context, cn *conn) error {
 		if err != nil {
 			return err
 		}
-		if !status.sameSession(hello) || status.WritesFenced != hello.WritesFenced || status.ElectionsFenced != hello.ElectionsFenced {
+		if !status.sameSession(hello) || status.WritesFenced != hello.WritesFenced {
 			if status.Identity == hello.Identity && status.Term >= hello.Term {
 				if _, err := g.observe(cn.address, status); err != nil {
 					return err
@@ -299,11 +299,11 @@ func (c *Client) probeGroup(ctx context.Context, cn *conn) error {
 func (g *ReplicationGroup) rank(preference ReadPreference) int {
 	switch g.Role {
 	case "leader":
-		if !g.WritesFenced && !g.ElectionsFenced && preference != ReadFollower {
+		if !g.WritesFenced && preference != ReadFollower {
 			return 1
 		}
 	case "follower", "learner":
-		if !g.ElectionsFenced && preference != ReadLeader {
+		if preference != ReadLeader {
 			if preference == ReadPreferFollower {
 				return 2
 			}
@@ -370,7 +370,11 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 			}
 			info := cn.info.ReplicationGroup
 			rank := info.rank(preference)
-			electing = electing || (!info.ElectionsFenced && info.Role != "removed" && info.Role != "joining")
+			switch info.Role {
+			case "", "fenced", "removed", "joining":
+			default:
+				electing = true
+			}
 			if rank > 0 && g.current(cn) && (selected == nil || !g.current(selected) ||
 				selected.terminalError() != nil || rank > selected.info.ReplicationGroup.rank(preference)) {
 				cn, selected = selected, cn
