@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -138,14 +137,36 @@ type groupState struct {
 	serving          bool
 	conflicted       bool
 	retryAt          time.Time
-	// accepted tells that a member has taken this login. refused holds when an
-	// address refused it nevertheless.
-	accepted bool
-	refused  map[string]time.Time
+	// leaderAddress is where the members say that the leader of term is.
+	leaderAddress string
+	logins        groupLogins
 }
 
-// refusalMemory is how long discovery looks at the other members first after
-// one of them refused the login. A server bans an address that fails too often.
+// groupLogins remembers by address how the servers answer the login of the
+// client. A server bans an address that fails too often, so nobody asks one
+// again soon that has refused.
+type groupLogins struct {
+	// accepted holds the addresses of members that took the login.
+	accepted map[string]bool
+	refused  map[string]loginRefusal
+	// asking holds the login on its way to each address. Another caller waits
+	// for its answer first.
+	asking map[string]*pendingLogin
+}
+
+type pendingLogin struct {
+	done chan struct{}
+	away error // Set before done closes if the server could not be reached.
+}
+
+type loginRefusal struct {
+	at   time.Time
+	term uint64 // The highest term known then.
+	err  error
+}
+
+// refusalMemory is how long a refused login does not go to the same address
+// again. A member that has joined meanwhile and leads is asked before that.
 const refusalMemory = 10 * time.Second
 
 // loginRefused reports that this server does not take the user and password. A
@@ -164,30 +185,121 @@ func withoutUsers(err error) bool {
 		(server.Metadata.Reason == ReasonNoGroupUsers || server.Metadata.LoginReason == ReasonNoGroupUsers)
 }
 
-// noteAccepted remembers who refused a login that another member has taken.
-func (g *groupState) noteAccepted(addresses map[string]bool) {
+// knowsUsers reports a member that has the users of the group. A server that
+// waits or joins can only take a user of its own.
+func knowsUsers(info *ServerInfo) bool {
+	group := info.ReplicationGroup
+	return group != nil && group.State == "bootstrapped" && group.Role != "joining"
+}
+
+func (g *groupState) loginProven() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.accepted = true
-	if g.refused == nil {
-		g.refused = make(map[string]time.Time)
+	return len(g.logins.accepted) != 0
+}
+
+// refusal returns the remembered refusal of an address that must not be asked
+// again now.
+func (g *groupState) refusal(address string) (loginRefusal, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.refusalLocked(address)
+}
+
+func (g *groupState) refusalLocked(address string) (loginRefusal, bool) {
+	refusal, ok := g.logins.refused[address]
+	promoted := address == g.leaderAddress && g.term > refusal.term
+	return refusal, ok && !promoted && time.Since(refusal.at) < refusalMemory
+}
+
+// refusals returns what the addresses that must not be asked now have said.
+// wrong is the error of a member that took the login before and refuses it now,
+// so the user or the password has changed. refused is one of another server.
+func (g *groupState) refusals(addresses []string) (all []error, wrong, refused error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for _, address := range addresses {
+		refusal, ok := g.refusalLocked(address)
+		if !ok {
+			continue
+		}
+		all = append(all, fmt.Errorf("%s: %w", address, refusal.err))
+		if !loginRefused(refusal.err) {
+			continue
+		}
+		if refused == nil {
+			refused = refusal.err
+		}
+		if wrong == nil && g.logins.accepted[address] {
+			wrong = refusal.err
+		}
 	}
-	for address := range addresses {
-		g.refused[address] = time.Now()
+	return all, wrong, refused
+}
+
+// noteLogin remembers the answer to a login.
+func (g *groupState) noteLogin(address string, cn *conn, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	l := &g.logins
+	switch {
+	case err == nil:
+		delete(l.refused, address)
+		if knowsUsers(cn.info) {
+			if l.accepted == nil {
+				l.accepted = make(map[string]bool)
+			}
+			l.accepted[address] = true
+		}
+	case loginRefused(err) || withoutUsers(err):
+		if l.refused == nil {
+			l.refused = make(map[string]loginRefusal)
+		}
+		l.refused[address] = loginRefusal{time.Now(), g.term, err}
+		if withoutUsers(err) {
+			delete(l.accepted, address) // It has a new directory.
+		}
 	}
 }
 
-func (g *groupState) loginAccepted() bool {
+// login runs dial, unless another caller learns meanwhile that the address
+// refuses the login.
+func (g *groupState) login(ctx context.Context, address string, dial func() (*conn, error)) (*conn, error) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.accepted
-}
-
-func (g *groupState) refusedLately(address string) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	at, ok := g.refused[address]
-	return ok && time.Since(at) < refusalMemory
+	asking := g.logins.asking[address]
+	if asking == nil {
+		if g.logins.asking == nil {
+			g.logins.asking = make(map[string]*pendingLogin)
+		}
+		own := &pendingLogin{done: make(chan struct{})}
+		g.logins.asking[address] = own
+		g.mu.Unlock()
+		cn, err := dial()
+		g.noteLogin(address, cn, err)
+		if ctx.Err() == nil && isTransportFailure(err) {
+			own.away = err
+		}
+		g.mu.Lock()
+		delete(g.logins.asking, address)
+		g.mu.Unlock()
+		close(own.done)
+		return cn, err
+	}
+	g.mu.Unlock()
+	select {
+	case <-asking.done:
+	case <-ctx.Done():
+		return nil, timeoutErrorf("CONNECT", ctx.Err(), "%s", ctx.Err())
+	}
+	if refusal, ok := g.refusal(address); ok {
+		return nil, refusal.err
+	}
+	if asking.away != nil {
+		return nil, asking.away
+	}
+	cn, err := dial()
+	g.noteLogin(address, cn, err)
+	return cn, err
 }
 
 func (g *groupState) current(cn *conn) bool {
@@ -229,8 +341,13 @@ func (g *groupState) observe(address string, info ReplicationGroup) (uint64, err
 	}
 	g.id, g.genesis = info.GroupID, info.Genesis
 	if info.Term > g.term {
-		g.term, g.leader, g.conflicted, g.serving = info.Term, "", false, false
+		g.term, g.leader, g.leaderAddress, g.conflicted, g.serving = info.Term, "", "", false, false
 		g.generation++
+	}
+	if info.Term == g.term && info.LeaderEndpoint != "" {
+		if leader, err := groupAddress(info.LeaderEndpoint); err == nil {
+			g.leaderAddress = leader
+		}
 	}
 	if info.Term == g.term && info.Role == "leader" {
 		if g.leader != "" && g.leader != info.Identity {
@@ -394,52 +511,41 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 			return nil, err
 		}
 	}
-	// Each address gets a login that it refused once. If every server that can
-	// be reached refuses it, the user or the password is wrong. A login that
-	// worked before can still work on a server that is away now.
-	proven := g.loginAccepted()
-	refused := make(map[string]bool)
-	var refusal error
-	var newcomers []error // The answers of servers that know no users yet.
-	known := false        // Some server accepted the login.
+	// If every server that can be reached refuses the login, the user or the
+	// password is wrong. A login that worked before can still work on a member
+	// that is away now, unless one that took it refuses it now.
+	proven := g.loginProven()
+	known := false // Some member accepted the login.
 	for pass := 0; ; pass++ {
 		var selected *conn
 		var failures []error
+		var banned error
 		electing, undecided := false, false
-		tried := maps.Clone(refused)
-		if refusal != nil {
-			failures = append(failures, refusal)
-		}
-		failures = append(failures, newcomers...)
+		tried := make(map[string]bool)
 		for ctx.Err() == nil {
 			// A login can replace the known members during the pass.
 			addresses := g.addresses(c.opts.addresses)
-			next := slices.IndexFunc(addresses, func(address string) bool { return !tried[address] })
+			next := slices.IndexFunc(addresses, func(address string) bool {
+				_, refused := g.refusal(address)
+				return !tried[address] && !refused
+			})
 			if next < 0 {
 				break
 			}
 			address := addresses[next]
 			tried[address] = true
-			if pass == 0 && g.refusedLately(address) {
-				undecided = true // The next pass asks it if the others do not do.
-				continue
-			}
-			cn, err := c.dialAddress(ctx, backup, address)
+			cn, err := g.login(ctx, address, func() (*conn, error) { return c.dialAddress(ctx, backup, address) })
 			if err == nil {
-				known = true
+				known = known || knowsUsers(cn.info)
 				err = c.probeGroup(ctx, cn)
 				if err != nil {
 					_ = cn.shutdown(err)
 				}
-			} else if withoutUsers(err) {
-				refused[address] = true
-				newcomers = append(newcomers, fmt.Errorf("%s: %w", address, err))
-			} else if loginRefused(err) {
-				refused[address] = true
-				if refusal == nil {
-					refusal = err
-				}
-			} else if proven && isTransportFailure(err) || !isTransportFailure(err) && !IsReason(err, "auth_ban") {
+			} else if loginRefused(err) || withoutUsers(err) {
+				continue
+			} else if IsReason(err, "auth_ban") {
+				banned = cmp.Or(banned, err)
+			} else if proven || !isTransportFailure(err) {
 				undecided = true
 			}
 			if err != nil {
@@ -461,9 +567,6 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 				_ = cn.shutdown(closedError("CONNECT"))
 			}
 		}
-		if known {
-			g.noteAccepted(refused)
-		}
 		if selected != nil {
 			if ctx.Err() == nil && g.current(selected) && selected.terminalError() == nil {
 				return selected, nil
@@ -473,13 +576,20 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 		if err := ctx.Err(); err != nil {
 			return nil, timeoutErrorf("CONNECT", err, "%s", err)
 		}
-		if refusal != nil && !known && !undecided {
-			return nil, refusal
-		}
-		if pass+1 >= electionPasses || (pass+1 >= discoveryPasses && !electing) {
-			if refusal != nil && !known && !proven {
-				return nil, refusal
+		refusals, wrong, refused := g.refusals(g.addresses(c.opts.addresses))
+		failures = append(refusals, failures...)
+		last := pass+1 >= electionPasses || (pass+1 >= discoveryPasses && !electing)
+		if !known {
+			switch {
+			case wrong != nil:
+				return nil, wrong
+			case refused != nil && !proven && (last || !undecided):
+				return nil, refused
+			case banned != nil && (last || !undecided):
+				return nil, banned
 			}
+		}
+		if last {
 			cause := errors.Join(failures...)
 			if cause != nil {
 				return nil, connectionErrorf("CONNECT", cause, "no eligible group member for %s: %s", preference, cause)
