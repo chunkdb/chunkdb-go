@@ -84,6 +84,17 @@ A slot watch follows the leader by itself. See [Slots in a replication group](SL
 
 Any other managed watch can reconnect to the same member, recognized by its identity, using the resume rules below. If discovery selects another member, or the same name with a new disk, `Next` returns `ErrConnection` before subscribing there. Close the old watch and reopen from the last processed position. Handle a resync by rebuilding the baseline.
 
+## Stay on one connection
+
+A client opens a new connection by itself after a disconnect, and another server can answer there. Set `Options.SingleConnection` for a statement that must run on the server that you have checked, for example a change of the members on the leader that `ServerInfo().ReplicationGroup` named. The option needs a single address and no `Group`, and a `Pool` refuses it.
+
+| Error after the connection has ended | Meaning |
+|---|---|
+| `errors.Is(err, chunkdb.ErrNotSent)` | The request was not sent. Every later call gets this error. Open another client and check again. |
+| `RetryClass` `unknown_outcome` | The request was sent and its reply is lost. It may have applied. |
+
+`WithIDRetries` is refused, because a repeat needs a new connection. Watches, area subscriptions, backup streams and replication peers still open connections of their own.
+
 ## Read your own writes
 
 A read on a follower can be older than a write that the client has just confirmed. Set `Options.ReadOwnWrites` to exclude that. Each reply then carries a position in the log of the group. The client keeps the highest one and requires it for every read, on any member and after a change of the leader. The server must report `read_positions`.

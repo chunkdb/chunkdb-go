@@ -2128,3 +2128,91 @@ func TestGatheredPipelinedBlockReplies(t *testing.T) {
 		t.Fatal(err, server.AcceptedConns())
 	}
 }
+
+func TestSingleConnection(t *testing.T) {
+	one := func(o *Options) { o.SingleConnection = true }
+	// The server answers the first PING and drops the connection at the statement
+	// that drop names.
+	start := func(drop string) (*fakeserver.Server, *Client) {
+		server := fakeserver.New(t, fakeserver.WithHello(func(s *fakeserver.Server, conn net.Conn, command string) {
+			if command == drop {
+				_ = conn.Close()
+				return
+			}
+			fakeserver.GenericHandler(s, conn, command)
+		}))
+		return server, newTestClient(t, server, one)
+	}
+	calls := map[string]func(*Client) error{
+		"PING":                   func(c *Client) error { return c.Ping(t.Context()) },
+		"Connect":                func(c *Client) error { return c.Connect(t.Context()) },
+		"DROP USER":              func(c *Client) error { return c.DropUser(t.Context(), "alice") },
+		"SHOW REPLICATION GROUP": func(c *Client) error { _, err := c.ShowReplicationGroup(t.Context()); return err },
+		"BEGIN": func(c *Client) error {
+			_, err := c.Transaction(t.Context(), func(*Tx) error { t.Error("the transaction began"); return nil })
+			return err
+		},
+	}
+	notSent := func(t *testing.T, server *fakeserver.Server, client *Client) {
+		t.Helper()
+		sent := len(server.Commands())
+		for name, call := range calls {
+			err := call(client)
+			var typed *Error
+			if !errors.Is(err, ErrNotSent) || !errors.Is(err, ErrConnection) || !errors.As(err, &typed) || typed.RetryClass != "" {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		if got := len(server.Commands()); got != sent || server.AcceptedConns() != 1 {
+			t.Errorf("%d statements arrived on %d connections", got-sent, server.AcceptedConns())
+		}
+	}
+
+	t.Run("lost reply", func(t *testing.T) {
+		server, client := start("DROP USER bob")
+		if err := client.Ping(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var typed *Error
+		if err := client.DropUser(t.Context(), "bob"); !errors.As(err, &typed) || typed.RetryClass != RetryUnknownOutcome || errors.Is(err, ErrNotSent) {
+			t.Fatal(err)
+		}
+		notSent(t, server, client)
+	})
+	t.Run("ended while idle", func(t *testing.T) {
+		server, client := start("")
+		server.DropConnections()
+		// The client may send one request before it sees the end.
+		if err := client.Ping(t.Context()); !errors.Is(err, ErrConnection) {
+			t.Fatal(err)
+		}
+		notSent(t, server, client)
+	})
+	t.Run("closed by the caller", func(t *testing.T) {
+		_, client := start("")
+		if err := client.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.Ping(t.Context()); !errors.Is(err, ErrClosed) || errors.Is(err, ErrNotSent) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("refused options", func(t *testing.T) {
+		for name, opts := range map[string]Options{
+			"group":     {URI: "chunk://127.0.0.1/", Group: &GroupOptions{}},
+			"addresses": {URI: "chunk://127.0.0.1,127.0.0.2/world"},
+		} {
+			opts.SingleConnection = true
+			if _, err := NewClient(opts); err == nil || !strings.Contains(err.Error(), "SingleConnection") {
+				t.Errorf("%s: %v", name, err)
+			}
+		}
+		if _, err := NewPool(PoolOptions{Options: Options{URI: "chunk://127.0.0.1/", SingleConnection: true}, MaxConnections: 1}); err == nil {
+			t.Error("a pool took the option")
+		}
+		_, client := start("")
+		if _, err := client.TransactionWithResult(t.Context(), func(*Tx) error { return nil }, TxID([]byte("id")), TxIDRetries(1)); err == nil || !strings.Contains(err.Error(), "SingleConnection") {
+			t.Error(err)
+		}
+	})
+}

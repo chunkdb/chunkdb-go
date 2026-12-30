@@ -56,6 +56,9 @@ var (
 	ErrTLS        = errors.New("chunkdb: tls error")
 	// ErrClosed is reported when a closed [Client] or [Pool] is used.
 	ErrClosed = errors.New("chunkdb: client is closed")
+	// ErrNotSent is reported by a client with [Options.SingleConnection] once its
+	// connection has ended. The request was not sent, so it changed nothing.
+	ErrNotSent = errors.New("chunkdb: the request was not sent")
 	// ErrVersionMismatch matches a write refused by IF VERSION. The error is a
 	// [*VersionMismatchError], which carries the chunk's current version.
 	ErrVersionMismatch = errors.New("chunkdb: version mismatch")
@@ -732,6 +735,16 @@ func unknownOutcome(err error, command string) error {
 	marked.RetryClass = RetryUnknownOutcome
 	marked.Message += "; the outcome is unknown: the request was sent and may have applied"
 	return &marked
+}
+
+// notSentError refuses a request after the only connection of a client ended.
+// The cause is only text, because it can be the unknown outcome of an earlier
+// request.
+func notSentError(command string, cause error) error {
+	if errors.Is(cause, ErrClosed) {
+		return cause
+	}
+	return connectionErrorf(command, ErrNotSent, "the only connection of this client has ended, so the request was not sent; open another client (%s)", cause)
 }
 
 func closedError(command string) *Error {

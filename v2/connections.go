@@ -272,6 +272,16 @@ type Options struct {
 	// Zero and one both mean sequential request/reply.
 	PipelineDepth int
 
+	// SingleConnection keeps the client on the first connection that it opens.
+	// Once that connection has ended, every later call fails with [ErrNotSent].
+	// So whatever you checked after [Connect], for example the member and the
+	// term in [ServerInfo.ReplicationGroup], holds for every statement. A
+	// request that was sent and lost its reply has [RetryUnknownOutcome] as on
+	// any other client. The option needs a single address and excludes Group,
+	// [Pool] and [WithIDRetries]. Watch, SubscribeArea, BackupStream and
+	// OpenReplicationPeer still open connections of their own.
+	SingleConnection bool
+
 	// ReadOwnWrites makes every read and transaction of the client see all
 	// writes that it has confirmed before, on any member of a replication group
 	// and after a change of the leader. The client keeps the highest position
@@ -352,6 +362,7 @@ type resolvedOptions struct {
 	// channelBinding is never empty: "" resolves to ChannelBindingAuto.
 	channelBinding ChannelBinding
 	pipelineDepth  int
+	single         bool
 	positionWait   time.Duration
 	table          string
 	// verifierIterations is the PBKDF2 iteration count of new verifiers.
@@ -397,6 +408,9 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 		if len(addresses) == 1 {
 			addresses = nil
 		}
+	}
+	if opts.SingleConnection && (opts.Group != nil || len(addresses) != 0) {
+		return resolvedOptions{}, connectionErrorf("", nil, "SingleConnection needs a single address and no Group")
 	}
 	port := cmp.Or(opts.Port, parsed.Port, DefaultPort)
 	if port <= 0 || port > 65535 {
@@ -495,6 +509,7 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 		key:                opts.Key,
 		channelBinding:     channelBinding,
 		pipelineDepth:      max(1, opts.PipelineDepth),
+		single:             opts.SingleConnection,
 		table:              table,
 		verifierIterations: iterations,
 	}
@@ -536,6 +551,7 @@ type Client struct {
 	active *conn
 	reader *conn // separate managed read route
 	lease  *conn // pinned socket that is never redialed
+	single *conn // the first connection under SingleConnection, also after its end
 	closed bool
 
 	// hello describes the most recently selected connection.
@@ -726,6 +742,12 @@ func (c *Client) currentConnection(target **conn) (*conn, error) {
 		}
 		return c.lease, nil
 	}
+	if c.single != nil {
+		if err := c.single.terminalError(); err != nil {
+			return nil, notSentError("", err)
+		}
+		return c.single, nil
+	}
 	cn := *target
 	if cn == nil || cn.terminalError() != nil {
 		return nil, nil
@@ -808,6 +830,9 @@ func (c *Client) connectionFor(ctx context.Context, read bool) (*conn, error) {
 	c.hello = established.info
 	c.helloMu.Unlock()
 	*target = established
+	if c.opts.single {
+		c.single = established
+	}
 	c.mu.Unlock()
 	return established, nil
 }
@@ -1251,6 +1276,9 @@ func (cn *conn) roundTrip(deadline callDeadline, wire []byte, limits ...*wire.Ar
 		// Detach defensively: a caller holding a reference to a connection that
 		// died must not keep the client pinned to it.
 		cn.client.detach(cn)
+		if cn.client.opts.single && cn.info != nil {
+			err = notSentError(deadline.command, err)
+		}
 		return Reply{}, err
 	}
 	if cn.groupGeneration != 0 && !cn.watchStarted && !cn.client.opts.group.current(cn) {
@@ -2134,6 +2162,9 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 	}
 	if opts.MinConnections > opts.MaxConnections {
 		return nil, requestErrorf("", "MinConnections must be <= MaxConnections")
+	}
+	if opts.SingleConnection {
+		return nil, requestErrorf("", "a pool opens new connections, so it cannot use SingleConnection")
 	}
 	// Surface malformed URIs and options now rather than on first acquire.
 	resolved, err := resolveOptions(opts.Options)

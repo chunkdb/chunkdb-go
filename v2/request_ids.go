@@ -254,6 +254,9 @@ func sendWrite(ctx context.Context, s session, statement string, params [][]byte
 }
 
 func (c *Client) checkIDRetries(command string, retries int) error {
+	if retries > 0 && c.opts.single {
+		return requestErrorf(command, "repeating a request with an ID needs a new connection, which SingleConnection does not open")
+	}
 	if retries > 0 && len(c.opts.addresses) != 0 && c.opts.group == nil {
 		return requestErrorf(command, "repeating a request with an ID needs a single address or a managed group; another server of an address list does not know the ID")
 	}

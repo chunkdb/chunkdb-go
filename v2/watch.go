@@ -413,6 +413,7 @@ func (c *Client) copyOptions() *Client {
 	opts := c.opts
 	c.loginMu.Unlock()
 	// A watch or a backup has a connection of its own and requires no position.
+	opts.single = false
 	if c.positions.carry {
 		opts.sessionOptions = maps.Clone(opts.sessionOptions)
 		delete(opts.sessionOptions, positionsOption)
