@@ -76,6 +76,34 @@ func TestAreaPageCursorValidation(t *testing.T) {
 	if _, _, _, err := validateAreaPage(fakeserver.ReadOne(t, testfixture.AreaPageWire(nil, true, []int64{1, 0, 1})), ball, 2); err == nil {
 		t.Fatal("outside cursor accepted")
 	}
+	// A cursor outside the area starts at the next cell of the area.
+	outside := areaPage2D(0, 0, 2, 1, nil, AreaPageOptions{Limit: 2, After: &ChunkCoord{CX: 0, CY: 9}})
+	row := func(x, y int64) string {
+		return testfixture.RespArray(testfixture.RespInt(x), testfixture.RespInt(y), testfixture.RespBulk(""))
+	}
+	for wire, valid := range map[string]bool{
+		testfixture.AreaPageWire([]string{row(1, 0), row(1, 1)}, true, []int64{1, 1}): true,
+		testfixture.AreaPageWire([]string{row(0, 1)}, true, []int64{1, 1}):            false,
+		testfixture.AreaPageWire(nil, true, []int64{2, 0}):                            false,
+		testfixture.AreaPageWire(nil, false, nil):                                     false,
+	} {
+		if _, _, _, err := validateAreaPage(fakeserver.ReadOne(t, wire), outside, 4); (err == nil) != valid {
+			t.Fatal(wire, err)
+		}
+	}
+	outside.after = &[3]int64{2, 7}
+	if _, _, _, err := validateAreaPage(fakeserver.ReadOne(t, testfixture.AreaPageWire(nil, false, nil)), outside, 4); err != nil {
+		t.Fatal(err)
+	}
+	clipped := areaPage2D(0, 0, 0, 0, &radius, AreaPageOptions{Limit: 2, Within: &Area{0, 0, 9, 9}, After: &ChunkCoord{CX: -1, CY: 0}})
+	for wire, valid := range map[string]bool{
+		testfixture.AreaPageWire([]string{row(0, 0), row(0, 1)}, true, []int64{0, 1}):  true,
+		testfixture.AreaPageWire([]string{row(0, -1), row(0, 0)}, true, []int64{0, 0}): false,
+	} {
+		if _, _, _, err := validateAreaPage(fakeserver.ReadOne(t, wire), clipped, 4); (err == nil) != valid {
+			t.Fatal(wire, err)
+		}
+	}
 	radius = math.MaxInt64
 	wide := areaPage3D(math.MinInt64, 0, 0, math.MinInt64, 0, 0, &radius, AreaPageOptions3D{Limit: 1})
 	if _, _, after, err := validateAreaPage(fakeserver.ReadOne(t, testfixture.AreaPageWire(nil, true, []int64{math.MinInt64, -math.MaxInt64, 0})), wide, 2); err != nil || after == nil {
@@ -208,6 +236,8 @@ func TestRawAreaCardinalityAdmission(t *testing.T) {
 		{"GET AREA-1-2 TO 0 0 FROM t LIMIT 1", "%3\r\n+chunks\r\n*2\r\n"},
 		{"GET AREA 0 0 TO 0 0 FROM t COLUMNS n, after WITH SCHEMA", "*2\r\n:1\r\n*2\r\n"},
 		{"GET AREA 0 0 TO 0 0 FROM t LIMIT 1", "%3\r\n+chunks\r\n*2\r\n"},
+		{"GET AREA AROUND 0 0 RADIUS 1WITHIN-1 0TO 1 1FROM within COLUMNS within", "*2\r\n"},
+		{"GET AREA AROUND 0 0 RADIUS 1 WITHIN 0 0 TO 1 1 FROM t LIMIT 1 AFTER -9 0", "%3\r\n+chunks\r\n*2\r\n"},
 		{"GET AREA 0 0 TO 0 0 FROM t COLUMNS \"limit\",\"after\" AFTER 0 0 WITH SCHEMA", "*2\r\n:1\r\n%3\r\n+chunks\r\n*2\r\n"},
 		{"GET AREA -1 0TO 1 0FROM\"after\"COLUMNS\"limit\",after LIMIT 1AFTER-1 0WITH SCHEMA", "*2\r\n:1\r\n%3\r\n+chunks\r\n*2\r\n"},
 		{"GET AREA-1-2 TO 0 0FROM after COLUMNS limit LIMIT 1AFTER-1-2 WITH SCHEMA", "*2\r\n:1\r\n%3\r\n+chunks\r\n*2\r\n"},
@@ -338,8 +368,7 @@ func TestAreaPageCompletedNullCursor(t *testing.T) {
 			t.Run(fmt.Sprintf("dims=%d/around=%v", dims, around), func(t *testing.T) {
 				request := areaPageRequest{dims: dims, first: [3]int64{}, last: [3]int64{1, 0, 0}, limit: 2}
 				if around {
-					radius := uint64(1)
-					request.radius = &radius
+					request = ballRequest(dims, 1)
 					request.limit = uint64(2*dims + 1)
 				}
 				point := []int64{0, 0}
@@ -370,57 +399,100 @@ func TestAreaPageCompletedNullCursor(t *testing.T) {
 	}
 }
 
+// ballRequest selects the chunks within radius of the origin.
+func ballRequest(dims int, radius int64) areaPageRequest {
+	if dims == 2 {
+		return areaPage2D(0, 0, 0, 0, &radius, AreaPageOptions{})
+	}
+	return areaPage3D(0, 0, 0, 0, 0, 0, &radius, AreaPageOptions3D{})
+}
+
+// TestAreaProgressExactPrefixes compares every page end with a plain list of
+// cells, for cursors inside and outside the area.
 func TestAreaProgressExactPrefixes(t *testing.T) {
-	for _, dims := range []int{2, 3} {
-		for _, ball := range []bool{false, true} {
-			request := areaPageRequest{dims: dims, first: [3]int64{-1, -1, -1}, last: [3]int64{1, 1, 1}}
-			if ball {
-				radius := uint64(2)
-				request.first, request.radius = [3]int64{}, &radius
-			}
-			var points [][3]int64
-			for x := int64(-2); x <= 2; x++ {
-				for y := int64(-2); y <= 2; y++ {
-					for z := int64(-2); z <= 2; z++ {
-						if dims == 2 && z != 0 {
-							continue
-						}
-						inside := x >= -1 && x <= 1 && y >= -1 && y <= 1 && (dims == 2 || z >= -1 && z <= 1)
-						if ball {
-							inside = x*x+y*y+z*z <= 4
-						}
-						if inside {
-							points = append(points, [3]int64{x, y, z})
-						}
+	one, two := int64(1), int64(2)
+	for _, request := range []areaPageRequest{
+		areaPage2D(-1, -1, 1, 1, nil, AreaPageOptions{}), areaPage3D(-1, -1, -1, 0, 1, 0, nil, AreaPageOptions3D{}),
+		ballRequest(2, 2), ballRequest(3, 1),
+		areaPage2D(0, 0, 0, 0, &two, AreaPageOptions{Within: &Area{0, -1, 9, 1}}),
+		areaPage2D(0, 0, 0, 0, &two, AreaPageOptions{Within: &Area{1, 1, 2, 2}}),
+		areaPage2D(0, 0, 0, 0, &one, AreaPageOptions{Within: &Area{1, 1, 2, 2}}),
+		areaPage3D(0, 0, 0, 0, 0, 0, &two, AreaPageOptions3D{Within: &Area3D{-2, 0, 1, 0, 2, 2}}),
+		areaPage3D(0, 0, 0, 0, 0, 0, &two, AreaPageOptions3D{Within: &Area3D{1, 1, 1, 2, 2, 2}}),
+	} {
+		var all, points [][3]int64
+		for x := int64(-3); x <= 3; x++ {
+			for y := int64(-3); y <= 3; y++ {
+				for z := int64(-3); z <= 3; z++ {
+					if request.dims == 2 && z != 0 {
+						continue
+					}
+					point := [3]int64{x, y, z}
+					all = append(all, point)
+					inside := request.radius == nil || x*x+y*y+z*z <= int64(*request.radius**request.radius)
+					for axis := range request.dims {
+						inside = inside && point[axis] >= request.first[axis] && point[axis] <= request.last[axis]
+					}
+					if inside != request.contains(point) {
+						t.Fatal(request.clause(), point, inside)
+					}
+					if inside {
+						points = append(points, point)
 					}
 				}
 			}
-			for start := 0; start <= len(points); start++ {
-				request.after = nil
-				if start != 0 {
-					request.after = &points[start-1]
+		}
+		for from := -1; from < len(all); from++ {
+			start := 0
+			request.after = nil
+			if from >= 0 {
+				request.after = &all[from]
+				for start < len(points) && !areaPointLess(all[from], points[start], 3) {
+					start++
 				}
-				for limit := 1; limit <= len(points)+1; limit++ {
-					for end := start; end <= len(points); end++ {
-						var cursor *[3]int64
-						if end != len(points) {
-							cursor = &points[end]
-						}
-						count := end - start + 1
-						if cursor == nil {
-							count--
-						}
-						want := count <= limit
-						if cursor != nil && end == len(points)-1 {
-							want = false
-						}
-						got, err := request.validProgress(cursor, uint64(limit), nil)
-						if err != nil || got != want {
-							t.Fatalf("dims=%d ball=%t start=%d end=%d limit=%d: %t %v, want %t", dims, ball, start, end, limit, got, err, want)
-						}
+			}
+			for limit := 1; limit <= len(points)+1; limit++ {
+				if got, err := request.validProgress(nil, uint64(limit), nil); err != nil || got != (len(points)-start <= limit) {
+					t.Fatalf("%s after=%v limit=%d: completed %t %v", request.clause(), request.after, limit, got, err)
+				}
+				for end := range points {
+					want := end >= start && end-start < limit && end != len(points)-1
+					if got, err := request.validProgress(&points[end], uint64(limit), nil); err != nil || got != want {
+						t.Fatalf("%s after=%v cursor=%v limit=%d: %t %v, want %t", request.clause(), request.after, points[end], limit, got, err, want)
 					}
 				}
 			}
+			if got, err := request.validProgress(&[3]int64{3, 3, 3}, 1000, nil); err != nil || got {
+				t.Fatal(request.clause(), "cursor outside the area", err)
+			}
+		}
+	}
+}
+
+func TestClippedBallAtTheEndsOfTheCoordinates(t *testing.T) {
+	const low, high = math.MinInt64, math.MaxInt64
+	wide, one := int64(high), int64(1)
+	for _, tc := range []struct {
+		request areaPageRequest
+		cells   uint64
+	}{
+		{areaPage3D(0, 0, 0, 0, 0, 0, &wide, AreaPageOptions3D{Within: &Area3D{high, -1, -1, high, 1, 1}}), 1},
+		{areaPage2D(low, low, low, low, &wide, AreaPageOptions{Within: &Area{-1, low, high, low}}), 1},
+		{areaPage2D(low, low, low, low, &wide, AreaPageOptions{Within: &Area{0, low, high, high}}), 0},
+		{areaPage2D(high, high, high, high, &one, AreaPageOptions{Within: &Area{low, low, high, high}}), 3},
+	} {
+		check := func(limit uint64, want bool) {
+			t.Helper()
+			if got, err := tc.request.validProgress(nil, limit, nil); err != nil || got != want {
+				t.Fatal(tc.request.clause(), limit, got, err)
+			}
+		}
+		check(max(tc.cells, 1), true)
+		if tc.cells > 1 {
+			check(tc.cells-1, false)
+		}
+		if (tc.request.firstPoint() == nil) != (tc.cells == 0) {
+			t.Fatal(tc.request.clause())
 		}
 	}
 }
@@ -453,9 +525,8 @@ func TestAreaBoxProgressHasConstantWork(t *testing.T) {
 }
 
 func TestAreaBallProgressChecksWholeRowsAndDeadline(t *testing.T) {
-	radius := uint64(2)
 	for _, dims := range []int{2, 3} {
-		request := areaPageRequest{dims: dims, radius: &radius}
+		request := ballRequest(dims, 2)
 		rows, cells := 5, 13
 		if dims == 3 {
 			rows, cells = 13, 33
@@ -501,8 +572,7 @@ func TestAreaDecodeRetainsAndReleasesOriginalDeadline(t *testing.T) {
 }
 
 func TestAreaBallProgressInterruptsBetweenRows(t *testing.T) {
-	radius := uint64(2)
-	request := areaPageRequest{dims: 3, radius: &radius}
+	request := ballRequest(3, 2)
 	calls := 0
 	valid, err := request.validProgress(nil, 33, func() error {
 		calls++
@@ -1065,8 +1135,10 @@ func TestAggregateStatement(t *testing.T) {
 		{ChunkSelector{Chunk3D: &ChunkCoord3D{1, 2, 3}}, false, "AGGREGATE CHUNK 1 2 3 FROM t COUNT(*), SUM(h)"},
 		{ChunkSelector{Area: &Area{0, 0, 1, 1}}, true, "AGGREGATE AREA 0 0 TO 1 1 FROM t COUNT(*), SUM(h) BY CHUNK"},
 		{ChunkSelector{Area3D: &Area3D{0, 0, 0, 1, 1, 1}}, false, "AGGREGATE AREA 0 0 0 TO 1 1 1 FROM t COUNT(*), SUM(h)"},
-		{ChunkSelector{Around: &Around{0, 0, 2}}, false, "AGGREGATE AREA AROUND 0 0 RADIUS 2 FROM t COUNT(*), SUM(h)"},
-		{ChunkSelector{Around3D: &Around3D{0, 0, 1, 2}}, true, "AGGREGATE AREA AROUND 0 0 1 RADIUS 2 FROM t COUNT(*), SUM(h) BY CHUNK"},
+		{ChunkSelector{Around: &Around{0, 0, 2, nil}}, false, "AGGREGATE AREA AROUND 0 0 RADIUS 2 FROM t COUNT(*), SUM(h)"},
+		{ChunkSelector{Around3D: &Around3D{0, 0, 1, 2, nil}}, true, "AGGREGATE AREA AROUND 0 0 1 RADIUS 2 FROM t COUNT(*), SUM(h) BY CHUNK"},
+		{ChunkSelector{Around: &Around{0, 0, 2, &Area{0, -1, 1, 1}}}, false, "AGGREGATE AREA AROUND 0 0 RADIUS 2 WITHIN 0 -1 TO 1 1 FROM t COUNT(*), SUM(h)"},
+		{ChunkSelector{Around3D: &Around3D{0, 0, 1, 2, &Area3D{0, 0, 0, 1, 1, 1}}}, false, "AGGREGATE AREA AROUND 0 0 1 RADIUS 2 WITHIN 0 0 0 TO 1 1 1 FROM t COUNT(*), SUM(h)"},
 	} {
 		got, err := aggregateStatement("t", tc.selector, []AggregateFunction{CountAll(), SumOf("h")}, nil, tc.byChunk)
 		if err != nil || got != tc.want {
@@ -1083,7 +1155,8 @@ func TestAggregateStatement(t *testing.T) {
 	}{
 		{ChunkSelector{}, []AggregateFunction{CountAll()}},
 		{ChunkSelector{Chunk: &ChunkCoord{}, Area: &Area{}}, []AggregateFunction{CountAll()}},
-		{ChunkSelector{Around: &Around{0, 0, -1}}, []AggregateFunction{CountAll()}},
+		{ChunkSelector{Around: &Around{0, 0, -1, nil}}, []AggregateFunction{CountAll()}},
+		{ChunkSelector{Around: &Around{0, 0, 1, &Area{1, 0, 0, 0}}}, []AggregateFunction{CountAll()}},
 		{ChunkSelector{Chunk: &ChunkCoord{}}, nil},
 		{ChunkSelector{Chunk: &ChunkCoord{}}, []AggregateFunction{{Op: AggregateCount, Column: "h"}}},
 		{ChunkSelector{Chunk: &ChunkCoord{}}, []AggregateFunction{SumOf("Bad Name")}},

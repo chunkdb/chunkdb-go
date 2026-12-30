@@ -1881,6 +1881,9 @@ func (c *Client) CheckTable(ctx context.Context, table string, selectors ...Chun
 		if err != nil {
 			return CheckTableResult{}, err
 		}
+		if err := selector.supported(ctx, c, command); err != nil {
+			return CheckTableResult{}, err
+		}
 		statement += " " + clause
 	default:
 		return CheckTableResult{}, requestErrorf(command, "at most one selector is allowed")

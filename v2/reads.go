@@ -180,7 +180,8 @@ func (c *Client) GetArea(ctx context.Context, table string, cx0, cy0, cx1, cy1 i
 }
 
 // GetAreaAround reads the chunks within radius chunks of (cx, cy), like
-// [Client.GetArea].
+// [Client.GetArea]. To keep only the chunks inside a box, use
+// [Client.GetAreaAroundPage] with Unpaged and Within.
 func (c *Client) GetAreaAround(ctx context.Context, table string, cx, cy, radius int64, columns ...string) ([]AreaChunk, error) {
 	area, err := areaAround(cx, cy, radius)
 	if err != nil {
@@ -367,7 +368,9 @@ func (c *Client) GetArea3DWithSchema(ctx context.Context, table string, x0, y0, 
 	return getArea3D(ctx, c, table, areaRange3D(x0, y0, z0, x1, y1, z1), true, columns)
 }
 
-// GetAreaAround3D reads the ball of chunk coordinates within radius of a center.
+// GetAreaAround3D reads the ball of chunk coordinates within radius of a
+// center. To keep only the chunks inside a box, use
+// [Client.GetAreaAroundPage3D] with Unpaged and Within.
 func (c *Client) GetAreaAround3D(ctx context.Context, table string, x, y, z, radius int64, columns ...string) ([]AreaChunk3D, error) {
 	area, err := areaAround3D(x, y, z, radius)
 	if err != nil {
@@ -495,7 +498,13 @@ type ScanPage struct {
 // Limit zero uses the negotiated maximum; After is the previous page's cursor.
 type AreaPageOptions struct {
 	Limit uint64
+	// After can lie outside the selection on a server with the area_within
+	// feature. The page then starts at the first selected cell after it, so one
+	// cursor can continue several areas. An older server refuses such a cursor.
 	After *ChunkCoord
+	// Within keeps only the chunks of a round area inside this box; see
+	// [Around.Within]. Only [Client.GetAreaAroundPage] takes it.
+	Within *Area
 	// Unpaged requests the whole selection in one reply within server limits.
 	// It requires zero Limit and nil After.
 	Unpaged bool
@@ -516,7 +525,11 @@ type AreaPageOptions struct {
 // AreaPageOptions3D selects one bounded three-dimensional area page.
 type AreaPageOptions3D struct {
 	Limit uint64
+	// After has the same semantics as [AreaPageOptions.After].
 	After *ChunkCoord3D
+	// Within has the same semantics as [AreaPageOptions.Within]. Only
+	// [Client.GetAreaAroundPage3D] takes it.
+	Within *Area3D
 	// Unpaged has the same semantics as [AreaPageOptions.Unpaged].
 	Unpaged   bool
 	Scale     int
@@ -544,10 +557,15 @@ type AreaPage3D struct {
 	SchemaVersion uint64
 }
 
+// areaPageRequest selects the chunks of the box from first to last. With a
+// radius only those within it of center: the box is then WITHIN, or every
+// coordinate without it.
 type areaPageRequest struct {
 	dims        int
 	first, last [3]int64
+	center      [3]int64
 	radius      *uint64
+	within      bool
 	after       *[3]int64
 	limit       uint64
 	unpaged     bool
@@ -622,6 +640,10 @@ func copyAreaPageOptions(options AreaPageOptions) AreaPageOptions {
 		point := *options.After
 		options.After = &point
 	}
+	if options.Within != nil {
+		box := *options.Within
+		options.Within = &box
+	}
 	return options
 }
 
@@ -630,14 +652,21 @@ func copyAreaPageOptions3D(options AreaPageOptions3D) AreaPageOptions3D {
 		point := *options.After
 		options.After = &point
 	}
+	if options.Within != nil {
+		box := *options.Within
+		options.Within = &box
+	}
 	return options
 }
 
 func areaPage2D(x0, y0, x1, y1 int64, radius *int64, options AreaPageOptions) areaPageRequest {
 	request := areaPageRequest{dims: 2, first: [3]int64{x0, y0}, last: [3]int64{x1, y1}, limit: options.Limit, unpaged: options.Unpaged, scale: options.Scale, reduction: options.Reduction, where: options.Where, allowScan: options.AllowScan}
 	if radius != nil {
-		r := uint64(*radius)
-		request.radius = &r
+		request.setBall(*radius)
+	}
+	if box := options.Within; box != nil {
+		request.within = true
+		request.first, request.last = [3]int64{box.CX0, box.CY0}, [3]int64{box.CX1, box.CY1}
 	}
 	if options.After != nil {
 		point := [3]int64{options.After.CX, options.After.CY}
@@ -649,8 +678,11 @@ func areaPage2D(x0, y0, x1, y1 int64, radius *int64, options AreaPageOptions) ar
 func areaPage3D(x0, y0, z0, x1, y1, z1 int64, radius *int64, options AreaPageOptions3D) areaPageRequest {
 	request := areaPageRequest{dims: 3, first: [3]int64{x0, y0, z0}, last: [3]int64{x1, y1, z1}, limit: options.Limit, unpaged: options.Unpaged, scale: options.Scale, reduction: options.Reduction, where: options.Where, allowScan: options.AllowScan}
 	if radius != nil {
-		r := uint64(*radius)
-		request.radius = &r
+		request.setBall(*radius)
+	}
+	if box := options.Within; box != nil {
+		request.within = true
+		request.first, request.last = [3]int64{box.CX0, box.CY0, box.CZ0}, [3]int64{box.CX1, box.CY1, box.CZ1}
 	}
 	if options.After != nil {
 		point := [3]int64{options.After.CX, options.After.CY, options.After.CZ}
@@ -659,20 +691,29 @@ func areaPage3D(x0, y0, z0, x1, y1, z1 int64, radius *int64, options AreaPageOpt
 	return request
 }
 
-func (r areaPageRequest) valid() error {
+// setBall turns the first corner into the center of a ball.
+func (r *areaPageRequest) setBall(radius int64) {
+	size := uint64(radius)
+	r.radius, r.center = &size, r.first
+	for i := range r.dims {
+		r.first[i], r.last[i] = math.MinInt64, math.MaxInt64
+	}
+}
+
+func (r areaPageRequest) valid(command string) error {
 	if r.unpaged && (r.limit != 0 || r.after != nil) {
-		return requestErrorf("GET AREA", "an unpaged selection takes no LIMIT or AFTER")
+		return requestErrorf(command, "an unpaged selection takes no LIMIT or AFTER")
 	}
 	if r.radius != nil && *r.radius > math.MaxInt64 {
-		return requestErrorf("GET AREA", "radius must be nonnegative and fit int64")
+		return requestErrorf(command, "the radius must not be negative")
+	}
+	if r.within && r.radius == nil {
+		return requestErrorf(command, "Within needs a center and a radius")
 	}
 	for i := range r.dims {
 		if r.first[i] > r.last[i] {
-			return requestErrorf("GET AREA", "endpoints must be ordered")
+			return requestErrorf(command, "endpoints must be ordered")
 		}
-	}
-	if !r.blocks && r.after != nil && !r.contains(*r.after) {
-		return requestErrorf("GET AREA", "cursor is outside the selector")
 	}
 	return nil
 }
@@ -687,76 +728,104 @@ func areaPointLess(left, right [3]int64, dims int) bool {
 }
 
 func (r areaPageRequest) contains(point [3]int64) bool {
-	if r.radius == nil {
-		for i := range r.dims {
-			if point[i] < r.first[i] || point[i] > r.last[i] {
-				return false
-			}
-		}
-		return true
-	}
-	var sum, delta, center, square, radius big.Int
 	for i := range r.dims {
-		delta.SetInt64(point[i])
-		center.SetInt64(r.first[i])
-		delta.Sub(&delta, &center)
-		square.Mul(&delta, &delta)
-		sum.Add(&sum, &square)
+		if point[i] < r.first[i] || point[i] > r.last[i] {
+			return false
+		}
 	}
-	radius.SetUint64(*r.radius)
-	radius.Mul(&radius, &radius)
-	return sum.Cmp(&radius) <= 0
+	return r.radius == nil || r.radiusLeft(point, r.dims).Sign() >= 0
 }
 
-func (r areaPageRequest) bounds(point [3]int64, axis int) (int64, int64) {
-	if r.radius == nil {
-		return r.first[axis], r.last[axis]
+// radiusLeft is the square of the radius without the squared distances of
+// every axis but except. It is negative if they already exceed the radius.
+func (r areaPageRequest) radiusLeft(point [3]int64, except int) *big.Int {
+	left := new(big.Int).SetUint64(*r.radius)
+	left.Mul(left, left)
+	var distance, center big.Int
+	for i := range r.dims {
+		if i == except {
+			continue
+		}
+		distance.SetInt64(point[i])
+		center.SetInt64(r.center[i])
+		distance.Sub(&distance, &center)
+		left.Sub(left, distance.Mul(&distance, &distance))
 	}
-	var remaining, delta, center, square big.Int
-	remaining.SetUint64(*r.radius)
-	remaining.Mul(&remaining, &remaining)
-	for i := range axis {
-		delta.SetInt64(point[i])
-		center.SetInt64(r.first[i])
-		delta.Sub(&delta, &center)
-		square.Mul(&delta, &delta)
-		remaining.Sub(&remaining, &square)
-	}
-	remaining.Sqrt(&remaining)
-	center.SetInt64(r.first[axis])
-	var low, high big.Int
-	low.Sub(&center, &remaining)
-	high.Add(&center, &remaining)
-	min, max := big.NewInt(math.MinInt64), big.NewInt(math.MaxInt64)
-	if low.Cmp(min) < 0 {
-		low.Set(min)
-	}
-	if high.Cmp(max) > 0 {
-		high.Set(max)
-	}
-	return low.Int64(), high.Int64()
+	return left
 }
 
-func (r areaPageRequest) firstPoint() [3]int64 {
+// nearest is the cell of the box closest to the center of a ball. The ball has
+// a cell in the box only if it has this one.
+func (r areaPageRequest) nearest() [3]int64 {
 	var point [3]int64
 	for i := range r.dims {
-		point[i], _ = r.bounds(point, i)
+		point[i] = min(max(r.center[i], r.first[i]), r.last[i])
 	}
 	return point
 }
 
-func (r areaPageRequest) next(point [3]int64) ([3]int64, bool) {
-	for i := r.dims - 1; i >= 0; i-- {
-		_, high := r.bounds(point, i)
-		if point[i] < high {
-			point[i]++
-			for j := i + 1; j < r.dims; j++ {
-				point[j], _ = r.bounds(point, j)
-			}
-			return point, true
+// bounds returns the lowest and highest value of axis among the cells that
+// share the earlier axes of point. Such a cell must exist.
+func (r areaPageRequest) bounds(point [3]int64, axis int) (int64, int64) {
+	first, last := r.first[axis], r.last[axis]
+	if r.radius == nil {
+		return first, last
+	}
+	closest := r.nearest()
+	copy(closest[:axis], point[:axis])
+	reach := r.radiusLeft(closest, axis)
+	reach.Sqrt(reach)
+	center := big.NewInt(r.center[axis])
+	if low := new(big.Int).Sub(center, reach); low.IsInt64() {
+		first = max(first, low.Int64())
+	}
+	if high := new(big.Int).Add(center, reach); high.IsInt64() {
+		last = min(last, high.Int64())
+	}
+	return first, last
+}
+
+// lowest sets the axes of point from axis on to its first cell.
+func (r areaPageRequest) lowest(point [3]int64, axis int) *[3]int64 {
+	for ; axis < r.dims; axis++ {
+		point[axis], _ = r.bounds(point, axis)
+	}
+	return &point
+}
+
+// firstPoint returns the first requested cell, or nil without one.
+func (r areaPageRequest) firstPoint() *[3]int64 {
+	if !r.contains(r.nearest()) {
+		return nil
+	}
+	if r.after != nil {
+		return r.next(*r.after)
+	}
+	return r.lowest([3]int64{}, 0)
+}
+
+// next returns the first cell after point, which can lie outside the area, or
+// nil without one. The area must have a cell.
+func (r areaPageRequest) next(point [3]int64) *[3]int64 {
+	var last [3]int64
+	axis := 0
+	for ; axis < r.dims; axis++ {
+		var first int64
+		first, last[axis] = r.bounds(point, axis)
+		if point[axis] < first {
+			return r.lowest(point, axis)
+		}
+		if point[axis] > last[axis] {
+			break
 		}
 	}
-	return [3]int64{}, false
+	for axis--; axis >= 0; axis-- {
+		if point[axis] < last[axis] {
+			point[axis]++
+			return r.lowest(point, axis+1)
+		}
+	}
+	return nil
 }
 
 func areaPointText(point [3]int64, dims int) string {
@@ -768,10 +837,15 @@ func areaPointText(point [3]int64, dims int) string {
 }
 
 func (r areaPageRequest) clause() string {
-	if r.radius != nil {
-		return "AROUND " + areaPointText(r.first, r.dims) + " RADIUS " + strconv.FormatUint(*r.radius, 10)
+	box := areaPointText(r.first, r.dims) + " TO " + areaPointText(r.last, r.dims)
+	if r.radius == nil {
+		return box
 	}
-	return areaPointText(r.first, r.dims) + " TO " + areaPointText(r.last, r.dims)
+	ball := "AROUND " + areaPointText(r.center, r.dims) + " RADIUS " + strconv.FormatUint(*r.radius, 10)
+	if r.within {
+		ball += " WITHIN " + box
+	}
+	return ball
 }
 
 func areaReplyPoint(reply Reply, dims int) ([3]int64, error) {
@@ -911,7 +985,7 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 	if request.allowScan && (!request.blocks || request.where == nil) {
 		return AreaPage3D{}, requestErrorf(command, "ALLOW SCAN requires GET BLOCKS with WHERE")
 	}
-	if err := request.valid(); err != nil {
+	if err := request.valid("GET AREA"); err != nil {
 		return AreaPage3D{}, err
 	}
 	condition, err := conditionText(command, request.where)
@@ -942,6 +1016,11 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 	}
 	if (request.blocks || request.where != nil) && !info.Supports("block_selection") {
 		return AreaPage3D{}, requestErrorf(command, "the server does not support block_selection")
+	}
+	if request.within {
+		if err := requireFeature(info, command, featureAreaWithin); err != nil {
+			return AreaPage3D{}, err
+		}
 	}
 	if request.allowScan && !info.Supports("block_value_lookup") {
 		return AreaPage3D{}, requestErrorf(command, "the server does not support block_value_lookup")
@@ -981,10 +1060,6 @@ func getAreaPage(ctx context.Context, s session, table string, request areaPageR
 				}
 				replyRequest.first[i], _ = floorDivMod(request.first[i], int64(side))
 				replyRequest.last[i], _ = floorDivMod(request.last[i], int64(side))
-			}
-			replyRequest.blocks = false
-			if err := replyRequest.valid(); err != nil {
-				return AreaPage3D{}, err
 			}
 		}
 		statement := command + " " + request.clause() + " FROM " + name + columnsClause(names)
@@ -1220,25 +1295,10 @@ func (r areaPageRequest) boxRank(point [3]int64) *big.Int {
 	return rank
 }
 
-func (r areaPageRequest) boxProgress(cursor *[3]int64, limit uint64) bool {
-	total := big.NewInt(1)
-	for axis := range r.dims {
-		width := new(big.Int).Sub(big.NewInt(r.last[axis]), big.NewInt(r.first[axis]))
-		total.Mul(total, width.Add(width, big.NewInt(1)))
-	}
-	start := new(big.Int)
-	if r.after != nil {
-		start.Add(r.boxRank(*r.after), big.NewInt(1))
-	}
-	visited := new(big.Int).Sub(total, start)
-	if cursor != nil {
-		end := r.boxRank(*cursor)
-		if end.Cmp(start) < 0 || new(big.Int).Add(end, big.NewInt(1)).Cmp(total) >= 0 {
-			return false
-		}
-		visited.Sub(end, start).Add(visited, big.NewInt(1))
-	}
-	return visited.Sign() >= 0 && visited.Cmp(new(big.Int).SetUint64(limit)) <= 0
+// boxProgress reports whether at most limit cells lie from start to end.
+func (r areaPageRequest) boxProgress(start, end [3]int64, limit uint64) bool {
+	before := new(big.Int).Sub(r.boxRank(end), r.boxRank(start))
+	return before.Cmp(new(big.Int).SetUint64(limit)) < 0
 }
 
 func (r areaPageRequest) lastPoint() [3]int64 {
@@ -1249,25 +1309,9 @@ func (r areaPageRequest) lastPoint() [3]int64 {
 	return point
 }
 
-// Each step admits a complete fastest-axis interval, never one cell at a time.
-func (r areaPageRequest) ballProgress(cursor *[3]int64, limit uint64, check func() error) (bool, error) {
-	point, exists := r.firstPoint(), true
-	if r.after != nil {
-		point, exists = r.next(*r.after)
-	}
-	if !exists {
-		return cursor == nil, nil
-	}
-	end := r.lastPoint()
-	if cursor != nil {
-		end = *cursor
-		if areaPointLess(end, point, r.dims) {
-			return false, nil
-		}
-		if _, following := r.next(end); !following {
-			return false, nil
-		}
-	}
+// ballProgress is boxProgress for a ball. Each step admits a complete
+// fastest-axis interval, never one cell at a time.
+func (r areaPageRequest) ballProgress(point, end [3]int64, limit uint64, check func() error) (bool, error) {
 	remaining := new(big.Int).SetUint64(limit)
 	for {
 		if err := areaCheckpoint(check); err != nil {
@@ -1294,26 +1338,38 @@ func (r areaPageRequest) ballProgress(cursor *[3]int64, limit uint64, check func
 		if rowEnd == end {
 			return true, nil
 		}
-		point, exists = r.next(rowEnd)
-		if !exists {
+		next := r.next(rowEnd)
+		if next == nil {
 			return false, nil
 		}
+		point = *next
 	}
 }
 
+// validProgress reports whether a page of at most limit cells can end at cursor
+// with cells left after it, or without a cursor at the end of the area.
 func (r areaPageRequest) validProgress(cursor *[3]int64, limit uint64, check func() error) (bool, error) {
 	if err := areaCheckpoint(check); err != nil {
 		return false, err
 	}
-	if cursor != nil && (!r.contains(*cursor) || r.after != nil && !areaPointLess(*r.after, *cursor, r.dims)) {
+	if cursor != nil && !r.contains(*cursor) {
 		return false, nil
 	}
-	var valid bool
+	start := r.firstPoint()
+	valid := cursor == nil
 	var err error
-	if r.radius == nil {
-		valid = r.boxProgress(cursor, limit)
-	} else {
-		valid, err = r.ballProgress(cursor, limit, check)
+	if start != nil {
+		var end [3]int64
+		if cursor == nil {
+			end = r.lastPoint()
+		} else if end = *cursor; areaPointLess(end, *start, r.dims) || r.next(end) == nil {
+			return false, nil
+		}
+		if r.radius == nil {
+			valid = r.boxProgress(*start, end, limit)
+		} else {
+			valid, err = r.ballProgress(*start, end, limit, check)
+		}
 	}
 	if err != nil {
 		return false, err
@@ -1886,6 +1942,9 @@ func scanChunksChecked[T any](ctx context.Context, s session, table string, dims
 		if err != nil {
 			return scanPage[T]{}, err
 		}
+		if err := selector.supported(ctx, s, command); err != nil {
+			return scanPage[T]{}, err
+		}
 		filtered = filtered || selector.Blocks != nil || selector.Blocks3D != nil
 		selection = " " + selection
 	}
@@ -2194,11 +2253,23 @@ func (f AggregateFunction) Name() string {
 	return strings.ToLower(string(f.Op)) + "(" + f.Column + ")"
 }
 
+const featureAreaWithin = "area_within"
+
 // Around is a two-dimensional ball of chunks: every chunk within Radius of CX, CY.
-type Around struct{ CX, CY, Radius int64 }
+type Around struct {
+	CX, CY, Radius int64
+	// Within keeps only the chunks inside this box, corners included. Limits
+	// and transaction reads count only these chunks. If none is left, nothing
+	// is selected. The server must report the area_within capability.
+	Within *Area
+}
 
 // Around3D is a three-dimensional ball of chunks.
-type Around3D struct{ CX, CY, CZ, Radius int64 }
+type Around3D struct {
+	CX, CY, CZ, Radius int64
+	// Within has the same semantics as [Around.Within].
+	Within *Area3D
+}
 
 // BlockRange is an inclusive rectangle in block coordinates.
 type BlockRange struct{ X0, Y0, X1, Y1 int64 }
@@ -2233,16 +2304,18 @@ func (s ChunkSelector) clause(command string) (string, error) {
 		clauses = append(clauses, "AREA "+areaRange3D(a.CX0, a.CY0, a.CZ0, a.CX1, a.CY1, a.CZ1))
 	}
 	if a := s.Around; a != nil {
-		if a.Radius < 0 {
-			return "", requestErrorf(command, "the radius must not be negative")
+		ball := areaPage2D(a.CX, a.CY, a.CX, a.CY, &a.Radius, AreaPageOptions{Within: a.Within})
+		if err := ball.valid(command); err != nil {
+			return "", err
 		}
-		clauses = append(clauses, "AREA AROUND "+coord(a.CX)+" "+coord(a.CY)+" RADIUS "+coord(a.Radius))
+		clauses = append(clauses, "AREA "+ball.clause())
 	}
 	if a := s.Around3D; a != nil {
-		if a.Radius < 0 {
-			return "", requestErrorf(command, "the radius must not be negative")
+		ball := areaPage3D(a.CX, a.CY, a.CZ, a.CX, a.CY, a.CZ, &a.Radius, AreaPageOptions3D{Within: a.Within})
+		if err := ball.valid(command); err != nil {
+			return "", err
 		}
-		clauses = append(clauses, "AREA AROUND "+coord(a.CX)+" "+coord(a.CY)+" "+coord(a.CZ)+" RADIUS "+coord(a.Radius))
+		clauses = append(clauses, "AREA "+ball.clause())
 	}
 	if b := s.Blocks; b != nil {
 		if b.X0 > b.X1 || b.Y0 > b.Y1 {
@@ -2260,6 +2333,22 @@ func (s ChunkSelector) clause(command string) (string, error) {
 		return "", requestErrorf(command, "select exactly one chunk, area, ball or block range")
 	}
 	return clauses[0], nil
+}
+
+// supported refuses a selector that the server of s cannot read.
+func (s ChunkSelector) supported(ctx context.Context, session session, command string) error {
+	if (s.Around == nil || s.Around.Within == nil) && (s.Around3D == nil || s.Around3D.Within == nil) {
+		return nil
+	}
+	ctx, err := pinSession(ctx, session)
+	if err != nil {
+		return err
+	}
+	info, err := session.areaInfo(ctx)
+	if err != nil {
+		return err
+	}
+	return requireFeature(info, command, featureAreaWithin)
 }
 
 // AggregateResult holds one AGGREGATE result per function, in request order.
@@ -2475,6 +2564,9 @@ func aggregate(ctx context.Context, s session, table string, selector ChunkSelec
 	}
 	statement, err := aggregateStatement(name, selector, functions, where, byChunk)
 	if err != nil {
+		return Reply{}, err
+	}
+	if err := selector.supported(ctx, s, command); err != nil {
 		return Reply{}, err
 	}
 	args := conditionArgs(where)

@@ -29,7 +29,7 @@ type AreaCopyOptions struct {
 // target, in one commit. The two tables can be the same one. at names the
 // block of target that receives the lowest corner of the selection's box; for
 // a ball of chunks that is the lowest block of the center chunk minus the
-// radius on every axis. Leave at.Z zero with a two-dimensional selector.
+// radius on every axis, also with [Around.Within]. Leave at.Z zero with a two-dimensional selector.
 //
 // Every value is read as it was before the statement, also if the two areas
 // overlap. Columns pair by name: each column of source must exist in target
@@ -131,6 +131,9 @@ func copyArea(ctx context.Context, s session, verb, source, target string, selec
 			return Reply{}, err
 		}
 		if err := requireFeature(info, command, featureAreaCopy); err != nil {
+			return Reply{}, err
+		}
+		if err := selector.supported(ctx, s, command); err != nil {
 			return Reply{}, err
 		}
 		var params [][]byte
