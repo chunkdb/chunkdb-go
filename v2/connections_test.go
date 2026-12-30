@@ -94,6 +94,25 @@ func TestClientReconnectsWhileSocketCloseIsPending(t *testing.T) {
 	}
 }
 
+// A request that took the connection before its end finds it ended at the write.
+func TestSingleConnectionEndsBeforeTheWrite(t *testing.T) {
+	server := fakeserver.New(t, fakeserver.WithHello(fakeserver.GenericHandler))
+	client := newTestClient(t, server, func(o *Options) { o.SingleConnection = true })
+	cn, err := client.connection(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cn.shutdown(timeoutErrorf("DROP USER", context.DeadlineExceeded, "too late"))
+	_, err = client.execOn(t.Context(), cn, "PING", "PING", nil)
+	var typed *Error
+	if !errors.Is(err, ErrNotSent) || errors.Is(err, ErrTimeout) || !errors.As(err, &typed) || typed.Command != "PING" || typed.RetryClass != "" {
+		t.Fatal(err)
+	}
+	if sent := server.Commands(); len(sent) != 1 {
+		t.Fatal(sent)
+	}
+}
+
 func TestResolveTimeout(t *testing.T) {
 	if got := resolveTimeout(0); got != DefaultTimeout {
 		t.Fatalf("got %v, want %v", got, DefaultTimeout)
