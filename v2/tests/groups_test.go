@@ -6,8 +6,10 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
+	"maps"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +41,70 @@ type testGroup struct {
 	features []string
 	// older adds the fields that earlier builds of the server sent.
 	older bool
+	// c joins the group and knows no users yet.
+	c *fakeserver.Server
+	// logins can end the login on a member in another way. asked counts them.
+	loginMu sync.Mutex
+	logins  map[string]loginMode
+	asked   map[string]int
+}
+
+type loginMode int
+
+const (
+	loginServed loginMode = iota
+	loginRefused
+	loginDropped
+	loginWithoutUsers // The server knows no users of the group and says so.
+)
+
+// setLogin changes how the members answer a login, and counts from zero.
+func (g *testGroup) setLogin(mode loginMode, ids ...string) {
+	g.loginMu.Lock()
+	defer g.loginMu.Unlock()
+	if g.logins == nil {
+		g.logins = make(map[string]loginMode)
+	}
+	for _, id := range ids {
+		g.logins[id] = mode
+	}
+	g.asked = make(map[string]int)
+}
+
+// askedLogins returns how often each member got a login.
+func (g *testGroup) askedLogins() map[string]int {
+	g.loginMu.Lock()
+	defer g.loginMu.Unlock()
+	return maps.Clone(g.asked)
+}
+
+// endLogin reports whether the login ends here.
+func (g *testGroup) endLogin(id string, conn net.Conn, statement string) bool {
+	hello, proof := strings.HasPrefix(statement, "HELLO "), statement == "AUTH $1"
+	if !hello && !proof {
+		return false
+	}
+	g.loginMu.Lock()
+	mode := g.logins[id]
+	if hello {
+		if g.asked == nil {
+			g.asked = make(map[string]int)
+		}
+		g.asked[id]++
+	}
+	g.loginMu.Unlock()
+	switch {
+	case mode == loginDropped:
+		_ = conn.Close()
+		return true
+	case proof && mode == loginWithoutUsers:
+		fakeserver.WriteServerError(conn, "ERR AUTH_FAILED reason=no_group_users this server has no users of the group yet; use another member")
+		return true
+	case proof && (mode == loginRefused || id == "c" && mode == loginServed):
+		fakeserver.WriteServerError(conn, "ERR AUTH_FAILED reason=auth_failed invalid user or password")
+		return true
+	}
+	return false
 }
 
 func (g *testGroup) start(t *testing.T) {
@@ -56,7 +122,7 @@ func (g *testGroup) start(t *testing.T) {
 						"read_only", testfixture.RespBool(true), "group", g.info(id, false))))
 			},
 		}
-		return fakeserver.NewTLS(t, config, login.Handler(func(server *fakeserver.Server, conn net.Conn, statement string) {
+		serve := login.Handler(func(server *fakeserver.Server, conn net.Conn, statement string) {
 			if statement == "SHOW REPLICATION GROUP" {
 				if !g.monitor {
 					fakeserver.WriteServerError(conn, "ERR PERMISSION_DENIED right=MONITOR table=* denied")
@@ -85,9 +151,14 @@ func (g *testGroup) start(t *testing.T) {
 			default:
 				fakeserver.GenericHandler(server, conn, statement)
 			}
-		}))
+		})
+		return fakeserver.NewTLS(t, config, func(server *fakeserver.Server, conn net.Conn, statement string) {
+			if !g.endLogin(id, conn, statement) {
+				serve(server, conn, statement)
+			}
+		})
 	}
-	g.a, g.b = member("a"), member("b")
+	g.a, g.b, g.c = member("a"), member("b"), member("c")
 	g.opts = Options{TLS: true, CA: ca, User: "app", Password: "password",
 		ChannelBinding: ChannelBindingRequire, Addresses: []string{g.b.Addr()}, Group: &GroupOptions{}}
 	close(ready)
@@ -199,6 +270,129 @@ func TestManagedGroupDiscovery(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A member with an empty directory knows no users while it joins, and refuses
+// the right password. The others are asked, and it is asked once.
+func TestManagedLoginOfAJoiningMember(t *testing.T) {
+	for i := range 6 {
+		position, mode := i%3, []loginMode{loginRefused, loginWithoutUsers}[i/3]
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			g := &testGroup{monitor: true}
+			g.start(t)
+			g.setLogin(mode, "c")
+			g.opts.Addresses = slices.Insert([]string{g.b.Addr(), g.a.Addr()}, position, g.c.Addr())
+			client := g.connect(t)
+			for range 6 {
+				if _, err := client.Do(t.Context(), failoverWrite); err != nil {
+					t.Fatal(err)
+				}
+				g.a.DropConnections()
+				_, _ = client.Do(t.Context(), "PING") // It can find out that its connection is lost.
+			}
+			if asked := g.askedLogins(); asked["c"] == 0 || asked["c"] > 2 || asked["a"] < 6 {
+				t.Fatal(asked)
+			}
+		})
+	}
+}
+
+// No server takes the login, so the user or the password is wrong. Each server
+// is asked once, because it bans an address that fails too often.
+func TestManagedLoginRefusedByAll(t *testing.T) {
+	for name, test := range map[string]struct{ refuse, drop []string }{
+		"all three":             {refuse: []string{"a", "b"}},
+		"one, and two are away": {drop: []string{"a", "b"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := &testGroup{monitor: true}
+			g.start(t)
+			g.setLogin(loginRefused, test.refuse...)
+			g.setLogin(loginDropped, test.drop...)
+			g.opts.Addresses = []string{g.a.Addr(), g.c.Addr(), g.b.Addr()}
+			_, err := Connect(t.Context(), g.opts)
+			if !IsCode(err, CodeAuthFailed) || !errors.Is(err, ErrAuth) || errors.Is(err, ErrConnection) {
+				t.Fatal(err)
+			}
+			if asked := g.askedLogins(); !maps.Equal(asked, map[string]int{"a": 1, "b": 1, "c": 1}) {
+				t.Fatal(asked)
+			}
+		})
+	}
+}
+
+// A server without users of the group has not checked the password. Alone it
+// says nothing about it, and the error tells what it answered.
+func TestManagedLoginWithoutUsers(t *testing.T) {
+	for name, others := range map[string]loginMode{"two are away": loginDropped, "two refuse the password": loginRefused} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := &testGroup{monitor: true}
+			g.start(t)
+			g.setLogin(others, "a", "b")
+			g.setLogin(loginWithoutUsers, "c")
+			g.opts.Addresses = []string{g.c.Addr(), g.a.Addr(), g.b.Addr()}
+			_, err := Connect(t.Context(), g.opts)
+			if asked := g.askedLogins(); asked["c"] != 1 || others == loginRefused && (asked["a"] != 1 || asked["b"] != 1) {
+				t.Fatal(asked)
+			}
+			if others == loginRefused {
+				if !IsCode(err, CodeAuthFailed) || IsReason(err, ReasonNoGroupUsers) {
+					t.Fatal(err)
+				}
+			} else if !errors.Is(err, ErrConnection) || IsCode(err, CodeAuthFailed) || !strings.Contains(err.Error(), "this server has no users of the group yet") {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// The same holds for a client that has worked with the members before.
+func TestManagedLoginRefusedAfterReconnect(t *testing.T) {
+	t.Parallel()
+	g := &testGroup{monitor: true}
+	g.start(t)
+	g.opts.Addresses = []string{g.a.Addr(), g.b.Addr(), g.c.Addr()}
+	client := g.connect(t)
+	write := func() error {
+		_, err := client.Do(t.Context(), failoverWrite)
+		return err
+	}
+	lost := func(refuse, drop []string) {
+		g.setLogin(loginServed, "a", "b")
+		g.setLogin(loginRefused, refuse...)
+		g.setLogin(loginDropped, drop...)
+		g.a.DropConnections()
+		g.b.DropConnections()
+		_ = write() // It can find out that its connection is lost.
+	}
+	// The old leader comes back with an empty directory.
+	g.term.Store(2)
+	lost([]string{"a"}, nil)
+	if err := write(); err != nil || g.b.LastCommand(t) != failoverWrite {
+		t.Fatal(err, g.b.Commands())
+	}
+	// The members that took this login are away. That says nothing about the
+	// password, so the client looks for them, but it asks c once.
+	lost(nil, []string{"a", "b"})
+	g.setLogin(loginDropped, "a", "b")
+	if err := write(); !errors.Is(err, ErrConnection) || !strings.Contains(err.Error(), "invalid user or password") {
+		t.Fatal(err)
+	}
+	if asked := g.askedLogins(); asked["c"] > 1 || asked["a"] < 2 {
+		t.Fatal(asked)
+	}
+	// The password has changed.
+	lost([]string{"a", "b"}, nil)
+	g.setLogin(loginRefused, "a", "b")
+	if err := write(); !IsCode(err, CodeAuthFailed) || errors.Is(err, ErrConnection) {
+		t.Fatal(err)
+	}
+	if asked := g.askedLogins(); asked["a"] != 1 || asked["b"] != 1 || asked["c"] > 1 {
+		t.Fatal(asked)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -137,6 +138,56 @@ type groupState struct {
 	serving          bool
 	conflicted       bool
 	retryAt          time.Time
+	// accepted tells that a member has taken this login. refused holds when an
+	// address refused it nevertheless.
+	accepted bool
+	refused  map[string]time.Time
+}
+
+// refusalMemory is how long discovery looks at the other members first after
+// one of them refused the login. A server bans an address that fails too often.
+const refusalMemory = 10 * time.Second
+
+// loginRefused reports that this server does not take the user and password. A
+// member that joins knows no users yet. Some builds of the server answer the
+// same there as for a wrong password. A stale login is no verdict: the user
+// changed during the login.
+func loginRefused(err error) bool {
+	return IsCode(err, CodeAuthFailed) && !IsReason(err, "stale_login") && !withoutUsers(err)
+}
+
+// withoutUsers reports that this server knows no users of the group and has not
+// checked the password.
+func withoutUsers(err error) bool {
+	var server *Error
+	return errors.As(err, &server) && server.ServerCode == CodeAuthFailed &&
+		(server.Metadata.Reason == ReasonNoGroupUsers || server.Metadata.LoginReason == ReasonNoGroupUsers)
+}
+
+// noteAccepted remembers who refused a login that another member has taken.
+func (g *groupState) noteAccepted(addresses map[string]bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.accepted = true
+	if g.refused == nil {
+		g.refused = make(map[string]time.Time)
+	}
+	for address := range addresses {
+		g.refused[address] = time.Now()
+	}
+}
+
+func (g *groupState) loginAccepted() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.accepted
+}
+
+func (g *groupState) refusedLately(address string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	at, ok := g.refused[address]
+	return ok && time.Since(at) < refusalMemory
 }
 
 func (g *groupState) current(cn *conn) bool {
@@ -343,11 +394,23 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 			return nil, err
 		}
 	}
+	// Each address gets a login that it refused once. If every server that can
+	// be reached refuses it, the user or the password is wrong. A login that
+	// worked before can still work on a server that is away now.
+	proven := g.loginAccepted()
+	refused := make(map[string]bool)
+	var refusal error
+	var newcomers []error // The answers of servers that know no users yet.
+	known := false        // Some server accepted the login.
 	for pass := 0; ; pass++ {
 		var selected *conn
 		var failures []error
-		electing := false
-		tried := make(map[string]bool)
+		electing, undecided := false, false
+		tried := maps.Clone(refused)
+		if refusal != nil {
+			failures = append(failures, refusal)
+		}
+		failures = append(failures, newcomers...)
 		for ctx.Err() == nil {
 			// A login can replace the known members during the pass.
 			addresses := g.addresses(c.opts.addresses)
@@ -357,12 +420,27 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 			}
 			address := addresses[next]
 			tried[address] = true
+			if pass == 0 && g.refusedLately(address) {
+				undecided = true // The next pass asks it if the others do not do.
+				continue
+			}
 			cn, err := c.dialAddress(ctx, backup, address)
 			if err == nil {
+				known = true
 				err = c.probeGroup(ctx, cn)
 				if err != nil {
 					_ = cn.shutdown(err)
 				}
+			} else if withoutUsers(err) {
+				refused[address] = true
+				newcomers = append(newcomers, fmt.Errorf("%s: %w", address, err))
+			} else if loginRefused(err) {
+				refused[address] = true
+				if refusal == nil {
+					refusal = err
+				}
+			} else if proven && isTransportFailure(err) || !isTransportFailure(err) && !IsReason(err, "auth_ban") {
+				undecided = true
 			}
 			if err != nil {
 				failures = append(failures, fmt.Errorf("%s: %w", address, err))
@@ -383,6 +461,9 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 				_ = cn.shutdown(closedError("CONNECT"))
 			}
 		}
+		if known {
+			g.noteAccepted(refused)
+		}
 		if selected != nil {
 			if ctx.Err() == nil && g.current(selected) && selected.terminalError() == nil {
 				return selected, nil
@@ -392,7 +473,13 @@ func (c *Client) discoverGroup(ctx context.Context, backup bool, preference Read
 		if err := ctx.Err(); err != nil {
 			return nil, timeoutErrorf("CONNECT", err, "%s", err)
 		}
+		if refusal != nil && !known && !undecided {
+			return nil, refusal
+		}
 		if pass+1 >= electionPasses || (pass+1 >= discoveryPasses && !electing) {
+			if refusal != nil && !known && !proven {
+				return nil, refusal
+			}
 			cause := errors.Join(failures...)
 			if cause != nil {
 				return nil, connectionErrorf("CONNECT", cause, "no eligible group member for %s: %s", preference, cause)

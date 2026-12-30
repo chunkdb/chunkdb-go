@@ -137,6 +137,10 @@ type ReplicationVoter struct {
 	// Replaces is the identity of the voter whose vote this member takes, or
 	// empty.
 	Replaces string
+	// WantsVote tells of an entry in Learners whether this member gets a vote
+	// by itself once it has caught up. It is nil in the other lists and on an
+	// earlier server.
+	WantsVote *bool
 }
 
 // ReplicationPosition identifies a log entry. The zero value denotes genesis.
@@ -497,6 +501,12 @@ func parseGroupLog(command string, fields map[string]Reply, g *ReplicationGroup)
 				if v.Replaces, err = fieldText(command, voter, "replaces"); err != nil {
 					return err
 				}
+			}
+			if wants, ok := voter["wants_vote"]; ok {
+				if wants.Kind != ReplyBoolean {
+					return protocolErrorf(command, "invalid wants_vote in %s", key)
+				}
+				v.WantsVote = &wants.Bool
 			}
 			if !isMemberID(v.MemberID) || !validIdentity(v.Identity) || (v.Replaces != "" && !validIdentity(v.Replaces)) {
 				return protocolErrorf(command, "invalid member in %s", key)

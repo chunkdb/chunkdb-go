@@ -121,7 +121,7 @@ func TestReplicationGroupElectionFields(t *testing.T) {
 	if err != nil || g.Role != "leader" || g.Term != 8 || g.LeaderID != "a" || g.LeaderEndpoint != "chunks://a.example:4242/" ||
 		g.VotedFor != strings.Repeat("e", 32) || g.ConfigurationIndex != 11 || g.FailuresTolerated != nil || *g.Last != (ReplicationPosition{8, 12}) || g.AppliedIndex != 10 || *g.Committed != (ReplicationPosition{7, 11}) ||
 		len(g.Voters) != 2 || len(g.IncomingVoters) != 2 || len(g.Learners) != 1 || g.Learners[0].MemberID != "c" ||
-		g.IncomingVoters[1] != (ReplicationVoter{"b", strings.Repeat("d", 32), "chunks://b.example:4242/", g.Voters[1].Identity}) {
+		g.IncomingVoters[1] != (ReplicationVoter{MemberID: "b", Identity: strings.Repeat("d", 32), Endpoint: "chunks://b.example:4242/", Replaces: g.Voters[1].Identity}) || g.Learners[0].WantsVote != nil {
 		t.Fatal(g, err)
 	}
 	// Earlier builds sent more fields. They mean nothing to this client.
@@ -132,6 +132,18 @@ func TestReplicationGroupElectionFields(t *testing.T) {
 	if g, err = parse("HELLO", show(false, election...)); err != nil || g.Term != 8 || g.Voters != nil || g.Last != nil {
 		t.Fatal(g, err)
 	}
+	yes, no := true, false
+	wants := testfixture.RespArray(groupVoter("c", "c", "wants_vote", testfixture.RespBool(true)), groupVoter("d", "e", "wants_vote", testfixture.RespBool(false)))
+	log[len(log)-1] = wants
+	if g, err = parse(showGroup, show(false, append(election, log...)...)); err != nil ||
+		!reflect.DeepEqual([]*bool{g.Learners[0].WantsVote, g.Learners[1].WantsVote, g.Voters[0].WantsVote}, []*bool{&yes, &no, nil}) {
+		t.Fatal(g, err)
+	}
+	log[len(log)-1] = testfixture.RespArray(groupVoter("c", "c", "wants_vote", bulk("yes")))
+	if _, err = parse(showGroup, show(false, append(election, log...)...)); !errors.Is(err, ErrProtocol) {
+		t.Fatal(err)
+	}
+	log[len(log)-1] = wants
 	// The leader lists the servers that wait in the order of their identities.
 	waiting := testfixture.RespArray(groupVoter("c", "e"), groupVoter("b", "f"))
 	if g, err = parse(showGroup, show(false, append(append(election, log...), "joining", waiting)...)); err != nil ||
