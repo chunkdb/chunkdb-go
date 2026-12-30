@@ -405,6 +405,13 @@ type Login struct {
 	pending map[net.Conn][3]string
 }
 
+// SetPassword changes the password of the user for later logins.
+func (l *Login) SetPassword(password string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.Password = password
+}
+
 const Nonce = "3rfcNHYJY1ZVvWVs7j"
 
 // handler answers HELLO 3 USER and AUTH, and forwards everything else to
@@ -511,7 +518,10 @@ func (l *Login) Check(firstBare, serverFirst, attribute, clientFinal string) (st
 	if !ok || err != nil || len(proof) != 32 || withoutProof != attribute+","+nonce || !strings.HasPrefix(firstBare, "n="+l.User+",") {
 		return "", false
 	}
-	keys, err := scram.DeriveKeys(l.Password, []byte("fake-salt-16byte"), 4096)
+	l.mu.Lock()
+	password := l.Password
+	l.mu.Unlock()
+	keys, err := scram.DeriveKeys(password, []byte("fake-salt-16byte"), 4096)
 	if err != nil {
 		return "", false
 	}

@@ -47,6 +47,7 @@ type testGroup struct {
 	loginMu sync.Mutex
 	logins  map[string]loginMode
 	asked   map[string]int
+	users   []*fakeserver.Login
 }
 
 type loginMode int
@@ -56,6 +57,8 @@ const (
 	loginRefused
 	loginDropped
 	loginWithoutUsers // The server knows no users of the group and says so.
+	loginBanned
+	loginTaken // Also c takes the login.
 )
 
 // setLogin changes how the members answer a login, and counts from zero.
@@ -100,6 +103,10 @@ func (g *testGroup) endLogin(id string, conn net.Conn, statement string) bool {
 	case proof && mode == loginWithoutUsers:
 		fakeserver.WriteServerError(conn, "ERR AUTH_FAILED reason=no_group_users this server has no users of the group yet; use another member")
 		return true
+	case proof && mode == loginBanned:
+		fakeserver.WriteServerError(conn, "ERR RATE_LIMITED reason=auth_ban retry_after_ms=1000 the address is banned")
+		_ = conn.Close()
+		return true
 	case proof && (mode == loginRefused || id == "c" && mode == loginServed):
 		fakeserver.WriteServerError(conn, "ERR AUTH_FAILED reason=auth_failed invalid user or password")
 		return true
@@ -122,6 +129,7 @@ func (g *testGroup) start(t *testing.T) {
 						"read_only", testfixture.RespBool(true), "group", g.info(id, false))))
 			},
 		}
+		g.users = append(g.users, login)
 		serve := login.Handler(func(server *fakeserver.Server, conn net.Conn, statement string) {
 			if statement == "SHOW REPLICATION GROUP" {
 				if !g.monitor {
@@ -371,7 +379,10 @@ func TestManagedLoginRefusedAfterReconnect(t *testing.T) {
 	}
 	// The old leader comes back with an empty directory.
 	g.term.Store(2)
-	lost([]string{"a"}, nil)
+	lost(nil, nil)
+	g.setLogin(loginWithoutUsers, "a")
+	g.b.DropConnections()
+	_ = write()
 	if err := write(); err != nil || g.b.LastCommand(t) != failoverWrite {
 		t.Fatal(err, g.b.Commands())
 	}
@@ -382,17 +393,190 @@ func TestManagedLoginRefusedAfterReconnect(t *testing.T) {
 	if err := write(); !errors.Is(err, ErrConnection) || !strings.Contains(err.Error(), "invalid user or password") {
 		t.Fatal(err)
 	}
-	if asked := g.askedLogins(); asked["c"] > 1 || asked["a"] < 2 {
+	if asked := g.askedLogins(); asked["c"] > 1 || asked["b"] < 2 {
 		t.Fatal(asked)
 	}
-	// The password has changed.
-	lost([]string{"a", "b"}, nil)
-	g.setLogin(loginRefused, "a", "b")
-	if err := write(); !IsCode(err, CodeAuthFailed) || errors.Is(err, ErrConnection) {
+}
+
+// A member that took the login refuses it now, so the password has changed. It
+// is told at once, also while another member is down, and no server gets the
+// login again and again.
+func TestManagedPasswordChangedWhileAMemberIsDown(t *testing.T) {
+	t.Parallel()
+	g := &slotGroup{}
+	client := g.begin(t)
+	w, err := client.Watch(t.Context(), "world", WatchOptions{Slot: "consumer"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if asked := g.askedLogins(); asked["a"] != 1 || asked["b"] != 1 || asked["c"] > 1 {
+	defer w.Close()
+	if _, err := client.Do(t.Context(), failoverWrite); err != nil {
+		t.Fatal(err)
+	}
+	g.setLogin(loginDropped, "b")
+	g.setLogin(loginRefused, "a")
+	g.a.DropConnections()
+	g.b.DropConnections()
+	if event, err := w.Next(t.Context()); event != nil || !IsCode(err, CodeAuthFailed) || errors.Is(err, ErrConnection) {
+		t.Fatal(event, err)
+	}
+	_, _ = client.Do(t.Context(), failoverWrite) // It can find out that its connection is lost.
+	for range 20 {
+		if _, err := client.Do(t.Context(), failoverWrite); !IsCode(err, CodeAuthFailed) || errors.Is(err, ErrConnection) {
+			t.Fatal(err)
+		}
+	}
+	// The watch and the client discover the group each for themselves.
+	if asked := g.askedLogins(); asked["a"] == 0 || asked["a"] > 2 {
 		t.Fatal(asked)
+	}
+}
+
+// A client that changes the password and a watch with the old one share the
+// group. The refusals of the old password say nothing about the new one.
+func TestManagedRefusalsBelongToOnePassword(t *testing.T) {
+	t.Parallel()
+	g := &slotGroup{other: func(_ string, conn net.Conn, statement string) bool {
+		if !strings.HasPrefix(statement, "ALTER USER") {
+			return false
+		}
+		fakeserver.WriteSimple(conn, "OK")
+		return true
+	}}
+	client := g.begin(t)
+	w, err := client.Watch(t.Context(), "world", WatchOptions{Slot: "consumer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := client.RotatePassword(t.Context(), "new-password"); err != nil {
+		t.Fatal(err)
+	}
+	for _, user := range g.users {
+		user.SetPassword("new-password") // The old one is dropped.
+	}
+	g.setLogin(loginServed)
+	g.a.DropConnections()
+	g.b.DropConnections()
+	if event, err := w.Next(t.Context()); event != nil || !IsCode(err, CodeAuthFailed) {
+		t.Fatal(event, err)
+	}
+	refused := g.askedLogins()["a"]
+	_, _ = client.Do(t.Context(), "PING") // It can find out that its connection is lost.
+	if _, err := client.Do(t.Context(), failoverWrite); err != nil || g.a.LastCommand(t) != failoverWrite {
+		t.Fatal(err, g.askedLogins())
+	}
+	// The old password stays remembered.
+	if event, err := w.Next(t.Context()); event != nil || !IsCode(err, CodeAuthFailed) || refused != 1 {
+		t.Fatal(event, err, refused)
+	}
+}
+
+// Every connection of a pool uses the answer that one of them has got.
+func TestManagedPoolAsksARefusingServerOnce(t *testing.T) {
+	for name, test := range map[string]struct {
+		refuse []string
+		works  bool
+	}{"a joining member": {nil, true}, "a wrong password": {[]string{"a", "b"}, false}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			const connections = 50
+			g := &testGroup{monitor: true}
+			g.start(t)
+			g.setLogin(loginRefused, test.refuse...)
+			g.opts.Addresses = []string{g.c.Addr(), g.a.Addr(), g.b.Addr()}
+			pool, err := NewPool(PoolOptions{Options: g.opts, MaxConnections: connections})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pool.Close()
+			var leased, finished sync.WaitGroup
+			leased.Add(connections)
+			for range connections {
+				finished.Go(func() {
+					err := pool.WithClient(t.Context(), func(ctx context.Context, c *Client) error {
+						_, err := c.Do(ctx, failoverWrite)
+						leased.Done()
+						leased.Wait() // Each of them holds a connection of its own.
+						return err
+					})
+					if test.works != (err == nil) || !test.works && !IsCode(err, CodeAuthFailed) {
+						t.Error(err)
+					}
+				})
+			}
+			finished.Wait()
+			asked := g.askedLogins()
+			if asked["c"] != 1 || !test.works && (asked["a"] != 1 || asked["b"] != 1) {
+				t.Fatal(asked)
+			}
+		})
+	}
+}
+
+// A server that waits or joins can take a user of its own, for example the
+// first administrator. That says nothing about the members.
+func TestManagedLoginAtAServerWithoutTheGroup(t *testing.T) {
+	for name, change := range map[string]func(*ReplicationGroup){
+		"waiting": func(group *ReplicationGroup) { group.State = "waiting" },
+		"joining": func(group *ReplicationGroup) { group.Role = "joining" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := &testGroup{monitor: true}
+			g.view = func(id string, _ bool, group *ReplicationGroup) {
+				if id == "c" {
+					change(group)
+				}
+			}
+			g.start(t)
+			g.setLogin(loginTaken, "c")
+			g.setLogin(loginRefused, "a")
+			g.setLogin(loginDropped, "b")
+			g.opts.Addresses = []string{g.c.Addr(), g.a.Addr(), g.b.Addr()}
+			if _, err := Connect(t.Context(), g.opts); !IsCode(err, CodeAuthFailed) || errors.Is(err, ErrConnection) {
+				t.Fatal(err)
+			}
+			if asked := g.askedLogins(); asked["a"] != 1 {
+				t.Fatal(asked)
+			}
+		})
+	}
+}
+
+// A member that has joined and leads meanwhile is asked again at once.
+func TestManagedLoginAtAPromotedMember(t *testing.T) {
+	t.Parallel()
+	g := &testGroup{monitor: true}
+	g.start(t)
+	g.setLogin(loginWithoutUsers, "b")
+	g.opts.Addresses = []string{g.b.Addr(), g.a.Addr()}
+	client := g.connect(t)
+	if asked := g.askedLogins(); asked["b"] != 1 {
+		t.Fatal(asked)
+	}
+	g.setLogin(loginServed, "b")
+	g.term.Store(2)
+	g.a.DropConnections()
+	_, _ = client.Do(t.Context(), "PING") // It can find out that its connection is lost.
+	if _, err := client.Do(t.Context(), failoverWrite); err != nil || g.b.LastCommand(t) != failoverWrite {
+		t.Fatal(err, g.b.Commands())
+	}
+}
+
+func TestManagedLoginBannedByAll(t *testing.T) {
+	for name, banned := range map[string][]string{"all": {"a", "b", "c"}, "all that answer": {"a", "c"}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := &testGroup{monitor: true}
+			g.start(t)
+			g.setLogin(loginDropped, "b")
+			g.setLogin(loginBanned, banned...)
+			g.opts.Addresses = []string{g.a.Addr(), g.b.Addr(), g.c.Addr()}
+			if _, err := Connect(t.Context(), g.opts); !IsCode(err, CodeRateLimited) || !IsReason(err, "auth_ban") {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
