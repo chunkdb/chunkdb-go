@@ -943,7 +943,8 @@ func (s *AreaSubscription) scan(ctx context.Context, reader *Client, box areasta
 	if after != nil {
 		cursor = after[:s.dims]
 	}
-	return scanChunksChecked(ctx, reader, s.table, s.dims, cursor, limit, since, since == nil, columns, "", nil, selector, encodedForm)
+	return scanChunksChecked(ctx, reader, scanRequest{table: s.table, dims: s.dims, after: cursor, limit: limit, since: since,
+		data: since == nil, columns: columns, selector: selector}, encodedForm)
 }
 
 // encodedForm keeps a form without decoding it.

@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/chunkdb/chunkdb-go/v2/internal/rangemap"
 )
 
 const featureAreaWrites = "area_writes"
@@ -26,6 +28,12 @@ type AreaWriteOptions struct {
 	// Tag attaches a write tag. An empty non-nil slice sends an explicit empty
 	// tag, and nil keeps the session's default_tag.
 	Tag []byte
+	// AllowSplit permits one commit for each range of a sharded table. Without it
+	// a write over several ranges is refused with a [*CrossRangeError] before
+	// anything is sent, because it cannot be one commit. If a part fails after
+	// others were committed, the call returns their result with a
+	// [*SplitWriteError]. A transaction ignores AllowSplit.
+	AllowSplit bool
 }
 
 // ChunkVersion is the version of one chunk after a write. CZ is zero in a
@@ -45,7 +53,8 @@ type AreaWriteResult struct {
 	// positions created, changed or deleted.
 	Chunks, Blocks uint64
 	// Versions lists each changed chunk in coordinate order. All of them share
-	// one version. It is nil inside a transaction, where COMMIT assigns it.
+	// one version, or one for each range after a split write. It is nil inside a
+	// transaction, where COMMIT assigns it.
 	Versions []ChunkVersion
 	// Rows holds the blocks requested with Returning.
 	Rows []ReturnedRow
@@ -100,8 +109,54 @@ func (p *Pool) DeleteArea(ctx context.Context, table string, selector ChunkSelec
 	})
 }
 
-func writeArea(ctx context.Context, s session, verb, table string, selector ChunkSelector, values Record, opts AreaWriteOptions) (AreaWriteResult, error) {
+// areaWrite is an acknowledged write. unread is the error of a reply that the
+// client cannot decode.
+type areaWrite struct {
+	AreaWriteResult
+	unread error
+}
+
+// writeParts sends one write for each range, one after another, and adds up
+// their results.
+func writeParts[P any](ctx context.Context, s session, q question[P], write func(ctx context.Context, s session, part P) (areaWrite, error)) (AreaWriteResult, error) {
 	var result AreaWriteResult
+	committed, divided := 0, false
+	q.write = true
+	err := ask(ctx, s, q, func(ctx context.Context, s session, part selection[P]) (areaWrite, error) {
+		return write(ctx, s, part.part)
+	}, func(part selection[P], done areaWrite) error {
+		divided = part.divided
+		if committed++; committed == 1 {
+			result = done.AreaWriteResult
+			return done.unread
+		}
+		result.Chunks += done.Chunks
+		result.Blocks += done.Blocks
+		result.Versions = append(result.Versions, done.Versions...)
+		result.Rows = append(result.Rows, done.Rows...)
+		return done.unread
+	})
+	if committed > 1 {
+		slices.SortFunc(result.Versions, func(a, b ChunkVersion) int {
+			return comparePoints(ChunkCoord3D{a.CX, a.CY, a.CZ}, ChunkCoord3D{b.CX, b.CY, b.CZ})
+		})
+	}
+	if err != nil && divided {
+		err = &SplitWriteError{Command: q.command, Table: q.table, Committed: committed, Err: err}
+	}
+	return result, err
+}
+
+func writeArea(ctx context.Context, s session, verb, table string, selector ChunkSelector, values Record, opts AreaWriteOptions) (AreaWriteResult, error) {
+	q := divideSelector(areaCommand(verb, selector), table, selector)
+	q.split, q.width = opts.AllowSplit, 1
+	return writeParts(ctx, s, q, func(ctx context.Context, s session, part ChunkSelector) (areaWrite, error) {
+		return writeOwnedArea(ctx, s, verb, table, part, values, opts)
+	})
+}
+
+func writeOwnedArea(ctx context.Context, s session, verb, table string, selector ChunkSelector, values Record, opts AreaWriteOptions) (areaWrite, error) {
+	var result areaWrite
 	command := areaCommand(verb, selector)
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -179,7 +234,8 @@ func writeArea(ctx context.Context, s session, verb, table string, selector Chun
 		return result, annotate(command, err)
 	}
 	_, staged := s.(*Tx)
-	return parseAreaWrite(command, reply, staged, used, opts.Returning != nil, returned)
+	result.AreaWriteResult, result.unread = parseAreaWrite(command, reply, staged, used, opts.Returning != nil, returned)
+	return result, nil
 }
 
 func areaCommand(verb string, selector ChunkSelector) string {
@@ -285,7 +341,8 @@ type ChunkWrite struct {
 // chunk's current version, and its Metadata.Chunk the coordinates.
 //
 // The server must report the area_writes capability. Of the write options
-// only [WithTag] applies. IfVersion needs a direct, single-address client.
+// only [WithTag] and [AllowSplit] apply. IfVersion needs a direct,
+// single-address client.
 // To repeat the write safely after a lost reply, run [Tx.SetChunks] in a
 // transaction with [TxID].
 func (c *Client) SetChunks(ctx context.Context, table string, writes []ChunkWrite, opts ...WriteOption) (AreaWriteResult, error) {
@@ -307,9 +364,44 @@ func (p *Pool) SetChunks(ctx context.Context, table string, writes []ChunkWrite,
 	})
 }
 
+// AllowSplit permits [Client.SetChunks] to make one commit for each range of a
+// sharded table. See [AreaWriteOptions.AllowSplit].
+func AllowSplit() WriteOption { return func(o *writeOptions) { o.allowSplit = true } }
+
 func setChunks(ctx context.Context, s session, table string, writes []ChunkWrite, opts []WriteOption) (AreaWriteResult, error) {
 	const command = "SET CHUNKS"
-	var none AreaWriteResult
+	if len(writes) == 0 {
+		return AreaWriteResult{}, requestErrorf(command, "expected at least one chunk")
+	}
+	chunkAt := func(shape tableShape, w ChunkWrite) rangemap.Area {
+		if w.CZ != nil {
+			return targetAt(false, w.CX, w.CY, *w.CZ).area(shape)
+		}
+		return targetAt(false, w.CX, w.CY).area(shape)
+	}
+	q := question[[]ChunkWrite]{command: command, table: table, whole: writes, split: resolveWriteOptions(opts).allowSplit, width: 1,
+		areas: func(shape tableShape, part []ChunkWrite) []rangemap.Area {
+			areas := make([]rangemap.Area, len(part))
+			for i, w := range part {
+				areas[i] = chunkAt(shape, w)
+			}
+			return areas
+		},
+		clip: func(shape tableShape, part []ChunkWrite, pieces []rangemap.Piece) []ChunkWrite {
+			chunks := make(map[rangemap.Point]bool, len(pieces))
+			for _, piece := range pieces {
+				chunks[piece.Area.Box.First] = true
+			}
+			return slices.DeleteFunc(slices.Clone(part), func(w ChunkWrite) bool { return !chunks[chunkAt(shape, w).Box.First] })
+		}}
+	return writeParts(ctx, s, q, func(ctx context.Context, s session, part []ChunkWrite) (areaWrite, error) {
+		return setOwnedChunks(ctx, s, table, part, opts)
+	})
+}
+
+func setOwnedChunks(ctx context.Context, s session, table string, writes []ChunkWrite, opts []WriteOption) (areaWrite, error) {
+	const command = "SET CHUNKS"
+	var none areaWrite
 	name, err := s.tableName(command, table)
 	if err != nil {
 		return none, err
@@ -324,9 +416,6 @@ func setChunks(ctx context.Context, s session, table string, writes []ChunkWrite
 	}
 	if err := validateTag(command, options.tag); err != nil {
 		return none, err
-	}
-	if len(writes) == 0 {
-		return none, requestErrorf(command, "expected at least one chunk")
 	}
 	typed := false
 	seen := make(map[[3]int64]bool, len(writes))
@@ -399,5 +488,6 @@ func setChunks(ctx context.Context, s session, table string, writes []ChunkWrite
 	if err != nil {
 		return none, annotate(command, err)
 	}
-	return parseAreaWrite(command, reply, staged, nil, false, nil)
+	result, err := parseAreaWrite(command, reply, staged, nil, false, nil)
+	return areaWrite{result, err}, nil
 }

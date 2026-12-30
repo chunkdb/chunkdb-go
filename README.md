@@ -83,6 +83,7 @@ Set `BlockLookupOptions.AllowScan` to send `ALLOW SCAN` when starting with no el
 - [Values](docs/VALUES.md): column types, NULL, and parameters.
 - [Transactions](docs/TRANSACTIONS.md): publish several writes together, in one table or several.
 - [Request IDs](docs/REQUEST_IDS.md): repeat a write safely after a lost reply.
+- [Sharded tables](docs/SHARDED_TABLES.md): tables whose chunks are divided between several replication groups.
 - [Users](docs/USERS.md): grant table access.
 - [Area subscriptions](docs/AREA_SUBSCRIPTIONS.md): load an area and follow its changes, also while it [moves with a player](v2/examples/player/main.go).
 - [Change feed](docs/CHANGE_FEED.md) and [Slots](docs/SLOTS.md): live changes and durable consumers.

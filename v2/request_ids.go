@@ -163,7 +163,37 @@ func parseCommit(command string, reply Reply) (CommitResult, error) {
 // ShowCommit looks up the result of a write or transaction that the same user
 // sent with id. It returns nil when the server knows no commit with that ID.
 // A running commit with the ID finishes first.
+//
+// The results of sharded tables are in the groups of their ranges. ShowCommit
+// asks every group of the range maps that the client has read. Call
+// [Client.RangeMap] first in a client that has not used the table yet.
 func (c *Client) ShowCommit(ctx context.Context, id []byte) (*CommitStatus, error) {
+	status, err := c.ownCommit(ctx, id)
+	if status != nil || c.cluster == nil || err != nil && !outcomeOfGroup(err) {
+		return status, err
+	}
+	for _, group := range c.cluster.otherGroups() {
+		peer, groupErr := c.peer(ctx, group)
+		if groupErr == nil {
+			status, groupErr = peer.ownCommit(ctx, id)
+		}
+		if groupErr == nil && status != nil {
+			return status, nil
+		}
+		if err == nil {
+			err = groupErr
+		}
+	}
+	return nil, err
+}
+
+// outcomeOfGroup reports an error after which another group can still know the
+// commit.
+func outcomeOfGroup(err error) bool {
+	return isTransportFailure(err) || IsCode(err, CodeOutcomeUnknown) || leaderRefusal(err)
+}
+
+func (c *Client) ownCommit(ctx context.Context, id []byte) (*CommitStatus, error) {
 	return c.showCommit(ctx, id, func(ctx context.Context, command, statement string, params [][]byte) (Reply, error) {
 		info, err := c.areaInfo(ctx)
 		if err != nil {
@@ -238,8 +268,24 @@ func sendWrite(ctx context.Context, s session, statement string, params [][]byte
 	repeats := newIDRepeats(err, clause.idRetries, started, info)
 	// The connection chosen for the first attempt can be gone.
 	ctx = context.WithValue(ctx, connectionContextKey{}, (*conn)(nil))
+	owner, _ := ctx.Value(ownerKey{}).(ownerFunc)
 	for repeats.wait(ctx, err) {
+		if owner != nil {
+			if present := owner(ctx, nil); present != nil {
+				c = present
+			}
+		}
 		reply, err = c.call(ctx, statement, params)
+		// To follow a range costs no repeat, because the server looked for the ID
+		// first and refused the write only then.
+		for owner != nil && rangeRefusal(err) != "" {
+			successor := owner(ctx, err)
+			if successor == nil {
+				break
+			}
+			c = successor
+			reply, err = c.call(ctx, statement, params)
+		}
 		if err == nil {
 			return reply, nil
 		}
@@ -405,14 +451,19 @@ func (c *Client) TransactionWithResult(ctx context.Context, fn func(tx *Tx) erro
 	var repeats *idRepeats
 	for conflicts := 0; ; {
 		started := time.Now()
-		result, committing, err := c.runTransaction(ctx, fn, options)
+		result, tx, err := c.runTransaction(ctx, fn, options)
 		if err == nil {
 			return result, nil
+		}
+		committing := tx.committing
+		if tx.scope != nil {
+			options.route = tx.scope.r
 		}
 		var conflict *ConflictError
 		again := errors.As(err, &conflict) && conflicts < options.retries
 		if again {
 			conflicts++
+			tx.rangeConflict(ctx, err)
 		}
 		if repeats == nil {
 			if again {
@@ -424,7 +475,7 @@ func (c *Client) TransactionWithResult(ctx context.Context, fn func(tx *Tx) erro
 			if !committing || options.idRetries == 0 || !outcomeUnknown(err) {
 				return CommitResult{}, err
 			}
-			repeats = newIDRepeats(err, options.idRetries, started, c.ServerInfo())
+			repeats = newIDRepeats(err, options.idRetries, started, tx.client.ServerInfo())
 		} else if !again {
 			// COMMIT refused as id_reused shows that the lost COMMIT applied
 			// after its lookup. Every other refusal of COMMIT is final.
@@ -435,7 +486,7 @@ func (c *Client) TransactionWithResult(ctx context.Context, fn func(tx *Tx) erro
 				return CommitResult{}, repeats.unknown(err)
 			}
 		}
-		status, err := c.lookupCommit(ctx, repeats, options.id, err)
+		status, err := tx.owner(ctx).lookupCommit(ctx, repeats, options.id, err)
 		if err != nil {
 			return CommitResult{}, err
 		}

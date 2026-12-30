@@ -136,7 +136,9 @@ type groupState struct {
 	id, genesis string
 	// known holds the members at the highest configuration index seen, or
 	// only leader hints while listed is false.
-	known            []groupMember
+	known []groupMember
+	// seeds are the endpoints that the range map names for the group.
+	seeds            []string
 	configuration    uint64
 	listed           bool
 	term, generation uint64
@@ -425,10 +427,30 @@ func (g *groupState) learnLeader(address string, info *ReplicationGroup) {
 	}
 }
 
+// groupID returns the ID of the group, or nothing before the first login.
+func (g *groupState) groupID() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.id
+}
+
+func (g *groupState) setSeeds(addresses []string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(addresses) != 0 {
+		g.seeds = addresses
+	}
+}
+
 func (g *groupState) addresses(seeds []string) []string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	addresses := slices.Clone(seeds)
+	for _, address := range g.seeds {
+		if !slices.Contains(addresses, address) {
+			addresses = append(addresses, address)
+		}
+	}
 	for _, m := range g.known {
 		if !slices.Contains(addresses, m.address) {
 			addresses = append(addresses, m.address)

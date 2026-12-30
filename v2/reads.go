@@ -1,6 +1,7 @@
 package chunkdb
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"iter"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/chunkdb/chunkdb-go/v2/internal/chunkform"
+	"github.com/chunkdb/chunkdb-go/v2/internal/rangemap"
 	"github.com/chunkdb/chunkdb-go/v2/internal/wire"
 )
 
@@ -121,6 +123,12 @@ func getBlock(ctx context.Context, s session, table string, x, y int64, columns 
 }
 
 func getBlockWithOptions(ctx context.Context, s session, table string, x, y int64, opts ReadOptions, columns []string, z ...int64) (BlockRead, error) {
+	return onOwner(ctx, s, "GET BLOCK", table, false, targetAt(true, x, y, z...), func(ctx context.Context, s session) (BlockRead, error) {
+		return getOwnedBlock(ctx, s, table, x, y, opts, columns, z)
+	})
+}
+
+func getOwnedBlock(ctx context.Context, s session, table string, x, y int64, opts ReadOptions, columns []string, z []int64) (BlockRead, error) {
 	const command = "GET BLOCK"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -176,7 +184,7 @@ func getBlockWithOptions(ctx context.Context, s session, table string, x, y int6
 // present block, in ascending CX then CY. One read covers at most
 // [ServerInfo.MaxAreaChunks] chunks.
 func (c *Client) GetArea(ctx context.Context, table string, cx0, cy0, cx1, cy1 int64, columns ...string) ([]AreaChunk, error) {
-	return getArea(ctx, c, table, areaRange(cx0, cy0, cx1, cy1), columns)
+	return getArea(ctx, c, table, areaPage2D(cx0, cy0, cx1, cy1, nil, AreaPageOptions{}), columns)
 }
 
 // GetAreaAround reads the chunks within radius chunks of (cx, cy), like
@@ -194,19 +202,46 @@ func areaRange(cx0, cy0, cx1, cy1 int64) string {
 	return coord(cx0) + " " + coord(cy0) + " TO " + coord(cx1) + " " + coord(cy1)
 }
 
-func areaAround(cx, cy, radius int64) (string, error) {
+func areaAround(cx, cy, radius int64) (areaPageRequest, error) {
 	if radius < 0 {
-		return "", requestErrorf("GET AREA", "the radius must not be negative")
+		return areaPageRequest{}, requestErrorf("GET AREA", "the radius must not be negative")
 	}
-	return "AROUND " + coord(cx) + " " + coord(cy) + " RADIUS " + coord(radius), nil
+	return areaPage2D(cx, cy, cx, cy, &radius, AreaPageOptions{}), nil
 }
 
-func getArea(ctx context.Context, s session, table, area string, columns []string) ([]AreaChunk, error) {
+func getArea(ctx context.Context, s session, table string, area areaPageRequest, columns []string) ([]AreaChunk, error) {
 	result, err := getAreaWithSchema(ctx, s, table, area, false, columns)
 	return result.Chunks, err
 }
 
-func getAreaWithSchema(ctx context.Context, s session, table, area string, withMetadata bool, columns []string) (AreaRead, error) {
+func getAreaWithSchema(ctx context.Context, s session, table string, area areaPageRequest, withMetadata bool, columns []string) (AreaRead, error) {
+	var result AreaRead
+	answers := 0
+	err := ask(ctx, s, divideRequest("GET AREA", table, area),
+		func(ctx context.Context, s session, part selection[areaPageRequest]) (AreaRead, error) {
+			return getOwnedArea(ctx, s, table, part.part.clause(), withMetadata, columns)
+		},
+		func(_ selection[areaPageRequest], read AreaRead) error {
+			if answers++; answers == 1 {
+				result = read
+				return nil
+			}
+			result.Chunks = append(result.Chunks, read.Chunks...)
+			result.SchemaVersion = min(result.SchemaVersion, read.SchemaVersion)
+			return nil
+		})
+	if err != nil {
+		return AreaRead{}, err
+	}
+	if answers > 1 {
+		slices.SortFunc(result.Chunks, func(a, b AreaChunk) int {
+			return cmp.Or(cmp.Compare(a.CX, b.CX), cmp.Compare(a.CY, b.CY))
+		})
+	}
+	return result, nil
+}
+
+func getOwnedArea(ctx context.Context, s session, table, area string, withMetadata bool, columns []string) (AreaRead, error) {
 	const command = "GET AREA"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -306,8 +341,12 @@ func (c *Client) AllChunks(ctx context.Context, table string, limit int) iter.Se
 	return func(yield func(ChunkCoord, error) bool) {
 		opts := ScanOptions{Limit: limit}
 		var cursor ChunkCoord
+		epochs := make(rangeEpochs)
 		for {
 			page, err := scanCoordinates2D(ctx, c, table, opts)
+			if err == nil {
+				err = epochs.check(page.Ranges)
+			}
 			if err != nil {
 				yield(ChunkCoord{}, err)
 				return
@@ -359,13 +398,13 @@ func (c *Client) GetBlock3DWithMetadata(ctx context.Context, table string, x, y,
 
 // GetArea3D reads an inclusive box of three-dimensional chunk coordinates.
 func (c *Client) GetArea3D(ctx context.Context, table string, x0, y0, z0, x1, y1, z1 int64, columns ...string) ([]AreaChunk3D, error) {
-	result, err := getArea3D(ctx, c, table, areaRange3D(x0, y0, z0, x1, y1, z1), false, columns)
+	result, err := getArea3D(ctx, c, table, areaPage3D(x0, y0, z0, x1, y1, z1, nil, AreaPageOptions3D{}), false, columns)
 	return result.Chunks, err
 }
 
 // GetArea3DWithSchema reads a box with the schema version used by its forms.
 func (c *Client) GetArea3DWithSchema(ctx context.Context, table string, x0, y0, z0, x1, y1, z1 int64, columns ...string) (AreaRead3D, error) {
-	return getArea3D(ctx, c, table, areaRange3D(x0, y0, z0, x1, y1, z1), true, columns)
+	return getArea3D(ctx, c, table, areaPage3D(x0, y0, z0, x1, y1, z1, nil, AreaPageOptions3D{}), true, columns)
 }
 
 // GetAreaAround3D reads the ball of chunk coordinates within radius of a
@@ -384,14 +423,45 @@ func areaRange3D(x0, y0, z0, x1, y1, z1 int64) string {
 	return coordinatePoint(x0, y0, z0) + " TO " + coordinatePoint(x1, y1, z1)
 }
 
-func areaAround3D(x, y, z, radius int64) (string, error) {
+func areaAround3D(x, y, z, radius int64) (areaPageRequest, error) {
 	if radius < 0 {
-		return "", requestErrorf("GET AREA", "the radius must not be negative")
+		return areaPageRequest{}, requestErrorf("GET AREA", "the radius must not be negative")
 	}
-	return "AROUND " + coordinatePoint(x, y, z) + " RADIUS " + coord(radius), nil
+	return areaPage3D(x, y, z, x, y, z, &radius, AreaPageOptions3D{}), nil
 }
 
-func getArea3D(ctx context.Context, s session, table, area string, withSchemaVersion bool, columns []string) (AreaRead3D, error) {
+func getArea3D(ctx context.Context, s session, table string, area areaPageRequest, withSchemaVersion bool, columns []string) (AreaRead3D, error) {
+	var result AreaRead3D
+	answers := 0
+	err := ask(ctx, s, divideRequest("GET AREA", table, area),
+		func(ctx context.Context, s session, part selection[areaPageRequest]) (AreaRead3D, error) {
+			return getOwnedArea3D(ctx, s, table, part.part.clause(), withSchemaVersion, columns)
+		},
+		func(_ selection[areaPageRequest], read AreaRead3D) error {
+			if answers++; answers == 1 {
+				result = read
+				return nil
+			}
+			result.Chunks = append(result.Chunks, read.Chunks...)
+			result.SchemaVersion = min(result.SchemaVersion, read.SchemaVersion)
+			return nil
+		})
+	if err != nil {
+		return AreaRead3D{}, err
+	}
+	if answers > 1 {
+		sortChunks3D(result.Chunks)
+	}
+	return result, nil
+}
+
+func sortChunks3D(chunks []AreaChunk3D) {
+	slices.SortFunc(chunks, func(a, b AreaChunk3D) int {
+		return comparePoints(ChunkCoord3D{a.CX, a.CY, a.CZ}, ChunkCoord3D{b.CX, b.CY, b.CZ})
+	})
+}
+
+func getOwnedArea3D(ctx context.Context, s session, table, area string, withSchemaVersion bool, columns []string) (AreaRead3D, error) {
 	const command = "GET AREA"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -574,6 +644,8 @@ type areaPageRequest struct {
 	where       *Condition
 	blocks      bool
 	allowScan   bool
+	// sizes receives the length of each chunk form of a page.
+	sizes *[]int64
 }
 
 type areaResponseControl struct {
@@ -964,12 +1036,15 @@ func (c *Client) areaInfo(ctx context.Context) (*ServerInfo, error) {
 	return cn.info, nil
 }
 
-func (tx *Tx) areaInfo(context.Context) (*ServerInfo, error) {
+func (tx *Tx) areaInfo(ctx context.Context) (*ServerInfo, error) {
 	if tx.done {
 		return nil, requestErrorf("GET AREA", "the transaction has ended")
 	}
 	if tx.conflict != nil {
 		return nil, tx.conflict
+	}
+	if err := tx.ready(ctx); err != nil {
+		return nil, err
 	}
 	if err := tx.conn.terminalError(); err != nil {
 		return nil, err
@@ -978,6 +1053,142 @@ func (tx *Tx) areaInfo(context.Context) (*ServerInfo, error) {
 }
 
 func getAreaPage(ctx context.Context, s session, table string, request areaPageRequest, columns []string) (AreaPage3D, error) {
+	command := "GET AREA"
+	if request.blocks {
+		command = "GET BLOCKS"
+	}
+	c := routedClient(s)
+	if c == nil || request.unpaged {
+		return wholeAreaPage(ctx, s, nil, command, table, request, columns)
+	}
+	if err := request.valid("GET AREA"); err != nil {
+		return AreaPage3D{}, err
+	}
+	name, err := c.tableName(command, table)
+	if err != nil {
+		return AreaPage3D{}, err
+	}
+	r := &route{client: c, command: command, table: name}
+	if err := r.resolve(ctx); err != nil {
+		return AreaPage3D{}, annotate(command, err)
+	}
+	var pieces []rangemap.Piece
+	if r.known != nil {
+		// Only the server refuses an invalid area.
+		pieces, _ = r.known.Cover(request.chunkArea(r.shape))
+	}
+	if len(pieces) < 2 {
+		page, err := wholeAreaPage(ctx, s, r, command, table, request, columns)
+		var crossing *CrossRangeError
+		if !errors.As(err, &crossing) {
+			return page, err
+		}
+		// The area lies in several ranges since the map was read.
+		if err := r.resolve(ctx); err != nil || r.known == nil {
+			return AreaPage3D{}, cmp.Or(err, error(crossing))
+		}
+		if pieces, err = r.known.Cover(request.chunkArea(r.shape)); err != nil || len(pieces) < 2 {
+			return AreaPage3D{}, crossing
+		}
+	}
+	return mergeAreaPage(ctx, s, r, pieces, request, columns)
+}
+
+// wholeAreaPage reads an area without pages from all owners, or a page of an
+// area that one of them has.
+func wholeAreaPage(ctx context.Context, s session, r *route, command, table string, request areaPageRequest, columns []string) (AreaPage3D, error) {
+	q := divideRequest(command, table, request)
+	q.route, q.split = r, request.unpaged
+	var result AreaPage3D
+	answers := 0
+	err := ask(ctx, s, q,
+		func(ctx context.Context, s session, part selection[areaPageRequest]) (AreaPage3D, error) {
+			return getOwnedAreaPage(ctx, s, table, part.part, columns)
+		},
+		func(_ selection[areaPageRequest], page AreaPage3D) error {
+			if answers++; answers == 1 {
+				result = page
+				return nil
+			}
+			result.Chunks = append(result.Chunks, page.Chunks...)
+			result.SchemaVersion = min(result.SchemaVersion, page.SchemaVersion)
+			return nil
+		})
+	if err != nil {
+		return AreaPage3D{}, err
+	}
+	if answers > 1 {
+		sortChunks3D(result.Chunks)
+	}
+	return result, nil
+}
+
+// mergeAreaPage makes one page from the pages of several owners.
+func mergeAreaPage(ctx context.Context, s session, r *route, pieces []rangemap.Piece, request areaPageRequest, columns []string) (AreaPage3D, error) {
+	group, _ := r.known.Group(pieces[0].Group)
+	peer, err := r.client.peer(ctx, group)
+	if err != nil {
+		return AreaPage3D{}, err
+	}
+	info, err := peer.areaInfo(ctx)
+	if err != nil {
+		return AreaPage3D{}, annotate(r.command, err)
+	}
+	limits, err := limitsForArea(info, nil)
+	if err != nil {
+		return AreaPage3D{}, err
+	}
+	if request.limit > limits.MaxChunks {
+		return AreaPage3D{}, requestErrorf("GET AREA", "limit exceeds MaxAreaChunks")
+	}
+	rows := cmp.Or(request.limit, limits.MaxChunks)
+	m := &merged[*Chunk]{command: r.command, r: r, s: s, limits: rangemap.Limits{Rows: int(rows), Bytes: int64(limits.MaxBytes)}}
+	if request.after != nil {
+		after := rangemap.Point(*request.after)
+		m.after = &after
+	}
+	var version uint64
+	m.read = func(ctx context.Context, s session, piece rangemap.Piece) (rangemap.Page[*Chunk], error) {
+		var page rangemap.Page[*Chunk]
+		info, err := s.areaInfo(ctx)
+		if err != nil {
+			return page, err
+		}
+		var sizes []int64
+		part := request.inPiece(r.shape, piece.Area)
+		part.sizes = &sizes
+		part.limit = min(rows, uint64(max(1, info.MaxAreaChunks)))
+		read, err := getOwnedAreaPage(ctx, s, r.table, part, columns)
+		if err != nil {
+			return page, err
+		}
+		if version == 0 || read.SchemaVersion < version {
+			version = read.SchemaVersion
+		}
+		for i, chunk := range read.Chunks {
+			page.Rows = append(page.Rows, rangemap.Row[*Chunk]{Point: rangemap.Point{chunk.CX, chunk.CY, chunk.CZ}, Size: sizes[i], Value: chunk.Chunk})
+		}
+		if read.After != nil {
+			page.After = &rangemap.Point{read.After.CX, read.After.CY, read.After.CZ}
+		}
+		return page, nil
+	}
+	page, err := m.page(ctx, pieces)
+	if err != nil {
+		return AreaPage3D{}, annotate(r.command, err)
+	}
+	result := AreaPage3D{SchemaVersion: version, More: page.After != nil, Chunks: make([]AreaChunk3D, len(page.Rows))}
+	for i, row := range page.Rows {
+		result.Chunks[i] = AreaChunk3D{row.Point[0], row.Point[1], row.Point[2], row.Value}
+	}
+	if page.After != nil {
+		after := chunkCoord(*page.After)
+		result.After = &after
+	}
+	return result, nil
+}
+
+func getOwnedAreaPage(ctx context.Context, s session, table string, request areaPageRequest, columns []string) (AreaPage3D, error) {
 	return repeatRead(ctx, s, func(ctx context.Context) (AreaPage3D, error) {
 		return getMemberAreaPage(ctx, s, table, request, columns)
 	})
@@ -1116,9 +1327,15 @@ func getMemberAreaPage(ctx context.Context, s session, table string, request are
 			if after != nil {
 				page.After = &ChunkCoord3D{CX: after[0], CY: after[1], CZ: after[2]}
 			}
+			if request.sizes != nil {
+				*request.sizes = nil
+			}
 			for _, row := range rows {
 				if err := responseControl.checkpoint(); err != nil {
 					return AreaPage3D{}, err
+				}
+				if request.sizes != nil {
+					*request.sizes = append(*request.sizes, int64(len(row.Array[request.dims].Bulk)))
 				}
 				point, _ := areaReplyPoint(Reply{Kind: ReplyArray, Array: row.Array[:request.dims]}, request.dims)
 				chunk, err := decodeAreaChunk(schema, row.Array[request.dims].Bulk, names, request.scale, request.reduction)
@@ -1502,7 +1719,8 @@ type BlockBatchRead struct {
 }
 
 // GetBlockPoints reads up to 1024 points in one statement. Missing blocks
-// have a nil Record, and repeated points keep their original positions.
+// have a nil Record, and repeated points keep their original positions. For a
+// sharded table the client sends one statement to each range.
 func (c *Client) GetBlockPoints(ctx context.Context, table string, points []BlockPoint, opts ReadOptions, columns ...string) (BlockBatchRead, error) {
 	return getBlockPoints(ctx, c, table, points, opts, columns)
 }
@@ -1550,6 +1768,65 @@ func getBlockPoints[P blockPoint](ctx context.Context, s session, table string, 
 	if len(points) == 0 || len(points) > wire.MaxBlockBatchPoints {
 		return BlockBatchRead{}, requestErrorf(command, "expected 1 to %d points", wire.MaxBlockBatchPoints)
 	}
+	// A part of the list is a list of indexes.
+	all := make([]int, len(points))
+	for i := range all {
+		all[i] = i
+	}
+	chunkAt := func(shape tableShape, i int) rangemap.Area { return targetOf(points[i]).area(shape) }
+	q := question[[]int]{command: command, table: table, whole: all, split: true, width: readWidth,
+		areas: func(shape tableShape, part []int) []rangemap.Area {
+			areas := make([]rangemap.Area, len(part))
+			for i, index := range part {
+				areas[i] = chunkAt(shape, index)
+			}
+			return areas
+		},
+		clip: func(shape tableShape, part []int, pieces []rangemap.Piece) []int {
+			chunks := make(map[rangemap.Point]bool, len(pieces))
+			for _, piece := range pieces {
+				chunks[piece.Area.Box.First] = true
+			}
+			return slices.DeleteFunc(slices.Clone(part), func(i int) bool { return !chunks[chunkAt(shape, i).Box.First] })
+		}}
+	var result BlockBatchRead
+	err := ask(ctx, s, q,
+		func(ctx context.Context, s session, part selection[[]int]) (BlockBatchRead, error) {
+			selected := points
+			if len(part.part) != len(points) {
+				selected = make([]P, len(part.part))
+				for i, index := range part.part {
+					selected[i] = points[index]
+				}
+			}
+			return getOwnedBlockPoints(ctx, s, table, selected, opts, columns)
+		},
+		func(part selection[[]int], read BlockBatchRead) error {
+			if result.Blocks == nil {
+				result = BlockBatchRead{make([]BlockRead, len(points)), read.SchemaVersion}
+			}
+			result.SchemaVersion = min(result.SchemaVersion, read.SchemaVersion)
+			for i, index := range part.part {
+				result.Blocks[index] = read.Blocks[i]
+			}
+			return nil
+		})
+	if err != nil {
+		return BlockBatchRead{}, err
+	}
+	return result, nil
+}
+
+func targetOf[P blockPoint](point P) target {
+	if p, ok := any(point).(BlockPoint3D); ok {
+		return targetAt(true, p.X, p.Y, p.Z)
+	}
+	p := any(point).(BlockPoint)
+	return targetAt(true, p.X, p.Y)
+}
+
+func getOwnedBlockPoints[P blockPoint](ctx context.Context, s session, table string, points []P, opts ReadOptions, columns []string) (BlockBatchRead, error) {
+	const command = "GET BLOCKS"
 	name, err := s.tableName(command, table)
 	if err != nil {
 		return BlockBatchRead{}, err
@@ -1718,14 +1995,14 @@ func (p *Pool) GetBlockWithMetadata(ctx context.Context, table string, x, y int6
 
 // GetAreaWithSchema reads an area and the schema version used for its forms.
 func (c *Client) GetAreaWithSchema(ctx context.Context, table string, cx0, cy0, cx1, cy1 int64, columns ...string) (AreaRead, error) {
-	return getAreaWithSchema(ctx, c, table, areaRange(cx0, cy0, cx1, cy1), true, columns)
+	return getAreaWithSchema(ctx, c, table, areaPage2D(cx0, cy0, cx1, cy1, nil, AreaPageOptions{}), true, columns)
 }
 
 // GetAreaWithSchema reads transaction snapshot or private chunks and schema.
 func (tx *Tx) GetAreaWithSchema(ctx context.Context, table string, cx0, cy0, cx1, cy1 int64, columns ...string) (AreaRead, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	return getAreaWithSchema(ctx, tx, table, areaRange(cx0, cy0, cx1, cy1), true, columns)
+	return getAreaWithSchema(ctx, tx, table, areaPage2D(cx0, cy0, cx1, cy1, nil, AreaPageOptions{}), true, columns)
 }
 
 // GetAreaWithSchema runs Client.GetAreaWithSchema on a leased client.
@@ -1752,6 +2029,11 @@ type ScanOptions struct {
 	Columns  []string
 	// Epoch binds a resumed scan to a previously returned table lifetime.
 	Epoch string
+	// Range scans only this range of a sharded table, by its ID in a [RangeMap].
+	// Since and Epoch belong to one range, so there they need it. If the range is
+	// split or moved, the page fails with [ErrRangeEnded]. Without Range the scan
+	// goes over all ranges.
+	Range uint64
 }
 
 // ScanOptions3D selects a three-dimensional page and optional retained changes.
@@ -1765,6 +2047,8 @@ type ScanOptions3D struct {
 	WithData bool
 	Columns  []string
 	Epoch    string
+	// Range has the same semantics as [ScanOptions.Range].
+	Range uint64
 }
 
 // ScannedChunk contains a retained version and optional decoded data.
@@ -1792,10 +2076,14 @@ type ChunkScanPage struct {
 	// After is the last position visited by a scan with Where or Blocks.
 	// Pass it as the next page's After while More is true. For other scans,
 	// continue from the last chunk in Chunks.
-	After                 *ChunkCoord
+	After *ChunkCoord
+	// Epoch, Position and RetainedDeletionFloor are empty in a scan of a sharded
+	// table without [ScanOptions.Range]. Ranges has them for each range that
+	// this page read, also for one without a chunk in it.
 	Epoch                 string
 	Position              *uint64
 	RetainedDeletionFloor uint64
+	Ranges                []ScanRange
 }
 
 // ChunkScanPage3D is a page of retained three-dimensional chunk identities.
@@ -1806,6 +2094,7 @@ type ChunkScanPage3D struct {
 	Epoch                 string
 	Position              *uint64
 	RetainedDeletionFloor uint64
+	Ranges                []ScanRange
 }
 
 // scanPage stores validated entries directly in the caller's result shape.
@@ -1816,6 +2105,7 @@ type scanPage[T any] struct {
 	Epoch                 string
 	Position              *uint64
 	RetainedDeletionFloor uint64
+	Ranges                []ScanRange
 }
 
 // ScanPage3D is a page of populated three-dimensional chunk coordinates.
@@ -1838,7 +2128,7 @@ func scanChunks2D(ctx context.Context, s session, table string, opts ScanOptions
 		return ChunkScanPage{}, err
 	}
 	return ChunkScanPage{More: page.More, After: coord2D(page.After), Epoch: page.Epoch,
-		Position: page.Position, RetainedDeletionFloor: page.RetainedDeletionFloor, Chunks: page.Chunks}, nil
+		Position: page.Position, RetainedDeletionFloor: page.RetainedDeletionFloor, Ranges: page.Ranges, Chunks: page.Chunks}, nil
 }
 
 func scanCoordinates2D(ctx context.Context, c *Client, table string, opts ScanOptions) (scanPage[ChunkCoord], error) {
@@ -1852,7 +2142,7 @@ func scanChunks2DAs[T any](ctx context.Context, s session, table string, opts Sc
 	if opts.After != nil {
 		after = []int64{opts.After.CX, opts.After.CY}
 	}
-	return scanChunksChecked(ctx, s, table, 2, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector, scanDecoded(project))
+	return scanTable(ctx, s, scanRequest{table, 2, opts.Range, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector}, scanDecoded(project))
 }
 
 // ScanChunks3DWithOptions reads a three-dimensional page with retained versions.
@@ -1872,7 +2162,7 @@ func scanChunks3DAs[T any](ctx context.Context, s session, table string, opts Sc
 	if opts.After != nil {
 		after = []int64{opts.After.CX, opts.After.CY, opts.After.CZ}
 	}
-	return scanChunksChecked(ctx, s, table, 3, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector, scanDecoded(project))
+	return scanTable(ctx, s, scanRequest{table, 3, opts.Range, after, opts.Limit, opts.Since, opts.WithData, opts.Columns, opts.Epoch, opts.Where, opts.Selector}, scanDecoded(project))
 }
 
 // ScanChunksWithOptions reads one page from a read-only transaction's
@@ -1922,8 +2212,179 @@ func scanDecoded[T any](project func(ScannedChunk3D) T) scanEntry[T] {
 	}
 }
 
-func scanChunksChecked[T any](ctx context.Context, s session, table string, dims int, after []int64, limit int, since *uint64, data bool, columns []string, expectedEpoch string, where *Condition, selector *ChunkSelector, entry scanEntry[T]) (scanPage[T], error) {
+// scanRequest is one page of a scan in either number of dimensions.
+type scanRequest struct {
+	table    string
+	dims     int
+	rng      uint64
+	after    []int64
+	limit    int
+	since    *uint64
+	data     bool
+	columns  []string
+	epoch    string
+	where    *Condition
+	selector *ChunkSelector
+}
+
+func (r scanRequest) chunks() areaPageRequest {
+	if r.selector == nil {
+		return wholeTable(r.dims)
+	}
+	return r.selector.request()
+}
+
+// scanTable reads a page from the ranges of a table. A table that is not sharded
+// has one owner and no range.
+func scanTable[T any](ctx context.Context, s session, request scanRequest, entry scanEntry[T]) (scanPage[T], error) {
 	const command = "SCAN CHUNKS"
+	scan := func(ctx context.Context, s session, request scanRequest) (scanPage[T], error) {
+		return scanChunksChecked(ctx, s, request, entry)
+	}
+	if request.rng != 0 {
+		page, err := onRange(ctx, s, command, request.table, request.rng, func(ctx context.Context, s session) (scanPage[T], error) { return scan(ctx, s, request) })
+		if err == nil {
+			page.Ranges = []ScanRange{{request.rng, page.Epoch, page.Position, page.RetainedDeletionFloor}}
+		}
+		return page, err
+	}
+	// one reads a page from the owner of one range, or of a whole table.
+	one := func(request scanRequest, r *route) (scanPage[T], error) {
+		q := divideRequest(command, request.table, request.chunks())
+		q.route, q.split = r, false
+		var result scanPage[T]
+		err := ask(ctx, s, q, func(ctx context.Context, s session, part selection[areaPageRequest]) (scanPage[T], error) {
+			if part.rng == 0 {
+				return scan(ctx, s, request)
+			}
+			return scanPart(ctx, s, request, part.rng, scan)
+		}, func(_ selection[areaPageRequest], page scanPage[T]) error {
+			result = page
+			return nil
+		})
+		return result, err
+	}
+	c := routedClient(s)
+	if c == nil || request.chunks().valid(command) != nil {
+		return one(request, nil)
+	}
+	name, err := c.tableName(command, request.table)
+	if err != nil {
+		return scanPage[T]{}, err
+	}
+	r := &route{client: c, command: command, table: name}
+	if err := r.resolve(ctx); err != nil {
+		return scanPage[T]{}, annotate(command, err)
+	}
+	var pieces []rangemap.Piece
+	if r.known != nil {
+		pieces, _ = r.known.Cover(request.chunks().chunkArea(r.shape))
+	}
+	if len(pieces) < 2 {
+		page, err := one(request, r)
+		var crossing *CrossRangeError
+		if !errors.As(err, &crossing) {
+			return page, err
+		}
+		// The table has several ranges since the map was read.
+		if err := r.resolve(ctx); err != nil || r.known == nil {
+			return scanPage[T]{}, cmp.Or(err, error(crossing))
+		}
+		if pieces, err = r.known.Cover(request.chunks().chunkArea(r.shape)); err != nil || len(pieces) < 2 {
+			return scanPage[T]{}, crossing
+		}
+	}
+	return mergeScanPage(ctx, s, r, pieces, request, entry)
+}
+
+var errRangeNumbers = requestErrorf("SCAN CHUNKS", "Since and Epoch of a sharded table belong to one range; set Range, and scan each range of the RangeMap")
+
+// scanPart scans one range for a caller who asked for the whole table, so the
+// numbers of the range do not stand for the table.
+func scanPart[T any](ctx context.Context, s session, request scanRequest, rng uint64, scan func(context.Context, session, scanRequest) (scanPage[T], error)) (scanPage[T], error) {
+	if request.since != nil || request.epoch != "" {
+		return scanPage[T]{}, errRangeNumbers
+	}
+	if request.selector == nil {
+		request.rng = rng
+	}
+	page, err := scan(ctx, s, request)
+	page.Ranges = []ScanRange{{rng, page.Epoch, page.Position, page.RetainedDeletionFloor}}
+	page.Epoch, page.Position, page.RetainedDeletionFloor = "", nil, 0
+	return page, err
+}
+
+func mergeScanPage[T any](ctx context.Context, s session, r *route, pieces []rangemap.Piece, request scanRequest, entry scanEntry[T]) (scanPage[T], error) {
+	group, _ := r.known.Group(pieces[0].Group)
+	peer, err := r.client.peer(ctx, group)
+	if err != nil {
+		return scanPage[T]{}, err
+	}
+	info, err := peer.areaInfo(ctx)
+	if err != nil {
+		return scanPage[T]{}, annotate(r.command, err)
+	}
+	m := &merged[T]{command: r.command, r: r, s: s, limits: rangemap.Limits{Rows: request.limit, Bytes: int64(info.MaxResponseBytes)}}
+	if request.limit == 0 {
+		m.limits.Rows = info.MaxScanLimit
+	}
+	if request.after != nil {
+		after := rangemap.Point{}
+		copy(after[:], request.after)
+		m.after = &after
+	}
+	var result scanPage[T]
+	m.read = func(ctx context.Context, s session, piece rangemap.Piece) (rangemap.Page[T], error) {
+		part := request
+		if part.selector != nil {
+			selector := part.selector.inPiece(r.shape, piece.Area)
+			part.selector = &selector
+		}
+		read, err := scanPart(ctx, s, part, piece.Range, func(ctx context.Context, s session, part scanRequest) (scanPage[rangemap.Row[T]], error) {
+			return scanChunksChecked(ctx, s, part, func(schema *Schema, columns []string, chunk ScannedChunk3D, form []byte) (rangemap.Row[T], error) {
+				value, err := entry(schema, columns, chunk, form)
+				return rangemap.Row[T]{Point: rangemap.Point{chunk.CX, chunk.CY, chunk.CZ}, Size: int64(len(form)), Value: value}, err
+			})
+		})
+		page := rangemap.Page[T]{Rows: read.Chunks}
+		if err != nil {
+			return page, err
+		}
+		switch {
+		case !read.More:
+		case read.After != nil:
+			page.After = &rangemap.Point{read.After.CX, read.After.CY, read.After.CZ}
+		default:
+			page.After = &page.Rows[len(page.Rows)-1].Point
+		}
+		result.Ranges = append(result.Ranges, read.Ranges...)
+		return page, nil
+	}
+	page, err := m.page(ctx, pieces)
+	if err != nil {
+		return scanPage[T]{}, annotate(r.command, err)
+	}
+	result.More = page.After != nil
+	result.Chunks = make([]T, len(page.Rows))
+	for i, row := range page.Rows {
+		result.Chunks[i] = row.Value
+	}
+	if page.After != nil && request.filtered() {
+		after := chunkCoord(*page.After)
+		result.After = &after
+	}
+	return result, nil
+}
+
+// filtered reports a scan whose pages name the last position that they visited.
+func (r scanRequest) filtered() bool {
+	return r.where != nil || r.selector != nil && (r.selector.Blocks != nil || r.selector.Blocks3D != nil)
+}
+
+func scanChunksChecked[T any](ctx context.Context, s session, request scanRequest, entry scanEntry[T]) (scanPage[T], error) {
+	const command = "SCAN CHUNKS"
+	table, dims, after, limit, since := request.table, request.dims, request.after, request.limit, request.since
+	data, columns, expectedEpoch, where, selector := request.data, request.columns, request.epoch, request.where, request.selector
 	name, err := s.tableName(command, table)
 	if err != nil {
 		return scanPage[T]{}, err
@@ -1939,7 +2400,7 @@ func scanChunksChecked[T any](ctx context.Context, s session, table string, dims
 		return scanPage[T]{}, err
 	}
 	var selection string
-	filtered := where != nil
+	filtered := request.filtered()
 	if selector != nil {
 		if selector.Chunk != nil || selector.Chunk3D != nil || selector.dims() != dims {
 			return scanPage[T]{}, requestErrorf(command, "select an area, ball or block range with the scan's dimensionality")
@@ -1951,8 +2412,10 @@ func scanChunksChecked[T any](ctx context.Context, s session, table string, dims
 		if err := selector.supported(ctx, s, command); err != nil {
 			return scanPage[T]{}, err
 		}
-		filtered = filtered || selector.Blocks != nil || selector.Blocks3D != nil
 		selection = " " + selection
+	}
+	if request.rng != 0 {
+		selection = " RANGE " + strconv.FormatUint(request.rng, 10) + selection
 	}
 	if filtered && since != nil && !data {
 		return scanPage[T]{}, requestErrorf(command, "WHERE or BLOCKS with SINCE needs WITH DATA")
@@ -2162,8 +2625,12 @@ func (p *Pool) ScanChunks3D(ctx context.Context, table string, after *ChunkCoord
 func allChunks3D(ctx context.Context, table string, limit int, scan func(context.Context, string, ScanOptions3D) (ChunkScanPage3D, error)) iter.Seq2[ChunkCoord3D, error] {
 	return func(yield func(ChunkCoord3D, error) bool) {
 		options := ScanOptions3D{Limit: limit}
+		epochs := make(rangeEpochs)
 		for {
 			page, err := scan(ctx, table, options)
+			if err == nil {
+				err = epochs.check(page.Ranges)
+			}
 			if err != nil {
 				yield(ChunkCoord3D{}, err)
 				return
@@ -2230,7 +2697,8 @@ const (
 )
 
 // AggregateFunction is one function of an AGGREGATE statement. Column is
-// empty for COUNT(*) and names an integer or float block column otherwise.
+// empty for COUNT(*) and names a block column otherwise, which has an integer
+// or float type for every function but COUNT.
 type AggregateFunction struct {
 	Op     AggregateOp
 	Column string
@@ -2238,6 +2706,9 @@ type AggregateFunction struct {
 
 // CountAll counts the present blocks: COUNT(*).
 func CountAll() AggregateFunction { return AggregateFunction{Op: AggregateCount} }
+
+// CountOf counts the present blocks whose value in column is not NULL.
+func CountOf(column string) AggregateFunction { return AggregateFunction{AggregateCount, column} }
 
 // SumOf sums column, skipping NULL values.
 func SumOf(column string) AggregateFunction { return AggregateFunction{AggregateSum, column} }
@@ -2253,7 +2724,7 @@ func AvgOf(column string) AggregateFunction { return AggregateFunction{Aggregate
 
 // Name returns the lowercase result name the server uses, such as "count(*)" or "sum(height)".
 func (f AggregateFunction) Name() string {
-	if f.Op == AggregateCount {
+	if f.Op == AggregateCount && f.Column == "" {
 		return "count(*)"
 	}
 	return strings.ToLower(string(f.Op)) + "(" + f.Column + ")"
@@ -2395,12 +2866,11 @@ func aggregateStatement(table string, selector ChunkSelector, functions []Aggreg
 	parts := make([]string, len(functions))
 	for i, f := range functions {
 		switch f.Op {
-		case AggregateCount:
-			if f.Column != "" {
-				return "", requestErrorf(command, "COUNT takes no column")
+		case AggregateCount, AggregateSum, AggregateMin, AggregateMax, AggregateAvg:
+			if f.Op == AggregateCount && f.Column == "" {
+				parts[i] = "COUNT(*)"
+				continue
 			}
-			parts[i] = "COUNT(*)"
-		case AggregateSum, AggregateMin, AggregateMax, AggregateAvg:
 			if err := checkNames(command, "column", f.Column); err != nil {
 				return "", err
 			}
@@ -2500,6 +2970,10 @@ func (s ChunkSelector) dims() int {
 
 // Aggregate counts and summarizes the present blocks of the selected chunks
 // with AGGREGATE. Each function appears at most once; it requires READ.
+//
+// Over several ranges of a sharded table the client combines the results of
+// their servers. There is no common snapshot of them, and the last digits of a
+// float sum can differ from those of one server.
 func (c *Client) Aggregate(ctx context.Context, table string, selector ChunkSelector, functions ...AggregateFunction) (AggregateResult, error) {
 	return c.AggregateWhere(ctx, table, selector, nil, functions...)
 }
@@ -2511,11 +2985,69 @@ func (c *Client) AggregateWhere(ctx context.Context, table string, selector Chun
 }
 
 func aggregateSummary(ctx context.Context, s session, table string, selector ChunkSelector, where *Condition, functions []AggregateFunction) (AggregateResult, error) {
-	reply, err := aggregate(ctx, s, table, selector, functions, where, false)
+	const command = "AGGREGATE"
+	// An average does not combine, but its sum and its count do.
+	var parts []AggregateFunction
+	for _, f := range functions {
+		wanted := []AggregateFunction{f}
+		if f.Op == AggregateAvg {
+			wanted = []AggregateFunction{SumOf(f.Column), CountOf(f.Column)}
+		}
+		for _, part := range wanted {
+			if !slices.Contains(parts, part) {
+				parts = append(parts, part)
+			}
+		}
+	}
+	var whole *AggregateResult
+	totals := make(map[AggregateFunction]any)
+	err := ask(ctx, s, divideSelector(command, table, selector),
+		func(ctx context.Context, s session, part selection[ChunkSelector]) (AggregateResult, error) {
+			asked := functions
+			if part.divided {
+				asked = parts
+			}
+			reply, err := aggregate(ctx, s, table, part.part, asked, where, false)
+			if err != nil {
+				return AggregateResult{}, err
+			}
+			return parseAggregate(reply, asked)
+		},
+		func(part selection[ChunkSelector], result AggregateResult) error {
+			if !part.divided {
+				whole = &result
+				return nil
+			}
+			for i, f := range parts {
+				value := result.Values[i]
+				if known, ok := totals[f]; ok {
+					var err error
+					if value, err = combineAggregates(f, known, value); err != nil {
+						return err
+					}
+				}
+				totals[f] = value
+			}
+			return nil
+		})
 	if err != nil {
 		return AggregateResult{}, err
 	}
-	return parseAggregate(reply, functions)
+	if whole != nil {
+		return *whole, nil
+	}
+	result := AggregateResult{Names: make([]string, len(functions)), Values: make([]any, len(functions))}
+	for i, f := range functions {
+		result.Names[i], result.Values[i] = f.Name(), totals[f]
+		if f.Op == AggregateAvg {
+			value, err := rangemap.Average(totals[SumOf(f.Column)], totals[CountOf(f.Column)])
+			if err != nil {
+				return AggregateResult{}, protocolErrorf(command, "%s of different ranges: %s", f.Name(), err)
+			}
+			result.Values[i] = value
+		}
+	}
+	return result, nil
 }
 
 // AggregateByChunk runs AGGREGATE ... BY CHUNK: one row for each selected
@@ -2531,11 +3063,33 @@ func (c *Client) AggregateByChunkWhere(ctx context.Context, table string, select
 }
 
 func aggregateChunks(ctx context.Context, s session, table string, selector ChunkSelector, where *Condition, functions []AggregateFunction) ([]AggregateRow, error) {
-	reply, err := aggregate(ctx, s, table, selector, functions, where, true)
+	var rows []AggregateRow
+	answers := 0
+	err := ask(ctx, s, divideSelector("AGGREGATE", table, selector),
+		func(ctx context.Context, s session, part selection[ChunkSelector]) ([]AggregateRow, error) {
+			reply, err := aggregate(ctx, s, table, part.part, functions, where, true)
+			if err != nil {
+				return nil, err
+			}
+			return parseAggregateRows(reply, selector.dims(), len(functions))
+		},
+		func(_ selection[ChunkSelector], part []AggregateRow) error {
+			if answers++; answers == 1 {
+				rows = part
+			} else {
+				rows = append(rows, part...)
+			}
+			return nil
+		})
 	if err != nil {
 		return nil, err
 	}
-	return parseAggregateRows(reply, selector.dims(), len(functions))
+	if answers > 1 {
+		slices.SortFunc(rows, func(a, b AggregateRow) int {
+			return comparePoints(ChunkCoord3D{a.CX, a.CY, a.CZ}, ChunkCoord3D{b.CX, b.CY, b.CZ})
+		})
+	}
+	return rows, nil
 }
 
 // Aggregate summarizes a transaction's snapshot and its own staged writes.
@@ -2644,6 +3198,11 @@ type BlockLookupOptions struct {
 	// Dims is the expected number of coordinate fields, 2 or 3. Zero checks
 	// the minimum prefix common to both dimensions.
 	Dims int
+	// Range searches only this range of a sharded table, by its ID in a
+	// [RangeMap]. Without it a lookup reads one range after another, and After
+	// goes on in the next one. If the range of After was split or moved, the page
+	// fails with [ErrRangeEnded]: start the lookup again.
+	Range uint64
 }
 
 // BlockLookupPage holds one page from [Client.GetBlocksWhereRaw]. Each row
@@ -2678,13 +3237,19 @@ func (p *Pool) GetBlocksWhere(ctx context.Context, table string, where *Conditio
 }
 
 func getBlocksWhere(ctx context.Context, s session, table string, where *Condition, opts BlockLookupOptions, columns []string) (BlockLookupPage, error) {
-	const command = "GET BLOCKS"
 	if where == nil {
-		return BlockLookupPage{}, requestErrorf(command, "a WHERE condition is required")
+		return BlockLookupPage{}, requestErrorf("GET BLOCKS", "a WHERE condition is required")
 	}
 	if len(where.Args) == 0 {
 		return getBlocksWhereRaw(ctx, s, table, where.Text, nil, opts, columns)
 	}
+	return lookupBlocks(ctx, s, table, opts, func(ctx context.Context, s session, opts BlockLookupOptions) (BlockLookupPage, error) {
+		return getTypedBlocksWhere(ctx, s, table, where, opts, columns)
+	})
+}
+
+func getTypedBlocksWhere(ctx context.Context, s session, table string, where *Condition, opts BlockLookupOptions, columns []string) (BlockLookupPage, error) {
+	const command = "GET BLOCKS"
 	name, err := s.tableName(command, table)
 	if err != nil {
 		return BlockLookupPage{}, err
@@ -2694,7 +3259,7 @@ func getBlocksWhere(ctx context.Context, s session, table string, where *Conditi
 		if err != nil {
 			return BlockLookupPage{}, err
 		}
-		page, err := getBlocksWhereRaw(ctx, s, name, where.Text, params, opts, columns)
+		page, err := getOwnedBlocksWhere(ctx, s, name, where.Text, params, opts, columns)
 		if isStaleInvalidArgument(err) {
 			return BlockLookupPage{}, &staleSchemaError{err: err}
 		}
@@ -2730,6 +3295,94 @@ func (p *Pool) GetBlocksWhereRaw(ctx context.Context, table, where string, param
 }
 
 func getBlocksWhereRaw(ctx context.Context, s session, table, where string, params [][]byte, opts BlockLookupOptions, columns []string) (BlockLookupPage, error) {
+	return lookupBlocks(ctx, s, table, opts, func(ctx context.Context, s session, opts BlockLookupOptions) (BlockLookupPage, error) {
+		return getOwnedBlocksWhere(ctx, s, table, where, params, opts, columns)
+	})
+}
+
+// lookupBlocks reads a page of a lookup from one range of a sharded table after
+// another. Rows of different ranges have no order among them.
+func lookupBlocks(ctx context.Context, s session, table string, opts BlockLookupOptions, read func(ctx context.Context, s session, opts BlockLookupOptions) (BlockLookupPage, error)) (BlockLookupPage, error) {
+	const command = "GET BLOCKS"
+	if opts.Range != 0 {
+		return onRange(ctx, s, command, table, opts.Range, func(ctx context.Context, s session) (BlockLookupPage, error) { return read(ctx, s, opts) })
+	}
+	c := routedClient(s)
+	if tx, ok := connectedSession(s).(*Tx); ok && tx.scope != nil {
+		// A transaction sees one range, so the table must not have another one.
+		q := question[struct{}]{command: command, table: table, areas: func(shape tableShape, _ struct{}) []rangemap.Area {
+			return []rangemap.Area{wholeTable(shape.dims).chunkArea(shape)}
+		}}
+		var page BlockLookupPage
+		err := askInTransaction(ctx, tx, &q, func(part selection[struct{}]) error {
+			opts.Range = part.rng
+			var err error
+			page, err = read(ctx, s, opts)
+			return err
+		})
+		return page, err
+	}
+	if c == nil {
+		return read(ctx, s, opts)
+	}
+	name, err := c.tableName(command, table)
+	if err != nil {
+		return BlockLookupPage{}, err
+	}
+	r := &route{client: c, command: command, table: name}
+	for {
+		if err := r.resolve(ctx); err != nil {
+			return BlockLookupPage{}, annotate(command, err)
+		}
+		if r.known == nil {
+			page, err := read(ctx, s, opts)
+			if !r.learn(ctx, refusal{err: err}) {
+				return page, err
+			}
+			continue
+		}
+		parts := r.known.Parts()
+		cursor, at := lookupCursor{}, 0
+		if opts.After != "" {
+			var ok bool
+			if cursor, ok = parseLookupCursor(opts.After); !ok {
+				return BlockLookupPage{}, requestErrorf(command, "After is no cursor of a lookup over all ranges of table %s", name)
+			}
+			// The ranges keep their order when one of them is divided, so the lookup
+			// goes on at the lowest chunk of a range that it has not begun.
+			present := r.known.Find(cursor.first)
+			at = slices.IndexFunc(parts, func(p rangemap.Part) bool { return p.Range == present.Range })
+			if cursor.after != "" && present.Range != cursor.rng {
+				return BlockLookupPage{}, rangeEndedf(command, "range %d of the cursor was split or moved; start the lookup again", cursor.rng)
+			}
+		}
+		part := parts[at]
+		group, _ := r.known.Group(part.Group)
+		peer, err := c.peer(ctx, group)
+		if err != nil {
+			return BlockLookupPage{}, err
+		}
+		inner := opts
+		inner.Range, inner.After = part.Range, cursor.after
+		page, err := read(ctx, onClient(s, peer), inner)
+		if err != nil {
+			if r.learn(ctx, refusal{err, part.Range}) {
+				continue
+			}
+			return page, err
+		}
+		switch {
+		case page.More:
+			page.After = lookupCursor{part.Range, part.Box.First, page.After}.String()
+		case at+1 < len(parts):
+			next := parts[at+1]
+			page.More, page.After = true, lookupCursor{next.Range, next.Box.First, ""}.String()
+		}
+		return page, nil
+	}
+}
+
+func getOwnedBlocksWhere(ctx context.Context, s session, table, where string, params [][]byte, opts BlockLookupOptions, columns []string) (BlockLookupPage, error) {
 	return repeatRead(ctx, s, func(ctx context.Context) (BlockLookupPage, error) {
 		return getMemberBlocksWhere(ctx, s, table, where, params, opts, columns)
 	})
@@ -2760,7 +3413,11 @@ func getMemberBlocksWhere(ctx context.Context, s session, table, where string, p
 	if limit < 0 || limit > maxBlockLookupRows {
 		return BlockLookupPage{}, requestErrorf(command, "limit must be between 1 and %d or zero for the default", maxBlockLookupRows)
 	}
-	statement := command + " FROM " + name + condition + columnsClause(columns)
+	statement := command + " FROM " + name
+	if opts.Range != 0 {
+		statement += " RANGE " + strconv.FormatUint(opts.Range, 10)
+	}
+	statement += condition + columnsClause(columns)
 	if limit != 0 {
 		statement += " LIMIT " + strconv.Itoa(limit)
 	} else {

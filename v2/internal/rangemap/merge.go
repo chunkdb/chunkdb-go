@@ -71,10 +71,35 @@ func NewMerge[T any](areas []Area, after *Point, limits Limits) (*Merge[T], erro
 		}
 		m.order[i] = i
 	}
-	slices.SortStableFunc(m.order, func(a, b int) int {
-		return areastate.ComparePoints(areas[a].Box.First, areas[b].Box.First)
-	})
+	m.sort()
 	return m, nil
+}
+
+func (m *Merge[T]) sort() {
+	slices.SortStableFunc(m.order, func(a, b int) int {
+		return areastate.ComparePoints(m.areas[a].Box.First, m.areas[b].Box.First)
+	})
+}
+
+// Divide puts the parts of an area in its place, because its owner refused the
+// request. The parts follow the known areas in the numbers that Next returns.
+func (m *Merge[T]) Divide(i int, parts []Area) error {
+	if i < 0 || i >= len(m.areas) || m.state[i] != asked {
+		return errors.New("a merged page did not ask for this area")
+	}
+	for _, part := range parts {
+		if err := part.check(); err != nil {
+			return err
+		}
+	}
+	m.state[i] = added
+	for j := range parts {
+		m.order = append(m.order, len(m.areas)+j)
+	}
+	m.areas = slices.Concat(m.areas, parts)
+	m.state = append(m.state, make([]progress, len(parts))...)
+	m.sort()
+	return nil
 }
 
 // open reports whether the area can have a row of this page.

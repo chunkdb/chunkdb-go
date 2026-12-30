@@ -61,6 +61,7 @@ type writeOptions struct {
 	tag              []byte
 	id               []byte
 	idRetries        int
+	allowSplit       bool
 }
 
 // clause carries the parts that every write form sends after its condition.
@@ -154,6 +155,12 @@ func (c *Client) SetBlock(ctx context.Context, table string, x, y int64, values 
 // setBlock sends SET BLOCK with the clause after the assignments, and returns
 // its reply.
 func setBlock(ctx context.Context, s session, table string, x, y int64, values Record, clause blockClause, z ...int64) (Reply, error) {
+	return onOwner(ctx, s, "SET BLOCK", table, true, targetAt(true, x, y, z...), func(ctx context.Context, s session) (Reply, error) {
+		return setOwnedBlock(ctx, s, table, x, y, values, clause, z)
+	})
+}
+
+func setOwnedBlock(ctx context.Context, s session, table string, x, y int64, values Record, clause blockClause, z []int64) (Reply, error) {
 	const command = "SET BLOCK"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -243,6 +250,12 @@ func (c *Client) DeleteBlock(ctx context.Context, table string, x, y int64, opts
 }
 
 func deleteBlock(ctx context.Context, s session, table string, x, y int64, clause blockClause, z ...int64) (Reply, error) {
+	return onOwner(ctx, s, "DELETE BLOCK", table, true, targetAt(true, x, y, z...), func(ctx context.Context, s session) (Reply, error) {
+		return deleteOwnedBlock(ctx, s, table, x, y, clause, z)
+	})
+}
+
+func deleteOwnedBlock(ctx context.Context, s session, table string, x, y int64, clause blockClause, z []int64) (Reply, error) {
 	const command = "DELETE BLOCK"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -654,6 +667,8 @@ type txOptions struct {
 	tag       []byte
 	id        []byte
 	idRetries int
+	// route follows the ranges over the attempts of the transaction.
+	route *route
 }
 
 // TxReadOnly runs the transaction as BEGIN READ ONLY. It reads a common
@@ -686,6 +701,11 @@ func TxRetries(n int) TxOption {
 // Transaction holds the connection until it ends; other requests on that Client wait.
 // Use only [Tx] methods inside fn; calling the originating Client can wait until its context expires.
 // Use [Pool] to keep other work running.
+//
+// A transaction uses one range of the sharded tables, or only tables that are
+// not sharded. Its first statement on a chunk decides which one, and another
+// range gives a [*CrossRangeError]. If the range moves before COMMIT, nothing is
+// written and fn runs again at the new place, like after another conflict.
 func (c *Client) Transaction(ctx context.Context, fn func(tx *Tx) error, opts ...TxOption) (uint64, error) {
 	result, err := c.TransactionWithResult(ctx, fn, opts...)
 	return result.Version, err
@@ -741,40 +761,47 @@ func (c *Client) begin(ctx context.Context, options txOptions) (*conn, error) {
 
 // runTransaction runs fn once, from BEGIN to COMMIT or ROLLBACK. A returned
 // [*ConflictError] means the transaction ended with CONFLICT and may run again.
-// The boolean reports that the error is the answer to COMMIT.
-func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, options txOptions) (CommitResult, bool, error) {
+// In a cluster BEGIN waits for the first statement, which decides the group.
+// The transaction is returned after its end, to look up its result.
+func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, options txOptions) (CommitResult, *Tx, error) {
 	none := CommitResult{}
-	opening := ctx
-	if !options.readOnly {
-		opening = withRoute(ctx, ReadLeader)
+	tx := &Tx{home: c, client: c, options: options, tables: make(map[string]bool)}
+	greeted, member := false, false
+	if c.cluster != nil {
+		greeted, member = c.cluster.known()
 	}
-	established, err := repeatRead(opening, c, func(ctx context.Context) (*conn, error) { return c.begin(ctx, options) })
-	if err != nil {
-		return none, false, err
+	if !member {
+		if err := tx.enter(ctx, c); err != nil {
+			return none, tx, err
+		}
+		if c.cluster != nil && !greeted {
+			_, member = c.cluster.known()
+		}
 	}
-
-	// Until COMMIT a lost reply leaves nothing applied: the server rolls the
-	// transaction back when the connection closes.
-	established.inTransaction.Store(true)
-	defer established.inTransaction.Store(false)
-	tx := &Tx{client: c, conn: established, tables: make(map[string]bool)}
-	if options.id != nil {
-		tx.schemas = make(map[string]*Schema)
+	if member {
+		tx.scope = &txScope{r: options.route}
 	}
-	err = tx.run(fn)
+	defer tx.free()
+	err := tx.run(fn)
 	var conflict *ConflictError
 	switch {
 	case tx.conflict != nil && (err == nil || errors.As(err, &conflict)):
 		// A statement's CONFLICT ended the transaction, which stays on the
 		// connection until ROLLBACK.
 		tx.rollback(ctx)
-		return none, false, tx.conflict
+		return none, tx, tx.conflict
 	case err != nil:
 		tx.rollback(ctx)
-		return none, false, err
+		return none, tx, err
 	}
+	if tx.conn == nil {
+		if err := tx.enter(ctx, c); err != nil {
+			return none, tx, err
+		}
+	}
+	tx.committing = true
 	result, err := tx.commit(ctx)
-	return result, true, err
+	return result, tx, err
 }
 
 // Tx is a transaction passed to [Client.Transaction] or [Pool.Transaction].
@@ -793,11 +820,22 @@ func (c *Client) runTransaction(ctx context.Context, fn func(tx *Tx) error, opti
 // A Tx supports concurrent use; its statements run one at a time.
 // Stop using it when fn returns.
 type Tx struct {
-	client *Client
+	// home is the client that runs the transaction, and client the one for the
+	// group that it runs in.
+	home, client *Client
+	options      txOptions
 	// conn is the connection BEGIN was sent on. Every statement goes to it
 	// and never to a reconnected one, where it would run outside the
 	// transaction; after the connection fails, they fail with its error.
+	// In a cluster it is nil until the first statement.
 	conn *conn
+	// release ends the hold on the connection.
+	release func()
+	// scope is the range of the transaction, or nil if the server is in no
+	// cluster.
+	scope *txScope
+	// committing is set before COMMIT is sent.
+	committing bool
 
 	// mu is held for the whole of each method, so a statement and the
 	// transaction state it changes are never interleaved with another.
@@ -825,7 +863,7 @@ func (tx *Tx) run(fn func(tx *Tx) error) (err error) {
 		tx.mu.Lock()
 		tx.done = true
 		tx.mu.Unlock()
-		if !returned {
+		if !returned && tx.conn != nil {
 			_ = tx.conn.shutdown(connectionErrorf("", nil, "the transaction function did not return"))
 		}
 	}()
@@ -844,6 +882,9 @@ func (tx *Tx) ended(err error) {
 	if conflict.Reason == ConflictTableChanged {
 		for table := range tx.tables {
 			tx.client.forgetSchema(table)
+			if tx.scope != nil {
+				tx.home.cluster.forget(table)
+			}
 		}
 	}
 }
@@ -859,6 +900,9 @@ func (tx *Tx) tableName(command, table string) (string, error) {
 // schemaOf returns the cached schema of table, or fetches it with DESCRIBE on
 // the transaction's connection.
 func (tx *Tx) schemaOf(ctx context.Context, table string) (*Schema, bool, error) {
+	if err := tx.ready(ctx); err != nil {
+		return nil, true, err
+	}
 	if tx.schemas != nil {
 		if schema := tx.schemas[table]; schema != nil {
 			return schema, false, nil
@@ -910,7 +954,7 @@ func (tx *Tx) commit(ctx context.Context) (CommitResult, error) {
 // the connection, which rolls the transaction back, so no later request of
 // the client runs inside it.
 func (tx *Tx) rollback(ctx context.Context) {
-	if tx.conn.terminalError() != nil {
+	if tx.conn == nil || tx.conn.terminalError() != nil {
 		return
 	}
 	reply, err := tx.client.execOn(ctx, tx.conn, "ROLLBACK", "ROLLBACK", nil)
@@ -1027,7 +1071,7 @@ func (tx *Tx) SetChunkRawWithOptions(ctx context.Context, table string, cx, cy i
 func (tx *Tx) GetArea(ctx context.Context, table string, cx0, cy0, cx1, cy1 int64, columns ...string) ([]AreaChunk, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	return getArea(ctx, tx, table, areaRange(cx0, cy0, cx1, cy1), columns)
+	return getArea(ctx, tx, table, areaPage2D(cx0, cy0, cx1, cy1, nil, AreaPageOptions{}), columns)
 }
 
 // GetAreaAround reads an area like [Client.GetAreaAround], as of the
@@ -1137,7 +1181,7 @@ func (tx *Tx) SetChunkRaw3DWithOptions(ctx context.Context, table string, x, y, 
 func (tx *Tx) GetArea3D(ctx context.Context, table string, x0, y0, z0, x1, y1, z1 int64, columns ...string) ([]AreaChunk3D, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	result, err := getArea3D(ctx, tx, table, areaRange3D(x0, y0, z0, x1, y1, z1), false, columns)
+	result, err := getArea3D(ctx, tx, table, areaPage3D(x0, y0, z0, x1, y1, z1, nil, AreaPageOptions3D{}), false, columns)
 	return result.Chunks, err
 }
 
@@ -1145,7 +1189,7 @@ func (tx *Tx) GetArea3D(ctx context.Context, table string, x0, y0, z0, x1, y1, z
 func (tx *Tx) GetArea3DWithSchema(ctx context.Context, table string, x0, y0, z0, x1, y1, z1 int64, columns ...string) (AreaRead3D, error) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	return getArea3D(ctx, tx, table, areaRange3D(x0, y0, z0, x1, y1, z1), true, columns)
+	return getArea3D(ctx, tx, table, areaPage3D(x0, y0, z0, x1, y1, z1, nil, AreaPageOptions3D{}), true, columns)
 }
 
 // GetAreaAround3D reads a ball of chunk coordinates from the snapshot.
@@ -1186,6 +1230,9 @@ func validateTag(command string, tag []byte) error {
 }
 
 func validateWriteMetadata(command string, options writeOptions) error {
+	if options.allowSplit {
+		return requestErrorf(command, "AllowSplit belongs to SetChunks")
+	}
 	if err := validatePublish(command, options.publish); err != nil {
 		return err
 	}

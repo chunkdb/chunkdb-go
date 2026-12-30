@@ -71,6 +71,10 @@ var (
 	ErrPermissionDenied = errors.New("chunkdb: permission denied")
 	// ErrConflict matches CONFLICT: a failed transaction ([*ConflictError]).
 	ErrConflict = errors.New("chunkdb: transaction conflict")
+	// ErrRangeEnded matches a read of a range that the caller named, or whose
+	// cursor it passed, after the range was split or moved. Read the ranges of the
+	// table again with [Client.RangeMap].
+	ErrRangeEnded = errors.New("chunkdb: the range has ended")
 )
 
 // Server error codes, as reported in [Error.ServerCode].
@@ -290,6 +294,30 @@ const (
 	// ReasonTransferFailed: no other member took over, and the old leader
 	// leads, possibly in a later term.
 	ReasonTransferFailed = "transfer_failed"
+	// ReasonRangeMoved: the range was divided or went to another group. A client
+	// with [Options.Group] follows it.
+	ReasonRangeMoved = "range_moved"
+	// ReasonRangeNotHere: this group does not have the range, or not yet.
+	ReasonRangeNotHere = "range_not_here"
+	// ReasonCrossRange: the chunks lie in several ranges. See [CrossRangeError].
+	ReasonCrossRange = "cross_range"
+	// ReasonRangeRequired: a statement on a sharded table without coordinates has
+	// to name a range.
+	ReasonRangeRequired = "range_required"
+	// ReasonRangeFrozen: a write met a range that is being handed over. Nothing
+	// was written. Send it again.
+	ReasonRangeFrozen = "range_frozen"
+	// ReasonRangeBusy: a statement on a whole sharded table met a split or a move
+	// of one of its ranges. Repeat it after the end of that change.
+	ReasonRangeBusy = "range_busy"
+	// ReasonNotMapGroup: another group of the cluster has the range maps.
+	ReasonNotMapGroup = "not_map_group"
+	// ReasonDefinitionRequired: the cluster has several groups, and the statement
+	// does not name the definition that it changes.
+	ReasonDefinitionRequired = "definition_required"
+	// ReasonOtherDefinition: the table has another definition in this group than
+	// the statement names.
+	ReasonOtherDefinition = "other_definition"
 )
 
 // Stages in [ErrorMetadata.Stage] of OUTCOME_UNKNOWN from a replication group.
@@ -367,6 +395,8 @@ func (e *Error) Is(target error) bool {
 		return e.ServerCode == CodePermissionDenied
 	case ErrConflict:
 		return e.ServerCode == CodeConflict
+	case ErrRangeEnded:
+		return e.ServerCode == CodeInvalidArgument && e.Metadata.Reason == ReasonRangeMoved
 	}
 	return false
 }
@@ -461,6 +491,10 @@ const (
 	// ConflictTableChanged: a table was absent at capture or changed identity
 	// or schema during the transaction.
 	ConflictTableChanged = "table_changed"
+	// ConflictRangeMoved: the range of the transaction went to another group.
+	ConflictRangeMoved = "range_moved"
+	// ConflictRangeFrozen: the range of the transaction is being handed over.
+	ConflictRangeFrozen = "range_frozen"
 )
 
 // ConflictError is returned when the server ends a transaction with
@@ -473,11 +507,16 @@ const (
 // [ErrServer].
 type ConflictError struct {
 	// Reason is why the transaction ended: [ConflictChunkChanged],
-	// [ConflictDuration], [ConflictHistoryLimit], [ConflictSnapshotBusy] or
-	// [ConflictTableChanged]. It is empty if the reply omits the reason key.
+	// [ConflictDuration], [ConflictHistoryLimit], [ConflictSnapshotBusy],
+	// [ConflictTableChanged], [ConflictRangeMoved] or [ConflictRangeFrozen]. It
+	// is empty if the reply omits the reason key.
 	Reason string
-	Err    *Error
+	// Err is the reply. For a range that ended before COMMIT it is the refusal
+	// of a statement, which has another code.
+	Err *Error
 }
+
+func (e *ConflictError) Is(target error) bool { return target == ErrConflict }
 
 func (e *ConflictError) Error() string {
 	return fmt.Sprintf("chunkdb: %s: transaction conflict, %s", e.Err.Command, e.Err.ServerMessage)

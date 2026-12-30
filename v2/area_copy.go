@@ -3,6 +3,9 @@ package chunkdb
 import (
 	"context"
 	"errors"
+	"math/big"
+
+	"github.com/chunkdb/chunkdb-go/v2/internal/rangemap"
 )
 
 const featureAreaCopy = "area_copy"
@@ -23,6 +26,9 @@ type AreaCopyOptions struct {
 	// Tag attaches a write tag. An empty non-nil slice sends an explicit empty
 	// tag, and nil keeps the session's default_tag.
 	Tag []byte
+	// AllowSplit permits one commit for each range, as
+	// [AreaWriteOptions.AllowSplit] does. Each block has to stay in its range.
+	AllowSplit bool
 }
 
 // CopyArea places the selected blocks of source at another position of
@@ -42,6 +48,10 @@ type AreaCopyOptions struct {
 // meanwhile the call returns a [*ConflictError] and changes nothing. The
 // statement takes no ID: to repeat it safely after a lost reply, run
 // [Tx.CopyArea] in a transaction with [TxID].
+//
+// In sharded tables the selected and the target chunks have to lie in one
+// range, and both tables have to use one range map. Otherwise the call returns
+// a [*CrossRangeError].
 func (c *Client) CopyArea(ctx context.Context, source, target string, selector ChunkSelector, at BlockPoint3D, opts AreaCopyOptions) (AreaWriteResult, error) {
 	return copyArea(ctx, c, "COPY", source, target, selector, at, opts)
 }
@@ -88,8 +98,113 @@ func (p *Pool) MoveArea(ctx context.Context, table string, selector ChunkSelecto
 	})
 }
 
+// areaCopy is a selection and the block of the target for its lowest corner.
+type areaCopy struct {
+	selector ChunkSelector
+	at       BlockPoint3D
+}
+
+// inPiece keeps the place of each block. The corner of a ball stays that of the
+// whole ball.
+func (c areaCopy) inPiece(shape tableShape, piece rangemap.Area) areaCopy {
+	part := areaCopy{c.selector.inPiece(shape, piece), c.at}
+	whole, divided := c.selector.request(), part.selector.request()
+	if whole.radius != nil {
+		return part
+	}
+	var moved rangemap.Point
+	for axis := range whole.dims {
+		moved[axis] = divided.first[axis] - whole.first[axis]
+		if !whole.blocks {
+			moved[axis] *= shape.sides[axis]
+		}
+	}
+	part.at.X, part.at.Y, part.at.Z = c.at.X+moved[0], c.at.Y+moved[1], c.at.Z+moved[2]
+	return part
+}
+
+// checkSplitCopy refuses a copy that cannot be split, before a part of it is
+// committed: a block would go to another range.
+func checkSplitCopy(ctx context.Context, c *Client, command, source, target string, whole areaCopy) error {
+	from, to := &route{client: c, command: command, table: source}, &route{client: c, command: command, table: target}
+	for _, r := range []*route{from, to} {
+		name, err := c.tableName(command, r.table)
+		if err != nil {
+			return err
+		}
+		r.table = name
+		if err := r.resolve(ctx); err != nil {
+			return annotate(command, err)
+		}
+	}
+	if from.known == nil {
+		return nil // The server decides.
+	}
+	if to.known == nil || to.known.Name != from.known.Name {
+		return &CrossRangeError{Command: command, Table: to.table}
+	}
+	request := whole.selector.request()
+	pieces, err := from.known.Cover(request.chunkArea(from.shape))
+	if err != nil || len(pieces) < 2 {
+		return nil
+	}
+	at := rangemap.Point{whole.at.X, whole.at.Y, whole.at.Z}
+	for _, piece := range pieces {
+		part := request.inPiece(from.shape, piece.Area)
+		image := rangemap.Box{}
+		for axis := range request.dims {
+			side := big.NewInt(from.shape.sides[axis])
+			first, last, corner := big.NewInt(part.first[axis]), big.NewInt(part.last[axis]), big.NewInt(request.first[axis])
+			if request.radius != nil {
+				first, last = big.NewInt(piece.Area.Box.First[axis]), big.NewInt(piece.Area.Box.Last[axis])
+				corner.Sub(big.NewInt(request.center[axis]), new(big.Int).SetUint64(*request.radius))
+			}
+			if !request.blocks {
+				first.Mul(first, side)
+				last.Add(last, big.NewInt(1)).Mul(last, side).Sub(last, big.NewInt(1))
+				corner.Mul(corner, side)
+			}
+			shift := new(big.Int).Sub(big.NewInt(at[axis]), corner)
+			if !first.Add(first, shift).IsInt64() || !last.Add(last, shift).IsInt64() {
+				return requestErrorf(command, "the target lies outside the coordinates")
+			}
+			image.First[axis], image.Last[axis] = first.Int64(), last.Int64()
+		}
+		image.First, image.Last = chunkOf(to.shape, image.First), chunkOf(to.shape, image.Last)
+		placed, err := to.known.Cover(rangemap.Area{Dims: request.dims, Box: image})
+		if err != nil {
+			return requestErrorf(command, "invalid target: %s", err)
+		}
+		for _, target := range placed {
+			if target.Range != piece.Range {
+				return &CrossRangeError{Command: command, Table: to.table, Ranges: []uint64{piece.Range, target.Range}}
+			}
+		}
+	}
+	return nil
+}
+
 func copyArea(ctx context.Context, s session, verb, source, target string, selector ChunkSelector, at BlockPoint3D, opts AreaCopyOptions) (AreaWriteResult, error) {
-	var none AreaWriteResult
+	command, whole := areaCommand(verb, selector), areaCopy{selector, at}
+	if c := routedClient(s); c != nil && opts.AllowSplit {
+		if err := checkSplitCopy(ctx, c, command, source, target, whole); err != nil {
+			return AreaWriteResult{}, err
+		}
+	}
+	q := question[areaCopy]{command: command, table: source, whole: whole, split: opts.AllowSplit, width: 1, strict: true,
+		areas: func(shape tableShape, part areaCopy) []rangemap.Area {
+			return []rangemap.Area{part.selector.request().chunkArea(shape)}
+		},
+		clip: func(shape tableShape, part areaCopy, pieces []rangemap.Piece) areaCopy {
+			return part.inPiece(shape, pieces[0].Area)
+		}}
+	return writeParts(ctx, s, q, func(ctx context.Context, s session, part areaCopy) (areaWrite, error) {
+		return copyOwnedArea(ctx, s, verb, source, target, part.selector, part.at, opts)
+	})
+}
+
+func copyOwnedArea(ctx context.Context, s session, verb, source, target string, selector ChunkSelector, at BlockPoint3D, opts AreaCopyOptions) (areaWrite, error) {
+	var none areaWrite
 	command := areaCommand(verb, selector)
 	source, err := s.tableName(command, source)
 	if err != nil {
@@ -183,5 +298,5 @@ func copyArea(ctx context.Context, s session, verb, source, target string, selec
 		// Only a DESCRIBE can repair a schema that does not match the rows.
 		s.forgetSchema(target)
 	}
-	return result, err
+	return areaWrite{result, err}, nil
 }

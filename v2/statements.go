@@ -333,6 +333,9 @@ func (tx *Tx) call(ctx context.Context, statement string, params [][]byte, optio
 	if tx.conflict != nil {
 		return Reply{}, tx.conflict
 	}
+	if err := tx.ready(ctx); err != nil {
+		return Reply{}, err
+	}
 	if err := checkLimits(tx.conn.info, command, statement, params); err != nil {
 		return Reply{}, err
 	}

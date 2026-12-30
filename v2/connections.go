@@ -322,6 +322,8 @@ type ServerInfo struct {
 	// It is nil on a standalone server. Use [Client.ShowReplicationGroup]
 	// for the members and log positions.
 	ReplicationGroup *ReplicationGroup
+	// Cluster is the cluster of that group, or nil without one.
+	Cluster *ClusterInfo
 
 	// Protocol is the protocol version, always 3.
 	Protocol      int
@@ -537,9 +539,13 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 // A client keeps the schemas of the tables it uses, to encode and decode
 // values; see [Client.Schema].
 type Client struct {
-	pool  *Pool // set once before a pooled client can be leased
-	opts  resolvedOptions
-	slots chan struct{}
+	pool *Pool // set once before a pooled client can be leased
+	opts resolvedOptions
+	// cluster finds the ranges of sharded tables. It is nil without
+	// Options.Group and in a client for one group, which has a root.
+	cluster *clusterState
+	root    *Client
+	slots   chan struct{}
 	// dialGate serializes connection attempts so concurrent callers share one
 	// dial instead of opening redundant sockets.
 	dialGate chan struct{}
@@ -551,6 +557,8 @@ type Client struct {
 	active *conn
 	reader *conn // separate managed read route
 	lease  *conn // pinned socket that is never redialed
+	// peers has the clients for the other groups of the cluster, by group ID.
+	peers  map[string]*Client
 	single *conn // the first connection under SingleConnection, also after its end
 	closed bool
 
@@ -578,14 +586,18 @@ func NewClient(opts Options) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{
+	client := &Client{
 		opts:      resolved,
 		positions: &positionState{carry: opts.ReadOwnWrites},
 		slots:     make(chan struct{}, resolved.pipelineDepth),
 		dialGate:  make(chan struct{}, 1),
 		txGate:    make(chan struct{}, 1),
 		schemas:   make(map[string]*Schema),
-	}, nil
+	}
+	if resolved.group != nil {
+		client.cluster = newClusterState(resolved.group)
+	}
+	return client, nil
 }
 
 // Connect builds a client and opens its connection using SCRAM-SHA-256 authentication.
@@ -637,6 +649,11 @@ func (c *Client) ServerInfo() *ServerInfo {
 		group := *info.ReplicationGroup
 		info.ReplicationGroup = &group
 	}
+	if info.Cluster != nil {
+		cluster := *info.Cluster
+		cluster.Endpoints = slices.Clone(cluster.Endpoints)
+		info.Cluster = &cluster
+	}
 	info.Features = slices.Clone(info.Features)
 	info.Options = maps.Clone(info.Options)
 	for key, value := range info.Options {
@@ -663,13 +680,16 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
-	active, reader := c.active, c.reader
-	c.active, c.reader = nil, nil
+	active, reader, peers := c.active, c.reader, c.peers
+	c.active, c.reader, c.peers = nil, nil, nil
 	c.mu.Unlock()
 
 	var err error
+	for _, peer := range peers {
+		err = errors.Join(err, peer.Close())
+	}
 	if active != nil {
-		err = active.shutdown(closedError(""))
+		err = errors.Join(err, active.shutdown(closedError("")))
 	}
 	if reader != nil {
 		err = errors.Join(err, reader.shutdown(closedError("")))
@@ -795,7 +815,7 @@ func (c *Client) connectionFor(ctx context.Context, read bool) (*conn, error) {
 		c.mu.Lock()
 		old := *target
 		// A pooled client keeps only one idle route between leases.
-		if c.pool != nil && *other != nil {
+		if (c.pool != nil || c.root != nil && c.root.pool != nil) && *other != nil {
 			old = *other
 		}
 		c.mu.Unlock()
@@ -829,6 +849,9 @@ func (c *Client) connectionFor(ctx context.Context, read bool) (*conn, error) {
 	c.helloMu.Lock()
 	c.hello = established.info
 	c.helloMu.Unlock()
+	if c.cluster != nil {
+		c.cluster.greet(established.info)
+	}
 	*target = established
 	if c.opts.single {
 		c.single = established
@@ -1964,6 +1987,12 @@ func parseHelloExtensions(reply Reply, info *ServerInfo) error {
 			info.ReplicationGroup = &parsed
 		}
 	}
+	if cluster, exists := reply.Lookup("cluster"); exists && cluster.Kind != ReplyNull {
+		var err error
+		if info.Cluster, err = parseClusterInfo(cluster); err != nil {
+			return err
+		}
+	}
 	required := info.Supports("protocol_foundation")
 	for key, target := range map[string]*uint64{"connection_id": &info.ConnectionID, "idle_timeout_ms": &info.IdleTimeoutMS} {
 		r, exists := reply.Lookup(key)
@@ -2114,7 +2143,8 @@ type PoolOptions struct {
 	Options
 
 	// MaxConnections is the upper bound on clients the pool keeps open. It
-	// must be greater than zero.
+	// must be greater than zero. With sharded tables a client has one connection
+	// for each group whose ranges it uses.
 	MaxConnections int
 	// MinConnections is the number of warm connections [ConnectPool] opens up
 	// front. It must not exceed MaxConnections.
@@ -2135,6 +2165,7 @@ type Pool struct {
 	clientOpts     Options
 	routed         bool
 	group          *groupState
+	cluster        *clusterState
 	positions      *positionState
 	maxConnections int
 	acquireTimeout time.Duration
@@ -2194,6 +2225,9 @@ func NewPool(opts PoolOptions) (*Pool, error) {
 		idle:           make(chan *Client, opts.MaxConnections),
 		capacity:       make(chan struct{}, opts.MaxConnections),
 		clients:        make(map[*Client]struct{}),
+	}
+	if pool.group != nil {
+		pool.cluster = newClusterState(pool.group)
 	}
 	pool.cond = sync.NewCond(&pool.mu)
 	for range opts.MaxConnections {
@@ -2276,7 +2310,8 @@ func (p *Pool) Close() error {
 
 // WithClient leases one client for the duration of fn.
 // In a managed group it pins all statements, including reads, to one leader
-// session. A failed session cannot be replaced until fn returns.
+// session, and to one session of each other group whose ranges fn uses. A
+// failed session cannot be replaced until fn returns.
 //
 // Finish all client calls before fn returns. The pool discards a closed client,
 // an unfinished transaction or a lease reporting a transport failure
@@ -2291,11 +2326,7 @@ func (p *Pool) WithClient(ctx context.Context, fn func(context.Context, *Client)
 			client.mu.Lock()
 			client.lease = cn
 			client.mu.Unlock()
-			defer func() {
-				client.mu.Lock()
-				client.lease = nil
-				client.mu.Unlock()
-			}()
+			defer client.unlease()
 		}
 		return struct{}{}, fn(ctx, client)
 	})
@@ -2412,6 +2443,7 @@ func (p *Pool) dedicatedClient() (*Client, error) {
 		return nil, err
 	}
 	client.opts.group = p.group
+	client.cluster = p.cluster
 	client.positions = p.positions
 	return client, nil
 }

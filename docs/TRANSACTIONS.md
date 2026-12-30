@@ -64,6 +64,7 @@ committed: true
 - Keep external effects outside the callback because it can run again.
 - Return statement errors; other callback errors roll back without retrying.
 - A refused COMMIT such as `RATE_LIMITED` returns the original error. The client confirms ROLLBACK on the same connection or drops the connection. It never resends COMMIT. If the reply was lost, check the outcome before trying the transaction again, or use [an ID](REQUEST_IDS.md#transactions).
+- In [sharded tables](SHARDED_TABLES.md) a transaction uses one range. Another one gives a `*CrossRangeError`.
 
 ## Write several tables
 

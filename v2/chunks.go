@@ -81,6 +81,12 @@ func (c *Client) GetChunk(ctx context.Context, table string, cx, cy int64, colum
 }
 
 func getChunk(ctx context.Context, s session, table string, cx, cy int64, columns []string, z ...int64) (*Chunk, error) {
+	return onOwner(ctx, s, "GET CHUNK", table, false, targetAt(false, cx, cy, z...), func(ctx context.Context, s session) (*Chunk, error) {
+		return getOwnedChunk(ctx, s, table, cx, cy, columns, z)
+	})
+}
+
+func getOwnedChunk(ctx context.Context, s session, table string, cx, cy int64, columns []string, z []int64) (*Chunk, error) {
 	const command = "GET CHUNK"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -132,6 +138,12 @@ func (c *Client) GetChunkRaw(ctx context.Context, table string, cx, cy int64, co
 }
 
 func getChunkRaw(ctx context.Context, s session, table string, cx, cy int64, columns []string, z ...int64) ([]byte, error) {
+	return onOwner(ctx, s, "GET CHUNK", table, false, targetAt(false, cx, cy, z...), func(ctx context.Context, s session) ([]byte, error) {
+		return getOwnedChunkRaw(ctx, s, table, cx, cy, columns, z)
+	})
+}
+
+func getOwnedChunkRaw(ctx context.Context, s session, table string, cx, cy int64, columns []string, z []int64) ([]byte, error) {
 	const command = "GET CHUNK"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -172,6 +184,12 @@ func (c *Client) SetChunk(ctx context.Context, table string, cx, cy int64, chunk
 }
 
 func setChunk(ctx context.Context, s session, table string, cx, cy int64, chunk *Chunk, clause blockClause, z ...int64) (Reply, error) {
+	return onOwner(ctx, s, "SET CHUNK", table, true, targetAt(false, cx, cy, z...), func(ctx context.Context, s session) (Reply, error) {
+		return setOwnedChunk(ctx, s, table, cx, cy, chunk, clause, z)
+	})
+}
+
+func setOwnedChunk(ctx context.Context, s session, table string, cx, cy int64, chunk *Chunk, clause blockClause, z []int64) (Reply, error) {
 	const command = "SET CHUNK"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -215,6 +233,12 @@ func (c *Client) SetChunkRaw(ctx context.Context, table string, cx, cy int64, fo
 }
 
 func setChunkRaw(ctx context.Context, s session, table string, cx, cy int64, form []byte, clause blockClause, z ...int64) (Reply, error) {
+	return onOwner(ctx, s, "SET CHUNK", table, true, targetAt(false, cx, cy, z...), func(ctx context.Context, s session) (Reply, error) {
+		return setOwnedChunkRaw(ctx, s, table, cx, cy, form, clause, z)
+	})
+}
+
+func setOwnedChunkRaw(ctx context.Context, s session, table string, cx, cy int64, form []byte, clause blockClause, z []int64) (Reply, error) {
 	const command = "SET CHUNK"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -554,6 +578,12 @@ func (c *Client) SetChunkColumns3D(ctx context.Context, table string, x, y, z in
 }
 
 func setChunkColumns(ctx context.Context, s session, table string, x, y int64, columns []string, chunk *Chunk, clause blockClause, z ...int64) (Reply, error) {
+	return onOwner(ctx, s, "SET CHUNK", table, true, targetAt(false, x, y, z...), func(ctx context.Context, s session) (Reply, error) {
+		return setOwnedChunkColumns(ctx, s, table, x, y, columns, chunk, clause, z)
+	})
+}
+
+func setOwnedChunkColumns(ctx context.Context, s session, table string, x, y int64, columns []string, chunk *Chunk, clause blockClause, z []int64) (Reply, error) {
 	const command = "SET CHUNK"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -611,6 +641,12 @@ func (c *Client) SetChunkMetadata3D(ctx context.Context, table string, x, y, z i
 }
 
 func setChunkMetadata(ctx context.Context, s session, table string, x, y int64, values Record, clause blockClause, z ...int64) (Reply, error) {
+	return onOwner(ctx, s, "SET CHUNK", table, true, targetAt(false, x, y, z...), func(ctx context.Context, s session) (Reply, error) {
+		return setOwnedChunkMetadata(ctx, s, table, x, y, values, clause, z)
+	})
+}
+
+func setOwnedChunkMetadata(ctx context.Context, s session, table string, x, y int64, values Record, clause blockClause, z []int64) (Reply, error) {
 	const command = "SET CHUNK"
 	name, err := s.tableName(command, table)
 	if err != nil {
@@ -682,26 +718,26 @@ func (e ChunkBlockEdit3D) parts() (string, Record, bool) {
 // SetChunkBlocks atomically applies 1 to 1024 edits to distinct blocks in a
 // chunk and returns the producing version. Assignments use [EncodeValue].
 func (c *Client) SetChunkBlocks(ctx context.Context, table string, cx, cy int64, edits []ChunkBlockEdit, opts ...WriteOption) (uint64, error) {
-	return writeChunkBlocks(ctx, c, table, BlockPoint{cx, cy}.cql(), edits, opts)
+	return writeChunkBlocks(ctx, c, table, targetAt(false, cx, cy), edits, opts)
 }
 
 // SetChunkBlocks3D atomically edits blocks in a three-dimensional chunk.
 func (c *Client) SetChunkBlocks3D(ctx context.Context, table string, cx, cy, cz int64, edits []ChunkBlockEdit3D, opts ...WriteOption) (uint64, error) {
-	return writeChunkBlocks(ctx, c, table, BlockPoint3D{cx, cy, cz}.cql(), edits, opts)
+	return writeChunkBlocks(ctx, c, table, targetAt(false, cx, cy, cz), edits, opts)
 }
 
 // SetChunkBlocks stages an atomic batch of edits in the transaction.
 func (tx *Tx) SetChunkBlocks(ctx context.Context, table string, cx, cy int64, edits []ChunkBlockEdit, opts ...WriteOption) error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	return stageChunkBlocks(ctx, tx, table, BlockPoint{cx, cy}.cql(), edits, opts)
+	return stageChunkBlocks(ctx, tx, table, targetAt(false, cx, cy), edits, opts)
 }
 
 // SetChunkBlocks3D stages an atomic batch in a three-dimensional chunk.
 func (tx *Tx) SetChunkBlocks3D(ctx context.Context, table string, cx, cy, cz int64, edits []ChunkBlockEdit3D, opts ...WriteOption) error {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
-	return stageChunkBlocks(ctx, tx, table, BlockPoint3D{cx, cy, cz}.cql(), edits, opts)
+	return stageChunkBlocks(ctx, tx, table, targetAt(false, cx, cy, cz), edits, opts)
 }
 
 // SetChunkBlocks runs [Client.SetChunkBlocks] on a leased client.
@@ -723,29 +759,35 @@ type chunkBlockEdit interface {
 	parts() (point string, values Record, remove bool)
 }
 
-func writeChunkBlocks[E chunkBlockEdit](ctx context.Context, c *Client, table, point string, edits []E, opts []WriteOption) (uint64, error) {
+func writeChunkBlocks[E chunkBlockEdit](ctx context.Context, c *Client, table string, chunk target, edits []E, opts []WriteOption) (uint64, error) {
 	const command = "SET CHUNK"
 	clause, err := writeClause(command, opts, true)
 	if err != nil {
 		return 0, err
 	}
-	reply, err := setChunkBlocks(ctx, c, table, point, edits, clause)
+	reply, err := setChunkBlocks(ctx, c, table, chunk, edits, clause)
 	if err != nil {
 		return 0, err
 	}
 	return versionOf(reply, command)
 }
 
-func stageChunkBlocks[E chunkBlockEdit](ctx context.Context, tx *Tx, table, point string, edits []E, opts []WriteOption) error {
+func stageChunkBlocks[E chunkBlockEdit](ctx context.Context, tx *Tx, table string, chunk target, edits []E, opts []WriteOption) error {
 	clause, err := txChunkClause(opts)
 	if err != nil {
 		return err
 	}
-	reply, err := setChunkBlocks(ctx, tx, table, point, edits, clause)
+	reply, err := setChunkBlocks(ctx, tx, table, chunk, edits, clause)
 	return expectNoVersion(reply, err, "SET CHUNK")
 }
 
-func setChunkBlocks[E chunkBlockEdit](ctx context.Context, s session, table, point string, edits []E, clause blockClause) (Reply, error) {
+func setChunkBlocks[E chunkBlockEdit](ctx context.Context, s session, table string, chunk target, edits []E, clause blockClause) (Reply, error) {
+	return onOwner(ctx, s, "SET CHUNK", table, true, chunk, func(ctx context.Context, s session) (Reply, error) {
+		return setOwnedChunkBlocks(ctx, s, table, areaPointText(chunk.point, chunk.dims), edits, clause)
+	})
+}
+
+func setOwnedChunkBlocks[E chunkBlockEdit](ctx context.Context, s session, table, point string, edits []E, clause blockClause) (Reply, error) {
 	const command = "SET CHUNK"
 	const maxEdits = 1024
 	if len(edits) == 0 || len(edits) > maxEdits {

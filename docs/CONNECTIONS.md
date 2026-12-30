@@ -159,6 +159,7 @@ The member waits for up to `Options.PositionWait`, one second by default. A chan
 | Lost reply or `OUTCOME_UNKNOWN` of a write | The position of that write is unknown. The next read goes to the leader and asks for the latest state. It shows the write if it was applied by then. A pending write can still appear later. |
 | Standalone server | It reports no position, and each read sees every write before it. An explicit position gets `ReasonPositionGroup`. |
 | Server without `read_positions` | `Connect` with `ReadOwnWrites` refuses it. Discovery skips such a member. |
+| [Sharded table](SHARDED_TABLES.md#connections-and-positions) | Each group has its own position. `ReadPositions` returns all of them, and `AfterPosition` takes several. |
 | Another group, for example after a restore | Reads fail with `ReasonPositionGroup` or an identity error, because the restored data can lack your writes. Open a new client to go on with that group. |
 
 Positions are for [members of a replication group](https://github.com/chunkdb/chunkdb/blob/main/docs/protocol/read-positions.md). They give no guarantee for the follower tables of a table-primary address list.

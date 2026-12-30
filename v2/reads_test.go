@@ -1145,8 +1145,8 @@ func TestAggregateStatement(t *testing.T) {
 			t.Fatalf("got %q, %v; want %q", got, err, tc.want)
 		}
 	}
-	got, _ := aggregateStatement("t", ChunkSelector{Chunk: &ChunkCoord{}}, []AggregateFunction{MinOf("a"), MaxOf("b"), AvgOf("c")}, nil, false)
-	if got != "AGGREGATE CHUNK 0 0 FROM t MIN(a), MAX(b), AVG(c)" {
+	got, _ := aggregateStatement("t", ChunkSelector{Chunk: &ChunkCoord{}}, []AggregateFunction{MinOf("a"), MaxOf("b"), AvgOf("c"), CountOf("c")}, nil, false)
+	if got != "AGGREGATE CHUNK 0 0 FROM t MIN(a), MAX(b), AVG(c), COUNT(c)" || CountOf("c").Name() != "count(c)" {
 		t.Fatal(got)
 	}
 	for _, bad := range []struct {
@@ -1158,7 +1158,7 @@ func TestAggregateStatement(t *testing.T) {
 		{ChunkSelector{Around: &Around{0, 0, -1, nil}}, []AggregateFunction{CountAll()}},
 		{ChunkSelector{Around: &Around{0, 0, 1, &Area{1, 0, 0, 0}}}, []AggregateFunction{CountAll()}},
 		{ChunkSelector{Chunk: &ChunkCoord{}}, nil},
-		{ChunkSelector{Chunk: &ChunkCoord{}}, []AggregateFunction{{Op: AggregateCount, Column: "h"}}},
+		{ChunkSelector{Chunk: &ChunkCoord{}}, []AggregateFunction{CountOf("Bad Name")}},
 		{ChunkSelector{Chunk: &ChunkCoord{}}, []AggregateFunction{SumOf("Bad Name")}},
 		{ChunkSelector{Chunk: &ChunkCoord{}}, []AggregateFunction{{Op: "MEDIAN", Column: "h"}}},
 	} {
