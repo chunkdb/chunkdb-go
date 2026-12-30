@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"strings"
@@ -325,26 +326,43 @@ func TestParseURIErrorsGiveNextStep(t *testing.T) {
 	}
 }
 
-func TestParseURIErrorsHidePassword(t *testing.T) {
-	cases := map[string]string{
-		"admin:secret@127.0.0.1:4242":           "admin:xxxxx@127.0.0.1:4242",
-		"chunk://admin:se%cret@127.0.0.1:4242/": "chunk://admin:xxxxx@127.0.0.1:4242/",
-		"chunk://admin:p/secret@host:4242/":     "",
-		"chunk://admin:se cret@host:4242/":      "chunk://admin:xxxxx@host:4242/",
+// An error of a URI must not show any part of the password, whatever is wrong
+// with the URI: a log can keep the error.
+func TestURIErrorsHidePassword(t *testing.T) {
+	forms := []string{
+		"chunk://admin:%s@127.0.0.1:4242/world", "chunks://admin:%s@a.example,b.example:1/world", "chunk://admin:%s@/world",
+		"chunk://admin:%s@127.0.0.1:88888/world", "chunk://admin:%s@127.0.0.1/a/b", "chunk://admin:%s@127.0.0.1/Bad-Table",
+		"admin:%s@127.0.0.1:4242", "http://admin:%s@127.0.0.1", "chunk:/admin:%s@127.0.0.1", "%s://admin@127.0.0.1", "chunk://:%s@127.0.0.1",
+		"chunk://%s@127.0.0.1", "chunk://admin%%3A%s@127.0.0.1", "chunk://admin:%s", "chunk://admin:%s/world", "chunk://127.0.0.1/%s", "%s",
 	}
-	for raw, shown := range cases {
-		_, err := ParseURI(raw)
-		if err == nil {
-			t.Errorf("ParseURI(%q) succeeded", raw)
-			continue
-		}
-		for e := error(err); e != nil; e = errors.Unwrap(e) {
-			if strings.Contains(e.Error(), "secret") || strings.Contains(e.Error(), "cret") {
-				t.Errorf("ParseURI(%q) error shows the password: %v", raw, e)
+	refused := 0
+	for c := rune(1); c < 128; c++ {
+		for _, password := range []string{"Se3" + string(c) + "cR8", "4711" + string(c) + "cR8", "se3" + string(c) + "cr8", "99999" + string(c) + "cR8"} {
+			for _, form := range forms {
+				raw := fmt.Sprintf(form, password)
+				_, err := NewClient(Options{URI: raw})
+				if err == nil {
+					continue
+				}
+				refused++
+				for e := err; e != nil; e = errors.Unwrap(e) {
+					text := fmt.Sprintf("%v %+v %#v", e, e, e)
+					for _, part := range []string{"Se3", "cR8", "se3", "cr8", "4711", "99999"} {
+						if strings.Contains(text, part) {
+							t.Fatalf("the error of %q shows %q: %s", raw, part, text)
+						}
+					}
+				}
 			}
 		}
-		if shown != "" && !strings.Contains(err.Error(), shown) {
-			t.Errorf("ParseURI(%q) = %v, want it to show %q", raw, err, shown)
+	}
+	if refused < 5000 {
+		t.Fatalf("only %d URIs were refused", refused)
+	}
+	// A reserved character must not turn the password into a port and a path.
+	for _, password := range []string{"12/x", "12?x", "12#x"} {
+		if _, err := ParseURI("chunk://admin:" + password + "@host/world"); !errors.Is(err, ErrConnection) {
+			t.Fatalf("password %q: %v", password, err)
 		}
 	}
 }

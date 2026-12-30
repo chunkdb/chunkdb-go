@@ -810,7 +810,7 @@ func TestChunkModelScanRejectsBrokenPageProgressAndIdentity(t *testing.T) {
 			if test.name == "ordinary tombstone" {
 				selectedSince = nil
 			}
-			if _, err := decodeScanPage(schema, test.reply, 3, test.after, 1, selectedSince, test.data, nil, test.epoch, false, scanEntry3D); !errors.Is(err, ErrProtocol) {
+			if _, err := decodeScanPage(schema, test.reply, 3, test.after, 1, selectedSince, test.data, nil, test.epoch, false, scanDecoded(scanEntry3D)); !errors.Is(err, ErrProtocol) {
 				t.Fatalf("accepted broken page: %v", err)
 			}
 		})
@@ -837,7 +837,7 @@ func TestFilteredScanAfterValidation(t *testing.T) {
 		if tc.after != "" {
 			frame = testfixture.WithMapEntry(t, frame, "after", tc.after)
 		}
-		if _, err := decodeScanPage(schema, fakeserver.ReadOne(t, frame), 2, []int64{1, 0}, 2, nil, false, nil, "", true, scanEntry3D); !errors.Is(err, ErrProtocol) {
+		if _, err := decodeScanPage(schema, fakeserver.ReadOne(t, frame), 2, []int64{1, 0}, 2, nil, false, nil, "", true, scanDecoded(scanEntry3D)); !errors.Is(err, ErrProtocol) {
 			t.Errorf("more=%v after=%q: %v", tc.more, tc.after, err)
 		}
 	}
@@ -1178,11 +1178,11 @@ func TestDecodeFilteredScanPage(t *testing.T) {
 		return mapReply("chunks", Reply{Kind: ReplyArray, Array: rows}, "more", Reply{Kind: ReplyBoolean, Bool: more}, "after", after,
 			"epoch", epoch, "position", intReply(5), "retained_deletion_floor", intReply(2))
 	}
-	empty, err := decodeScanPage(schema, page(true, point(1, 2, 0)), 3, nil, 1, nil, false, nil, "", true, scanEntry3D)
+	empty, err := decodeScanPage(schema, page(true, point(1, 2, 0)), 3, nil, 1, nil, false, nil, "", true, scanDecoded(scanEntry3D))
 	if err != nil || len(empty.Chunks) != 0 || !empty.More || !reflect.DeepEqual(empty.After, &ChunkCoord3D{1, 2, 0}) {
 		t.Fatalf("%+v %v", empty, err)
 	}
-	last, err := decodeScanPage(schema, page(false, Reply{Kind: ReplyNull}, point(3, 0, 0, 4)), 3, []int64{1, 2, 0}, 0, nil, false, nil, "", true, scanEntry3D)
+	last, err := decodeScanPage(schema, page(false, Reply{Kind: ReplyNull}, point(3, 0, 0, 4)), 3, []int64{1, 2, 0}, 0, nil, false, nil, "", true, scanDecoded(scanEntry3D))
 	if err != nil || len(last.Chunks) != 1 || last.After != nil {
 		t.Fatalf("%+v %v", last, err)
 	}
@@ -1193,12 +1193,12 @@ func TestDecodeFilteredScanPage(t *testing.T) {
 		"after before a row":  page(true, point(2, 0, 0), point(3, 0, 0, 4)),
 		"wrong arity":         page(true, point(2, 0)),
 	} {
-		if _, err := decodeScanPage(schema, reply, 3, []int64{1, 2, 0}, 0, nil, false, nil, "", true, scanEntry3D); !errors.Is(err, ErrProtocol) {
+		if _, err := decodeScanPage(schema, reply, 3, []int64{1, 2, 0}, 0, nil, false, nil, "", true, scanDecoded(scanEntry3D)); !errors.Is(err, ErrProtocol) {
 			t.Fatalf("%s accepted: %v", name, err)
 		}
 	}
 	missing := fakeserver.ReadOne(t, testfixture.ScanReply(testfixture.RespArray(), false, testfixture.RespInt(5), 2))
-	if _, err := decodeScanPage(schema, missing, 3, nil, 0, nil, false, nil, "", true, scanEntry3D); !errors.Is(err, ErrProtocol) {
+	if _, err := decodeScanPage(schema, missing, 3, nil, 0, nil, false, nil, "", true, scanDecoded(scanEntry3D)); !errors.Is(err, ErrProtocol) {
 		t.Fatal(err)
 	}
 }

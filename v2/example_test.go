@@ -232,6 +232,41 @@ func ExampleClient_Watch() {
 	// docs:end ExampleClient_Watch
 }
 
+// ExampleClient_SubscribeArea is checked against docs/AREA_SUBSCRIPTIONS.md by the integration runner.
+func ExampleClient_SubscribeArea() {
+	ctx, client, close := documentationClient()
+	defer close()
+	// docs:begin ExampleClient_SubscribeArea
+	world, err := client.SubscribeArea(ctx, "world_go", chunkdb.AreaOptions{
+		Area: &chunkdb.Area{CX0: 0, CY0: 0, CX1: 1, CY1: 1},
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer world.Close()
+	fmt.Println("chunks:", world.Len())
+	if _, err := client.SetBlock(ctx, "world_go", 0, 0, chunkdb.Record{"tile": 6}); err != nil {
+		log.Fatal(err)
+	}
+	for {
+		event, err := world.Next(ctx)
+		if err != nil {
+			log.Fatal(err)
+		}
+		change, ok := event.(*chunkdb.AreaChangeEvent)
+		if !ok {
+			continue
+		}
+		chunk, err := change.Chunks[0].Chunk.Decode()
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("tile:", chunk.Columns["tile"][0])
+		break
+	}
+	// docs:end ExampleClient_SubscribeArea
+}
+
 // ExampleClient_CreateSlot is checked against docs/SLOTS.md by the integration runner.
 func ExampleClient_CreateSlot() {
 	ctx, client, close := documentationClient()
@@ -471,6 +506,7 @@ var documentationExamples = map[string]func(){
 	"ExampleClient_GetChunk":           ExampleClient_GetChunk,
 	"ExampleClient_Transaction":        ExampleClient_Transaction,
 	"ExampleClient_Watch":              ExampleClient_Watch,
+	"ExampleClient_SubscribeArea":      ExampleClient_SubscribeArea,
 	"ExampleClient_CreateSlot":         ExampleClient_CreateSlot,
 	"ExampleConnect":                   ExampleConnect,
 	"ExampleConnectPool":               ExampleConnectPool,

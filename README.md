@@ -84,6 +84,7 @@ Set `BlockLookupOptions.AllowScan` to send `ALLOW SCAN` when starting with no el
 - [Transactions](docs/TRANSACTIONS.md): publish several writes together, in one table or several.
 - [Request IDs](docs/REQUEST_IDS.md): repeat a write safely after a lost reply.
 - [Users](docs/USERS.md): grant table access.
+- [Area subscriptions](docs/AREA_SUBSCRIPTIONS.md): load an area and follow its changes, also while it [moves with a player](v2/examples/player/main.go).
 - [Change feed](docs/CHANGE_FEED.md) and [Slots](docs/SLOTS.md): live changes and durable consumers.
 - [Catalog](docs/CATALOG.md): follow table, user and slot changes.
 - The [journal example](v2/examples/journal/main.go) syncs schema descriptions, block and chunk-column changes, tags and published messages before acknowledging changes. Use a dedicated unfiltered slot without `CHUNKS` and a local file supporting exclusive `flock` locks on Linux, macOS or BSD. See [Event journal](https://github.com/chunkdb/chunkdb/blob/main/docs/EVENT_JOURNAL.md) for rebuilds and retention.

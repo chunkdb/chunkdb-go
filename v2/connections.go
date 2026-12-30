@@ -159,7 +159,7 @@ func (u URI) Table() (string, error) {
 func TableFromPath(path string) (string, error) {
 	name := strings.TrimPrefix(path, "/")
 	if strings.Contains(name, "/") {
-		return "", connectionErrorf("", nil, "chunk URI path must name one table: %s", path)
+		return "", connectionErrorf("", nil, "the chunk URI path must name one table")
 	}
 	return name, nil
 }
@@ -401,10 +401,10 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 		return resolvedOptions{}, connectionErrorf("", nil, "a password needs a user")
 	}
 	if user != "" && !isName(user) {
-		return resolvedOptions{}, connectionErrorf("", nil, "invalid user name %q: names are [a-z_][a-z0-9_]*", user)
+		return resolvedOptions{}, connectionErrorf("", nil, "invalid user name: names are [a-z_][a-z0-9_]*")
 	}
 	if user != "" && password == "" {
-		return resolvedOptions{}, connectionErrorf("", nil, "user %s has no password; put it in the URI, %s://%s:PASSWORD@host:4242/, or set Options.Password", user, scheme, user)
+		return resolvedOptions{}, connectionErrorf("", nil, "the user has no password; put it in the URI, %s://USER:PASSWORD@host:4242/, or set Options.Password", scheme)
 	}
 
 	iterations := cmp.Or(opts.VerifierIterations, DefaultVerifierIterations)
@@ -421,7 +421,7 @@ func resolveOptions(opts Options) (resolvedOptions, error) {
 		}
 	}
 	if table != "" && !isName(table) {
-		return resolvedOptions{}, connectionErrorf("", nil, "invalid table name %q: names are [a-z_][a-z0-9_]*", table)
+		return resolvedOptions{}, connectionErrorf("", nil, "invalid table name: names are [a-z_][a-z0-9_]*")
 	}
 	if opts.Group == nil && len(addresses) != 0 && table == "" {
 		return resolvedOptions{}, connectionErrorf("", nil, "address discovery requires a table in Options.Table or the URI path")
@@ -986,9 +986,12 @@ type callDeadline struct {
 	cancel  context.CancelFunc
 }
 
+// ownDeadline marks a context whose owner counts the command timeout itself.
+type ownDeadline struct{}
+
 func (c *Client) commandDeadline(ctx context.Context, command string) callDeadline {
 	deadline := callDeadline{parent: ctx, ctx: ctx, command: command, timeout: c.opts.commandTimeout, cancel: func() {}}
-	if c.opts.commandTimeout > 0 {
+	if c.opts.commandTimeout > 0 && ctx.Value(ownDeadline{}) == nil {
 		deadline.ctx, deadline.cancel = context.WithTimeout(ctx, c.opts.commandTimeout)
 	}
 	return deadline
@@ -1140,6 +1143,8 @@ type conn struct {
 	termErr       error
 	watch         *watchSubscription
 	watchStarted  bool
+	// watchBlocked is set while the reader waits for the consumer of a watch.
+	watchBlocked atomic.Bool
 
 	// backupStream is immutable and marks a dedicated backup connection.
 	backupStream bool
@@ -1304,7 +1309,7 @@ func (cn *conn) readLoop() {
 		watch := cn.watch
 		streaming := cn.watchStarted
 		var watchControl string
-		if watch != nil && reply.Kind == ReplyError && len(cn.queue) > 0 {
+		if watch != nil && reply.Kind != ReplyPush && len(cn.queue) > 0 {
 			watchControl = cn.queue[0].command
 		}
 		cn.mu.Unlock()
@@ -1358,10 +1363,7 @@ func (cn *conn) readLoop() {
 					return
 				}
 			}
-			select {
-			case watch.pushes <- reply:
-			case <-watch.closing:
-			case <-watch.done:
+			if !cn.deliverPush(watch, reply) {
 				return
 			}
 			continue
@@ -1369,7 +1371,24 @@ func (cn *conn) readLoop() {
 		if !cn.deliverReply(reply) {
 			return
 		}
+		// The reply goes into the stream too, after the pushes of the old areas.
+		if watch != nil && watch.areaCuts && watchControl == "WATCH AREA" && reply.Kind == ReplyMap && !cn.deliverPush(watch, reply) {
+			return
+		}
 	}
+}
+
+// deliverPush reports false when the subscription has ended.
+func (cn *conn) deliverPush(watch *watchSubscription, reply Reply) bool {
+	cn.watchBlocked.Store(true)
+	defer cn.watchBlocked.Store(false)
+	select {
+	case watch.pushes <- reply:
+	case <-watch.closing:
+	case <-watch.done:
+		return false
+	}
+	return true
 }
 
 func (cn *conn) endRebalancedWatch(watch *watchSubscription, reply Reply) bool {
